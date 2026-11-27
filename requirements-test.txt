@@ -1,0 +1,4 @@
+# 게이트웨이 시험 의존성 — 런타임(requirements.txt) + 시험 도구. 운영 박스 venv 에는 깔지 않아도 된다.
+-r requirements.txt
+pytest==8.3.4
+fastapi==0.165.0         # 하위 사이트(FastAPI)가 OpenAPI 를 만드는 실제 경로로 REST 다리 시험 문서를 만든다(test_gateway._fastapi_openapi)

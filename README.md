@@ -278,7 +278,7 @@ TestScope 는 다른 조직의 포털(제 주소로 노출)이라 RA 처럼 두 
 
 진행 중인 도구 호출은 끝날 때까지 감사 줄도 진행 알림도 없다(호출자에게는 15초마다 SSE ping 만 흐른다). 살아 있음은 호출자 쪽(엔진의 ping·상태줄)이 보인다. `/mcp` 세션에는 idle 한도를 두지 않는다 — 수 시간짜리 `deliberate_status` 폴링이 여기서 끊기지 않는 이유다.
 
-그 **15초 ping** 은 sse-starlette 의 기본값이다(MCP SDK 는 간격을 따로 주지 않는다). 호출자들의 한도가 이 수에 기대어 있다 — 게이트웨이를 부르는 쪽의 httpx 침묵 한도는 15초보다 크면 죽은 게이트웨이만 잡고(포털 `upload.mcp_call` 의 timeout·절차 실행기 `CLIENT_TIMEOUT`, 리스크 앱 `HWAXRISK_SOURCE_CALL_TIMEOUT_S`·`ra_client.DEFAULT_TIMEOUT` — 값은 각 리포가 정본이라 여기 적지 않는다), 15초보다 작으면 그것이 실제 호출 상한이다(리스크 앱의 필드 근거 조회 `field_source.FIELD_TIMEOUT_S` 가 그 경우다). 15초를 넘는 '상한' 은 벽시계 기한으로 구현해야 걸린다. 게이트웨이는 에이전트 venv 로 뜨므로 그쪽 라이브러리를 올릴 때 이 전제를 다시 확인한다(시험이 건다).
+그 **15초 ping** 은 sse-starlette 의 기본값이다(MCP SDK 는 간격을 따로 주지 않는다). 호출자들의 한도가 이 수에 기대어 있다 — 게이트웨이를 부르는 쪽의 httpx 침묵 한도는 15초보다 크면 죽은 게이트웨이만 잡고(포털 `upload.mcp_call` 의 timeout·절차 실행기 `CLIENT_TIMEOUT`, 리스크 앱 `HWAXRISK_SOURCE_CALL_TIMEOUT_S`·`ra_client.DEFAULT_TIMEOUT` — 값은 각 리포가 정본이라 여기 적지 않는다), 15초보다 작으면 그것이 실제 호출 상한이다(리스크 앱의 필드 근거 조회 `field_source.FIELD_TIMEOUT_S` 가 그 경우다). 15초를 넘는 '상한' 은 벽시계 기한으로 구현해야 걸린다. 게이트웨이는 전용 venv(아래 「게이트웨이 전용 venv」)로 뜨므로 그 라이브러리(`requirements.txt`)를 올릴 때 이 전제를 다시 확인한다(시험이 건다).
 
 ## 크기 — 게이트웨이는 도구 결과를 자르지 않는다
 
@@ -738,8 +738,26 @@ Claude Code · Desktop 이 세션마다 읽는 글이다(`_INSTRUCTIONS` + `_ins
 
 ## 실행
 ```bash
-./start.sh          # 에이전트 venv 파이썬으로 gateway.py 기동 (streamable-http :9110/mcp)
+./start.sh          # 게이트웨이 전용 venv(./.venv — 없으면 형제 에이전트 venv) 파이썬으로 gateway.py 기동 (streamable-http :9110/mcp)
 ```
+
+### 게이트웨이 전용 venv — MCP SDK 2.x(HWAXPortal docs/mcp-modernize M4)
+
+`gateway.py` 는 공식 MCP Python SDK **2.x**(`requirements.txt` — `mcp==2.3.0`)로만 돈다. 에이전트 서버 venv(Python 3.10 · mcp 1.x)와 떼어 리포 안
+`./.venv`(Python 3.11 이상, 3.12 권장 — gitignore)에 깐다. `start.sh` 는 `./.venv` 가 있으면 그것을, 없으면 종전처럼 형제 에이전트 venv 를 고르고,
+고른 파이썬의 mcp 가 2.x 가 아니면 **띄우지 않고** 할 일을 말한다(`restart` 도 떠 있는 게이트웨이를 내리기 전에 멈춘다 — 옛 판 프로세스가 그대로 돈다).
+
+```bash
+# 바깥(PyPI)에 닿는 박스(dev)
+uv venv --python python3.12 .venv && uv pip install --python .venv/bin/python -r requirements.txt   # 시험까지: -r requirements-test.txt
+# 바깥에 못 닿는 박스(cae00) — dev 가 바퀴 꾸러미를 지어 Drive 로 보낸다(짓기는 dev, 올리기는 사람)
+tools/gateway-wheels/build.sh --python 3.12 --arch x86_64          # dev — 결과 폴더(바퀴 · requirements.lock · SHA256SUMS · MANIFEST · install.sh)
+tools/gateway-wheels/install.sh <받은 꾸러미 폴더> [파이썬]          # 받는 박스 — sha256 대조 · 같은 판 파이썬 · 있던 .venv 는 비켜 두고 새로 · 실패면 되돌림
+```
+
+- 꾸러미는 받는 박스의 파이썬 판 · 아키텍처에 맞춰 짓는다(pydantic-core · rpds-py · cffi 가 바이너리 바퀴 — glibc 2.17 이상, manylinux2014). 3.10 은 받지
+  않는다(mcp 2.x 의 httpx2 는 2.15 부터 3.11+ — 3.10 이면 옛 httpx2 로 내려가 dev 와 판이 갈린다).
+- 판은 `requirements.txt` 에 정확히 고정한다 — dev 시험 판과 꾸러미 판이 같아야 한다(시험 `test_M4_요구_판은_requirements_에_고정되고_이_venv_와_같다`).
 HWAXPortal `infra/services.yaml`에 `mcp-gateway`(tier 16)로 등록되어 오케스트레이터/재부팅이 관리한다(tier15 MCP들 다음, tier20 에이전트 이전). 에이전트는 `mcp_servers.json`에 게이트웨이 단일 엔트리(`{"gateway": {"url": "http://127.0.0.1:9110/mcp", "headers": {"Authorization": "Bearer <GW_TOKEN>"}}}`)만 둔다.
 
 ## 검증
@@ -798,3 +816,31 @@ curl -s http://127.0.0.1:9009/health | python3 -c "import sys,json;print(len(jso
   `skill:<키>` · `ui`) · 목적 목록(`list_purpose`) · 검색 목적 층(`search_purpose`)을 KST 날마다 디스크 원장 `usage-adoption.sqlite`(이용 통계 표 곁 · 0600 · 사람 ·
   질의 글 없음)에 센다. `/health` 의 `adoption` 은 최근 7일 합, `/usage-rollup` 의 `adoption` 은 기간의 날마다. 끄기 `GATEWAY_ADOPTION_LEDGER=0` · 덮기
   `GATEWAY_ADOPTION_PATH`. 종전 `/health tools_list_by_view` 는 프로세스 메모리(기동 뒤)라 그대로 둔다.
+
+## MCP 현대화 M4 — SDK 2.x(HWAXPortal docs/mcp-modernize M4)
+
+게이트웨이를 공식 SDK 2.x 로 옮겼다. 사람(개인 Claude)이 붙는 쪽은 **두 세대를 한 자리(/mcp)에서** 받는다 — 새 세대(2026-07-28: initialize 없음 ·
+요청마다 `_meta` 의 판 · clientInfo · clientCapabilities · `server/discover`)와 옛 세대(initialize 핸드셰이크 — 지금의 개인 Claude · mcp-remote ·
+SDK 1.x 클라이언트). 백엔드 쪽은 앱이 1.x · 2.x 로 섞여 있어도 한 길(`server/discover` → 옛 서버면 initialize)로 붙는다.
+
+| 무엇 | 1.x 판 | 2.x 판 |
+|---|---|---|
+| 서버 | `FastMCP` 껍데기의 저수준 서버(`fm._mcp_server`)에 데코레이터 | 저수준 `Server` 에 `add_request_handler`(`_mcp_handler` — 정의한 자리에서) |
+| 요청 문맥 | `_low.request_context`(SDK 의 ContextVar) | `_request_context()` — 처리기 어댑터가 처리기 안에서 세운다(⚠ ASGI 층에서 세우지 않는다 — D-3) |
+| 도구 예외 | 1.x 데코레이터가 isError 글로 | 같게 — 2.x 는 JSON-RPC 오류로 올리므로 `_on_call_tool` 이 isError 글로 바꾼다 |
+| 필드 | 낙타(`isError` · `inputSchema` · `readOnlyHint`) | snake(`is_error` · `input_schema` · `read_only_hint`) — 생성자는 둘 다 받지만 **getattr(…, "isError") 는 조용히 빈다**(시험이 소스를 훑는다) |
+| 백엔드 전송 | `streamablehttp_client(headers, timeout, sse_read_timeout)` + httpx | `_mcp_session`(httpx2.AsyncClient + `streamable_http_client` + ClientSession) + `_mcp_handshake`(세대) |
+| 4xx 상태 | httpx.HTTPStatusError | SDK 가 「Server returned an error response」로 지운다 — 응답 고리가 본 401 · 403 · 429 를 `_HttpStatusSeen` 으로 실어 올린다(HG-03 · HG-26) |
+| 본문 상한 | 없음 | SDK 기본 4 MiB → `GATEWAY_MAX_REQUEST_BODY`(기본 128 MiB — share_conversation 50 MB) |
+| Host 검증 | 끔 | 127.0.0.1 이면 SDK 가 켠다 → 늘 끈 설정을 준다 |
+| 비우기(HG-11) | initialize 만 503 | initialize · `server/discover` 만 503 — 새 세대 요청은 세션 손잡이와 상관없이 메서드로 가른다 |
+
+| 손잡이 | 기본 | 뜻 |
+|---|---|---|
+| `GATEWAY_BACKEND_MCP_MODE` | `auto` | 백엔드에 붙는 세대 — `auto`(discover → 옛 서버면 initialize) · `legacy`(늘 initialize — 1.x 게이트웨이와 같은 꼴, 되돌리기) · `2026-07-28`(묻지 않고 새 세대). 상주 세션이 맞춘 세대를 그 백엔드의 단발 세션이 이어 쓴다 |
+| `GATEWAY_MAX_REQUEST_BODY` | 128 MiB | 받는 MCP 요청 본문 상한(바이트) — 넘으면 413 |
+| `GATEWAY_STATELESS` | 켬 | 옛 세대만 가른다(새 세대는 늘 세션이 없다). `0` 이면 옛 세대 세션 방식 — 세션 수 · 쉬는 시간 상한은 1.x 처럼 두지 않는다 |
+
+`/health` 의 `mcp` — SDK 판 · 위 손잡이 · 백엔드마다 지금 붙은 세대(`legacy` · `2026-07-28` · 상주 세션 없음 `null`). 새 세대 결과에는 SDK 가
+게이트웨이 신원 도장(`_meta` 의 serverInfo)을 찍고, 중계한 백엔드 결과의 도장은 뗀다(`_strip_peer_stamp`). 새 세대 요청은 clientInfo 를 요청마다
+실어 stateless 에서도 수집 줄의 client 가 채워진다(옛 세대 stateless 의 「1단계 손실」은 그대로).

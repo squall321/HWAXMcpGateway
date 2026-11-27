@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import hmac
+import importlib.metadata
 import inspect
 import ipaddress
 import json
@@ -24,13 +25,16 @@ from urllib.parse import urlsplit
 
 import anyio
 import asyncio
-import httpx
+import httpx            # 게이트웨이 자체 HTTP(포털 · REST 다리 · 허브 · 그림) — MCP 전송만 httpx2 다(아래)
+import httpx2           # MCP 클라이언트 전송 — SDK 2.x 의 streamable_http_client 는 httpx2.AsyncClient 만 받는다(httpx 를 주면 조용히 망가진다)
 import uvicorn
 import mcp.types as types
+from mcp.client._probe import negotiate_auto as _negotiate_auto   # Client(mode="auto") 의 세대 맞추기 — 단발 세션이 핸드셰이크에만 기한을 건다(_mcp_session)
 from mcp.client.session import ClientSession
-from mcp.client.streamable_http import streamablehttp_client
-from mcp.server.fastmcp import FastMCP
-from mcp.shared.exceptions import McpError
+from mcp.client.streamable_http import streamable_http_client
+from mcp.server.context import ServerRequestContext
+from mcp.server.lowlevel import Server
+from mcp.shared.exceptions import MCPError
 from mcp.server.transport_security import TransportSecuritySettings
 
 # 메서드 허용 규칙의 정본. REST 프록시 라우트와 MCP 다리가 **같은 함수**를 봐야 한다.
@@ -285,6 +289,21 @@ if BACKEND_READ_TIMEOUT_S <= CALL_TIMEOUT_S:
     log.warning("GATEWAY_BACKEND_READ_TIMEOUT=%g 가 GATEWAY_CALL_TIMEOUT=%d 보다 크지 않다 — 전송 한도가 먼저 걸리면 세션째 "
                 "끊기므로 %d 로 올려 쓴다", BACKEND_READ_TIMEOUT_S, CALL_TIMEOUT_S, CALL_TIMEOUT_S + 60)
     BACKEND_READ_TIMEOUT_S = float(CALL_TIMEOUT_S + 60)
+# 백엔드에 붙는 세대(SDK 2.x Client 의 mode — HWAXPortal docs/mcp-modernize M4). auto(기본)는 server/discover 로 묻고 옛 서버(SDK 1.x)면
+# initialize 로 내려간다 — 앱이 1.x · 2.x 로 섞여 있어도 한 길로 붙는다. legacy 는 늘 initialize(1.x 게이트웨이와 같은 꼴 — 되돌리기 손잡이),
+# 2026-07-28 은 묻지 않고 새 세대로만. 상주 세션이 맞춘 세대를 그 백엔드의 단발 세션(사람별 · 등록 토큰 · 신원 전달)이 이어 쓴다(_Backend.mode —
+# 호출마다 discover 를 다시 묻지 않는다).
+BACKEND_MCP_MODE = os.environ.get("GATEWAY_BACKEND_MCP_MODE", "auto").strip() or "auto"
+if BACKEND_MCP_MODE not in ("auto", "legacy") and BACKEND_MCP_MODE not in types.version.MODERN_PROTOCOL_VERSIONS:
+    log.warning("GATEWAY_BACKEND_MCP_MODE=%s 는 모르는 값이다 — auto 로 돈다(auto · legacy · %s)", BACKEND_MCP_MODE,
+                " · ".join(types.version.MODERN_PROTOCOL_VERSIONS))
+    BACKEND_MCP_MODE = "auto"
+# 받는 MCP 요청 본문 상한(바이트). SDK 2.x 는 4 MiB 를 넘는 본문을 413 으로 막는다(SDK 1.x 는 상한이 없었다). share_conversation 이 대화 원문을
+# 50 MB(SHARE_MAX_BYTES)까지 받고 JSON 에 실리면 더 커지므로 기본을 128 MiB 로 둔다 — 메모리 보호는 앞단 nginx 의 상한과 이 값이 함께 한다.
+MAX_REQUEST_BODY = int(os.environ.get("GATEWAY_MAX_REQUEST_BODY") or 128 * 1024 * 1024)
+if MAX_REQUEST_BODY <= 0:
+    log.warning("GATEWAY_MAX_REQUEST_BODY=%d 는 따르지 않는다 — 0 이하는 '끔' 이 아니다(SDK 가 거절한다). 기본값 128 MiB 로 돈다", MAX_REQUEST_BODY)
+    MAX_REQUEST_BODY = 128 * 1024 * 1024
 # 죽은 백엔드 재활 주기(초) — 부팅 때 없던 백엔드가 나중에 떠도 재시작 없이 합류.
 REVIVE_INTERVAL_S = int(os.environ.get("GATEWAY_REVIVE_INTERVAL", "60"))
 # 연결 상태 백엔드의 list_tools 확인 타임아웃 — 행 걸린 백엔드가 revive 루프를 막지 않게.
@@ -595,7 +614,7 @@ def _tools_fp(tools) -> dict:
     out = {}
     for t in tools:
         try:
-            sch = json.dumps(getattr(t, "inputSchema", None) or {}, sort_keys=True, default=str)
+            sch = json.dumps(getattr(t, "input_schema", None) or {}, sort_keys=True, default=str)
         except Exception:  # noqa: BLE001
             sch = ""
         raw = (getattr(t, "description", "") or "") + "\x00" + sch
@@ -692,7 +711,7 @@ def _iserror_reason(res) -> str:
     texts = [t for t in (getattr(b, "text", None) for b in getattr(res, "content", None) or []) if isinstance(t, str)]
     txt = "\n".join(texts).strip()
     if not txt:
-        sc = getattr(res, "structuredContent", None)
+        sc = getattr(res, "structured_content", None)
         txt = json.dumps(sc, ensure_ascii=False, default=str) if sc else ""
     if not txt:
         return "isError: (결과 글 없음)"
@@ -727,7 +746,7 @@ def _envelope_reason(res) -> str | None:
         except Exception:  # noqa: BLE001 — JSON 이 아니면 봉투가 아니다
             return None
     else:
-        obj = getattr(res, "structuredContent", None)
+        obj = getattr(res, "structured_content", None)
     if not isinstance(obj, dict):
         return None
     e = obj.get("error")
@@ -1036,13 +1055,13 @@ def _pii_mask(res, keep_hosts: frozenset = frozenset(), tool: tuple | None = Non
                 c, changed = c.model_copy(update={"text": t}), True
                 n[0] += k
         blocks.append(c)
-    sc = getattr(res, "structuredContent", None)
+    sc = getattr(res, "structured_content", None)
     upd = {}
     if isinstance(sc, dict):
         before = n[0]
         new_sc = _pii_mask_obj(sc, n, None, keep_hosts)
         if n[0] != before:
-            upd["structuredContent"] = new_sc
+            upd["structured_content"] = new_sc
     if not changed and not upd:
         return res
     _PII_STAT["masked"] += n[0]
@@ -1060,7 +1079,7 @@ def _res_bytes(res, stop: int) -> int:
                 n += len(v.encode("utf-8"))
         if n > stop:
             return n
-    sc = getattr(res, "structuredContent", None)
+    sc = getattr(res, "structured_content", None)
     if sc:
         n += len(json.dumps(sc, ensure_ascii=False, default=str).encode("utf-8"))
     return n
@@ -1068,7 +1087,7 @@ def _res_bytes(res, stop: int) -> int:
 
 def _cache_put(key, res):
     """성공 결과만 담는다 — 오류를 캐시하면 일시적 실패가 TTL 동안 굳는다. 큰 결과는 담지 않는다(CACHE_ITEM_MAX_BYTES 주석)."""
-    if key is None or getattr(res, "isError", False) or _looks_failed(res):
+    if key is None or getattr(res, "is_error", False) or _looks_failed(res):
         return res
     size = _res_bytes(res, CACHE_ITEM_MAX_BYTES)
     if size > CACHE_ITEM_MAX_BYTES:
@@ -1164,7 +1183,7 @@ def _audit(tool, backend, ok, err, ms, caller=None, mode=None, note=None, corr=N
         if res is not None and ok and not err:
             err = _envelope_reason(res)
             ok = not err
-        elif res is not None and not ok and not err and getattr(res, "isError", False) is True:
+        elif res is not None and not ok and not err and getattr(res, "is_error", False) is True:
             try:
                 iserr = _iserror_reason(res)     # 가린 앞 200자 + 잘렸으면 원문 길이 — 이미 잘랐으니 아래 _clip 을 다시 타지 않는다
             except Exception:  # noqa: BLE001 — 사유 하나 때문에 줄 전체를 잃지 않는다(D-4 와 같은 자세)
@@ -1229,6 +1248,90 @@ def _audit(tool, backend, ok, err, ms, caller=None, mode=None, note=None, corr=N
     _note_search_outcome(caller, tool, backend, bool(ok))      # 찾기 → 부르기 → 성공(E-9 ①) — 이 감사 줄이 그 찾기의 결과인가
 
 
+class _HttpStatusSeen(Exception):
+    """백엔드가 HTTP 4xx(401 · 403 · 429)로 답해 MCP 호출이 실패했다 — 그 상태를 실어 다시 올린다(HWAXPortal docs/mcp-modernize M4).
+
+    SDK 2.x 클라이언트는 4xx 응답을 JSON-RPC 오류 「Server returned an error response」(INTERNAL_ERROR)로 바꿔 **상태를 잃는다**(SDK 1.x 는
+    httpx.HTTPStatusError 를 그대로 올렸다). 사람별 위임의 '401 이면 토큰을 다시 받아 한 번 더'(HG-03 — _http_401)와 등록 토큰 길의 상태별 안내
+    (HG-26 — _conn_fail_status)가 그 상태를 본다. 그래서 httpx2 응답 고리(_mcp_session 의 seen)가 본 상태를 들고 와 httpx.HTTPStatusError 와 같은
+    칸(response.status_code · response.headers)을 둔다. 원래 예외는 __cause__ 다."""
+
+    def __init__(self, status: int, headers, cause: BaseException):
+        super().__init__(f"HTTP {status} — {cause!r}")
+        self.response = _HttpStatusResponse(status, headers)
+
+
+class _HttpStatusResponse:
+    def __init__(self, status_code: int, headers):
+        self.status_code = status_code
+        self.headers = headers
+
+
+def _status_hook(seen: dict):
+    """httpx2 응답 고리 — 백엔드가 401 · 403 · 429 로 답하면 처음 본 그것을 seen 에 적는다(_HttpStatusSeen 이 싣는다)."""
+    async def hook(response):
+        if response.status_code in (401, 403, 429) and "status" not in seen:
+            seen["status"], seen["headers"] = response.status_code, dict(response.headers)
+    return hook
+
+
+@asynccontextmanager
+async def _mcp_session(url: str, headers: dict, *, seen: dict | None = None):
+    """백엔드에 붙은 SDK 2.x ClientSession 하나(세대는 아직 맞추지 않았다 — _mcp_handshake) — httpx2 전송(머리 · 한도).
+
+    한도는 SDK 1.x 의 streamablehttp_client(timeout, sse_read_timeout)와 같은 뜻이다 — 보통 일 BACKEND_HTTP_TIMEOUT_S · 응답 침묵
+    BACKEND_READ_TIMEOUT_S. seen 을 주면 백엔드의 4xx 상태를 거기 적는다(_HttpStatusSeen).
+    Client(mode=…) 대신 ClientSession 에 손으로 세대를 맞추는 까닭 — 단발 세션은 핸드셰이크에만 기한(RECONNECT_TIMEOUT_S)을 따로 건다(_oneshot).
+    Client 는 핸드셰이크를 __aenter__ 안에서 하므로 그것만 기한으로 감쌀 수 없다(안쪽 태스크 그룹이 기한 범위 밖에서 닫혀 anyio 가 거절한다).
+    응답 캐시(2026 의 ttlMs)도 이 길에는 없다 — 집계 · 재집계는 늘 백엔드의 지금 목록을 본다.
+    ⚠ SDK 2.x 는 같은 출처의 넘김(redirect)만 따른다(1.x 는 모두 따랐다) — 다른 호스트로 넘기는 앞단은 주소를 넘긴 곳으로 고쳐 적는다."""
+    hooks = {"response": [_status_hook(seen)]} if seen is not None else None
+    async with httpx2.AsyncClient(headers=headers, event_hooks=hooks,
+                                  timeout=httpx2.Timeout(BACKEND_HTTP_TIMEOUT_S, read=BACKEND_READ_TIMEOUT_S)) as hc:
+        async with streamable_http_client(url, http_client=hc) as (read, write):
+            async with ClientSession(read, write) as session:
+                yield session
+
+
+async def _mcp_handshake(session: ClientSession, mode: str, prior: "types.DiscoverResult | None" = None
+                         ) -> tuple[str, "types.DiscoverResult | None"]:
+    """세대를 맞춘다 — Client(mode=…).__aenter__ 와 같은 갈래(legacy · auto · 새 세대 판). 맞춘 세대를 돌려준다(_Backend.mode · discover).
+    auto 는 SDK 의 negotiate_auto(server/discover → 옛 서버면 initialize, -32022 면 서로 아는 판으로 한 번 더)를 그대로 쓴다."""
+    if mode == "legacy":
+        await session.initialize()
+    elif mode == "auto":
+        await _negotiate_auto(session)
+    else:
+        session.adopt(prior if prior is not None else types.DiscoverResult(
+            supported_versions=[mode], capabilities=types.ServerCapabilities(), result_type="complete"))
+    found = getattr(session, "discover_result", None)      # 새 세대로 붙었으면 discover 결과가 있다 — 없으면 옛 세대(initialize)다
+    if found is None:
+        return "legacy", None
+    return getattr(session, "protocol_version", None) or mode, found
+
+
+_LIST_PAGE_CAP = 50                 # 도구 목록 쪽 넘김 상한 — 끝나지 않는 커서가 재집계를 붙들지 않게
+
+
+async def _list_all_tools(sess):
+    """백엔드의 도구 목록 전부 — 쪽(next_cursor)이 있으면 끝까지 넘긴다(2026-07-28 은 목록 쪽 나눔을 권한다, SDK 1.x 앱은 늘 한 쪽).
+    한 쪽이면 백엔드의 답 그대로다. 쪽이 상한을 넘으면 받은 데까지로 집계하고 경고 한 줄."""
+    res = await sess.list_tools()
+    cur = getattr(res, "next_cursor", None)
+    if not cur:
+        return res
+    tools = list(res.tools)
+    for _ in range(_LIST_PAGE_CAP):
+        page = await sess.list_tools(params=types.PaginatedRequestParams(cursor=cur))
+        tools += list(page.tools)
+        cur = getattr(page, "next_cursor", None)
+        if not cur:
+            break
+    else:
+        log.warning("도구 목록 쪽이 %d쪽을 넘는다 — 받은 %d개로 집계한다(커서가 끝나지 않는 백엔드)", _LIST_PAGE_CAP, len(tools))
+    return types.ListToolsResult(tools=tools)
+
+
 class _Backend:
     """백엔드 1개에 대한 영속 ClientSession을 anyio 태스크로 들고 있는 핸들."""
 
@@ -1243,6 +1346,10 @@ class _Backend:
         self.list_fp = ""        # 목록 토큰 sha256 의 앞 12자 — 갈아 끼울지 견준다(토큰은 들고 다니지 않는다)
         self.spec_fp = ""        # 선언 지문 — 주소 · 목록 토큰은 같고 표시 이름 · read_tools 만 바뀌면 세션은 두고 재집계만 한다
         self.session: ClientSession | None = None
+        # 상주 세션이 맞춘 세대 — 'legacy'(옛 initialize 세대, SDK 1.x 앱) · 새 세대 판 글자(2026-07-28) · None(아직 모른다). 단발 세션이 이어 쓴다
+        # (_oneshot — 호출마다 server/discover 를 다시 묻지 않는다). 새 세대면 그때 받은 discover 결과도 둔다.
+        self.mode: str | None = None
+        self.discover: types.DiscoverResult | None = None
         self._ready = anyio.Event()
         self._stop = anyio.Event()
         self._failed: Exception | None = None
@@ -1251,20 +1358,17 @@ class _Backend:
         self._gen = 0
 
     async def run(self, task_status=anyio.TASK_STATUS_IGNORED):
-        """streamablehttp_client + ClientSession을 열고 stop 이벤트까지 park."""
+        """ClientSession(_mcp_session) 을 열고 세대를 맞춘 뒤(BACKEND_MCP_MODE — _mcp_handshake) stop 이벤트까지 park."""
         # 이 시작이 세울 준비 이벤트를 쥐고 들어간다 — reconnect 가 `self._ready` 를 새것으로 갈아 끼워도 기다리는 쪽은 이것을 본다.
         ready = self._ready
         try:
-            async with streamablehttp_client(self.url, headers={**self.headers, **self.list_headers},
-                                             timeout=BACKEND_HTTP_TIMEOUT_S,
-                                             sse_read_timeout=BACKEND_READ_TIMEOUT_S) as (read, write, _get_sid):
-                async with ClientSession(read, write) as session:
-                    await session.initialize()
-                    self.session = session
-                    self._failed = None
-                    ready.set()
-                    task_status.started()
-                    await self._stop.wait()
+            async with _mcp_session(self.url, {**self.headers, **self.list_headers}) as session:
+                self.mode, self.discover = await _mcp_handshake(session, BACKEND_MCP_MODE)
+                self.session = session
+                self._failed = None
+                ready.set()
+                task_status.started()
+                await self._stop.wait()
         except Exception as e:  # noqa: BLE001
             self._failed = e
             self.session = None
@@ -1375,7 +1479,7 @@ def _arg_schema_range(prop: dict) -> bool:
 def _arg_counts(tool: types.Tool) -> tuple[int, int, int]:
     """도구 하나의 (인자, 설명 있는 인자, 단위·범위가 든 인자) — 세는 법은 위 머리말. 게이트웨이가 채운 인자(_GW_FILLED)는 설명 없음으로 센다
     (앱의 실제 상태 — 채운 수는 gateway_filled 로 따로)."""
-    props = tool.inputSchema.get("properties") if isinstance(tool.inputSchema, dict) else None
+    props = tool.input_schema.get("properties") if isinstance(tool.input_schema, dict) else None
     if not isinstance(props, dict):
         return 0, 0, 0
     filled = _GW_FILLED.get(tool.name) or ()
@@ -1412,7 +1516,7 @@ def _schema_ref(node, root: dict):
 
 def _arg_nested(tool: types.Tool) -> tuple[int, int, int]:
     """도구 하나의 (중첩 인자, 그 가운데 설명 있는 것, 자유형 객체 — 맨 위 포함). 세는 법은 위 머리말."""
-    root = tool.inputSchema if isinstance(tool.inputSchema, dict) else {}
+    root = tool.input_schema if isinstance(tool.input_schema, dict) else {}
     top = root.get("properties") if isinstance(root.get("properties"), dict) else {}
     acc = {"n": 0, "d": 0, "free": 0}
     seen: set[int] = set()
@@ -1668,7 +1772,7 @@ async def _aggregate():
             continue
         try:
             with anyio.fail_after(LIVENESS_TIMEOUT_S):
-                res = await b.session.list_tools()
+                res = await _list_all_tools(b.session)
         except Exception as exc:  # noqa: BLE001 — 하나가 전체 재집계를 막으면 안 된다
             log.error("backend %s list_tools 실패·초과 (%r)", key, exc)
             # 여기서 **무응답**으로는 세션을 갈지 않는다 — 생사는 재활 패스의 탐침이 연속 횟수로 가린다(_probe_missed). 한 번에
@@ -1699,7 +1803,7 @@ async def _aggregate():
     declared_read = _DECLARED_READ                     # 한 판정(_tool_class)이 근거를 가른다 — 재집계마다 새로 채운다
     declared_read.clear()
     for key, t in collected:
-        app_hint = getattr(getattr(t, "annotations", None), "readOnlyHint", None)
+        app_hint = getattr(getattr(t, "annotations", None), "read_only_hint", None)
         hint = bool(app_hint)
         # 선언의 read_tools 는 read_tools.json 에 더해지는 박스 목록이다 — 앱이 readOnlyHint=False 를 적었으면 앱이 이긴다(GW9).
         if (not hint and app_hint is not False and key in _CONN_ACTIVE
@@ -1751,18 +1855,18 @@ async def _aggregate():
         else:
             exposed_name = t.name
         ann = getattr(t, "annotations", None)
-        in_schema, filled = _arg_fill(key, t.description, t.inputSchema)      # docstring 인자 설명 대신 채우기(A — 임시, 노출 사본만)
+        in_schema, filled = _arg_fill(key, t.description, t.input_schema)      # docstring 인자 설명 대신 채우기(A — 임시, 노출 사본만)
         if filled:
             _GW_FILLED[exposed_name] = filled
         if (key, t.name) in declared_read:
             # 선언된 읽기 도구 — 노출 사본에 readOnlyHint 를 단다(클라이언트도 읽기로 보게). 앱이 단 다른 표지는 그대로 둔다.
-            ann = ann.model_copy(update={"readOnlyHint": True}) if ann is not None else types.ToolAnnotations(readOnlyHint=True)
+            ann = ann.model_copy(update={"read_only_hint": True}) if ann is not None else types.ToolAnnotations(readOnlyHint=True)
         exposed_tools.append(
             types.Tool(
                 name=exposed_name,
                 description=_core_tagged(key, _desc_clean(t.description), tags),
                 inputSchema=in_schema,
-                **({"outputSchema": t.outputSchema} if getattr(t, "outputSchema", None) else {}),
+                **({"outputSchema": t.output_schema} if getattr(t, "output_schema", None) else {}),
                 **({"annotations": ann} if ann else {}),
                 **({"title": t.title} if getattr(t, "title", None) else {}),
                 # 패널 표지(_meta.ui · 옛 키 "ui/resourceUri")는 옮긴다 — 버리던 때는 게이트웨이에 붙은 Claude Desktop 에서 패널이 안 떴다
@@ -2140,7 +2244,7 @@ async def _revive_once_locked(tg) -> bool:
             continue
         try:
             with anyio.fail_after(LIVENESS_TIMEOUT_S):
-                res = await b.session.list_tools()
+                res = await _list_all_tools(b.session)
             _LIVENESS_MISS.pop(key, None)
             # ⚠ **이름만 비교하면 안 된다.** 설명·입력 스키마가 바뀌어도 이름은 그대로라
             #   재집계가 안 걸리고, 카탈로그가 옛 설명으로 굳는다 — 게이트웨이를 재기동해야만
@@ -2327,7 +2431,7 @@ _INSTR_MAX = 2048                          # Claude Code 가 서버 지침을 �
 def _tool_props(name: str) -> set[str]:
     """노출된 도구의 인자 이름 — 지침이 그 인자를 말할지 가른다. 도구가 없으면 빈 집합."""
     t = next((t for t in exposed_tools if t.name == name), None)
-    return set(((getattr(t, "inputSchema", None) or {}).get("properties") or {})) if t is not None else set()
+    return set(((getattr(t, "input_schema", None) or {}).get("properties") or {})) if t is not None else set()
 
 
 def _instructions() -> str:
@@ -2343,22 +2447,55 @@ def _instructions() -> str:
     return out
 
 
-fm = FastMCP("hwax-mcp-gateway", instructions=_INSTRUCTIONS)
+# MCP 서버 — SDK 2.x 의 저수준 Server(HWAXPortal docs/mcp-modernize M4). 1.x 는 FastMCP 껍데기 안의 저수준 서버(fm._mcp_server)에 처리기를
+# 데코레이터로 덮어 달았다 — 게이트웨이는 도구 · 프롬프트 · 자원을 백엔드에서 모아 다시 내는 중계라 FastMCP 의 도구 관리자를 하나도 쓰지 않았다.
+# 2.x 의 MCPServer(FastMCP 의 새 이름)도 같은 처리기 일곱을 제 관리자로 미리 달아 두므로, 껍데기를 두면 그것들을 다 갈아 끼우는 셈이라 저수준
+# Server 를 바로 쓴다. 처리기는 생성자의 on_* 대신 정의한 자리에서 add_request_handler 로 단다(_mcp_handler — 파일 안 차례가 그대로다).
+# 확장(Skills · Events — 다음 걸음)은 저수준 Server 에도 그대로 달린다 — 확장의 메서드는 add_request_handler, 광고는 _low.extensions[식별자].
+# get_tool_input_schema — 새 세대 tools/call 의 Mcp-Param-* 머리 대조가 도구 입력 스키마를 이름으로 찾는 자리다. 비우면 SDK 가 호출마다
+# tools/list 처리기(_list_tools — 보기 · 채택 셈 · 권한 거르기)를 통째로 돌려 찾는다(_streamable_http_modern._tool_input_schema).
+_low = Server("hwax-mcp-gateway", instructions=_INSTRUCTIONS, get_tool_input_schema=lambda name: _tool_input_schema(name))
 # nginx 리버스프록시(/mcp-gw/) 뒤 + 개인 Claude(다양한 도메인 Host)로 접근되므로 MCP SDK 의
 # DNS-rebinding Host 검증을 끈다 — 안 끄면 프록시가 넘긴 Host(localhost·도메인)를 거부해 421.
 # 인가는 Bearer GW_TOKEN/포털 PAT 로 별도 수행하므로 Host 화이트리스트는 불필요.
-fm.settings.transport_security = TransportSecuritySettings(enable_dns_rebinding_protection=False)
-_low = fm._mcp_server
+# ⚠ SDK 2.x 는 127.0.0.1 로 뜨는 앱에 이 검증을 **기본으로 켠다**(streamable_http_app 의 transport_security 가 None 일 때) — 그래서 늘 이 값을 준다.
+_TRANSPORT_SECURITY = TransportSecuritySettings(enable_dns_rebinding_protection=False)
+# 처리기 안의 요청 문맥 — SDK 1.x 의 `Server.request_context`(SDK 가 처리기를 부르기 전에 세우던 ContextVar)와 같은 자리다. 2.x 는 문맥을 처리기
+# 인자(ctx)로만 준다 — 처리기 어댑터(_mcp_handler)가 이 값을 세우고 _request_context() 가 읽는다. ⚠ ASGI 층(_bearer_gate)에서 세우지 마라 — D-3.
+_MCP_CTX: ContextVar[ServerRequestContext] = ContextVar("hwax_mcp_request_ctx")
 
-# stateless(HWAXPortal docs/mcp-modernize MM-3 · MM-6 — 1단계, SDK 1.x 그대로) — 게이트웨이가 MCP 세션을 쥐지 않는다. 요청마다 새 전송 · 새 서버
-# 세션이 서고(SDK streamable_http_manager._handle_stateless_request) 응답에 mcp-session-id 를 싣지 않는다. 쥔 세션이 없으니 재기동해도 사람 쪽
-# 연결이 끊기지 않는다 — 세션 방식에서는 재기동 뒤 개인 Claude 의 다음 호출이 404 Session not found 였다. 옛 세션 머리를 실어 오는 클라이언트도
-# 받는다(stateless 전송은 그 머리를 보지 않는다 — streamable_http._validate_session). 요청에 묶인 알림(related_request_id 를 단 진행 · 로그)은
-# 그 POST 의 SSE 로 간다. 버리는 것 — 묶이지 않은 서버 발 알림(대기 GET 스트림 몫 — list_changed · FastMCP ctx.report_progress 는 SDK 1.28 에서
-# 묶지 않는다)과 서버 → 클라이언트 요청(sampling · elicitation — 답이 다른 요청 · 다른 서버 세션으로 온다). 게이트웨이는 서버 발 알림 · 요청을 하나도
-# 보내지 않고 백엔드의 진행 알림도 중계하지 않는다(progress_callback 없음).
+
+def _request_context() -> ServerRequestContext:
+    """지금 처리 중인 MCP 요청의 문맥(ctx — request · session · meta · protocol_version). 처리기 밖이면 LookupError(1.x request_context 와 같은 약속).
+    request 는 HTTP 요청(Starlette Request)이고, 메모리 · 직접 연결(시험의 Client(서버))에서는 None 이다."""
+    return _MCP_CTX.get()
+
+
+def _mcp_handler(method: str, params_type, call):
+    """SDK 2.x 처리기 어댑터 — (ctx, params) 로 불려 문맥을 세우고 call(params) 를 부른다. 정의한 자리에서 _low 에 단다."""
+    async def handler(ctx: ServerRequestContext, params):
+        tok = _MCP_CTX.set(ctx)
+        try:
+            return await call(params)
+        finally:
+            _MCP_CTX.reset(tok)
+    handler.__name__ = f"_on_{method.replace('/', '_')}"
+    _low.add_request_handler(method, params_type, handler)
+    return handler
+
+
+# stateless(HWAXPortal docs/mcp-modernize MM-3 · MM-6 · M4) — 게이트웨이가 MCP 세션을 쥐지 않는다.
+#  · 새 세대(2026-07-28 — MCP-Protocol-Version 머리가 새 판)는 세션이 없는 세대다. SDK 2.x 가 이 손잡이와 상관없이 같은 자리(/mcp)에서 받는다
+#    (요청마다 _meta 의 판 · clientInfo · clientCapabilities — initialize 가 없다).
+#  · 옛 세대(initialize 핸드셰이크 — 개인 Claude 의 지금 판 · mcp-remote · SDK 1.x 클라이언트)는 이 손잡이가 가른다. 켜면(기본) 요청마다 새 전송 ·
+#    새 서버 문맥이 서고(SDK streamable_http_manager._handle_stateless_request) 응답에 mcp-session-id 를 싣지 않는다. 쥔 세션이 없으니 재기동해도
+#    사람 쪽 연결이 끊기지 않는다 — 세션 방식에서는 재기동 뒤 개인 Claude 의 다음 호출이 404 Session not found 였다. 옛 세션 머리를 실어 오는
+#    클라이언트도 받는다(stateless 전송은 그 머리를 보지 않는다). initialize 없이 불러도 받는다(born-ready).
+# 요청에 묶인 알림(진행 · 로그)은 그 POST 의 SSE 로 간다. 버리는 것 — 묶이지 않은 서버 발 알림(대기 GET 스트림 몫)과 서버 → 클라이언트 요청
+# (sampling · elicitation — SDK 2.x 는 stateless 에서 NoBackChannelError 로 거절한다). 게이트웨이는 서버 발 알림 · 요청을 하나도 보내지 않고 백엔드의
+# 진행 알림도 중계하지 않는다(progress_callback 없음).
 # 세션 번호에 기대던 것 — 근거 원장 열쇠(_request_session) · 재기동 막기(_bearer_gate 의 비우기)는 이 값을 보고 갈린다. 되돌리기 GATEWAY_STATELESS=0
-# (세션을 쥐는 종전 꼴 — 재기동 막기 · 근거 원장도 종전대로). 지금 값은 /health 의 stateless 와 기동 로그 한 줄에 보인다.
+# (옛 세대만 세션을 쥐는 종전 꼴 — 재기동 막기 · 근거 원장도 종전대로, 새 세대는 그때도 세션이 없다). 지금 값은 /health 의 stateless 와 기동 로그 한 줄에 보인다.
 STATELESS_HTTP = os.environ.get("GATEWAY_STATELESS", "1").strip() != "0"
 # 읽기 · 쓰기 한 판정(HWAXPortal docs/mcp-modernize M2 · MM-5 · MM-8 — 설명은 _tool_class 머리말). 값 셋 — shadow(기본) · 1(엄격) · 0(끔).
 #  · shadow — 한 판정을 노출 표지 · /tools-map tool_class · write · 검색 쓰기 감점에 쓰고, 여는 판정(루틴 단계 · 위임 · 상태 기다림 · 패널 · 읽기 전용
@@ -2371,10 +2508,23 @@ TOOL_CLASS_UNIFIED = TOOL_CLASS_MODE != "0"        # 한 판정을 노출 · 지
 TOOL_CLASS_STRICT = TOOL_CLASS_MODE == "1"         # 여는 판정까지 한 판정으로(1 만)
 
 
+_MCP_SDK_VERSION = importlib.metadata.version("mcp")
+
+
+def _mcp_health() -> dict:
+    """/health 의 mcp — SDK 판 · 백엔드 세대 손잡이(GATEWAY_BACKEND_MCP_MODE) · 받는 본문 상한 · 백엔드마다 지금 붙은 세대('legacy' — 옛 initialize
+    세대(SDK 1.x 앱), '2026-07-28' — 새 세대, None — 상주 세션 없음). 백엔드 키는 같은 응답의 backends 와 같은 것이다(주소 · 토큰은 없다)."""
+    return {"sdk": _MCP_SDK_VERSION, "backend_mode": BACKEND_MCP_MODE, "max_request_body": MAX_REQUEST_BODY,
+            "backend_eras": {k: (getattr(b, "mode", None) if getattr(b, "session", None) is not None else None)
+                             for k, b in sorted(backends.items())}}
+
+
 def _mcp_http_app():
-    """MCP 전송 앱(Starlette) — stateless 손잡이를 실은 뒤 짓는다. FastMCP 는 처음 부를 때 세션매니저를 한 번 짓고 그때의 설정을 쓴다."""
-    fm.settings.stateless_http = STATELESS_HTTP
-    return fm.streamable_http_app()
+    """MCP 전송 앱(Starlette) — 부를 때마다 세션매니저를 새로 짓는다(_low.session_manager 가 그것을 가리킨다). 두 세대를 한 자리(/mcp)에서 받는다.
+    세션 손잡이(옛 세대만) · Host 검증 끔 · 본문 상한을 싣는다. 옛 세대 세션 방식(GATEWAY_STATELESS=0)의 세션 수 · 쉬는 시간 상한은 SDK 1.x 처럼
+    두지 않는다(2.x 기본은 1만 개 · 30분 — 되돌리기 손잡이가 종전 꼴이어야 한다)."""
+    return _low.streamable_http_app(stateless_http=STATELESS_HTTP, transport_security=_TRANSPORT_SECURITY,
+                                    max_request_body_size=MAX_REQUEST_BODY, session_idle_timeout=None, max_sessions=None)
 
 
 def _parse_groups(raw: str | None) -> list[str]:
@@ -2854,7 +3004,7 @@ def _portal_forward_auth() -> tuple[str | None, str | None, str]:
     if not base:
         return None, None, "portal api base not configured"
     try:
-        req = _low.request_context.request
+        req = _request_context().request
         auth = req.headers.get("authorization") if req is not None else None
     except LookupError:
         auth = None
@@ -3139,7 +3289,7 @@ async def _search_conversations(arguments: dict) -> types.CallToolResult:
     if not base:
         return _fail("portal api base not configured")
     try:
-        req = _low.request_context.request
+        req = _request_context().request
         auth = req.headers.get("authorization") if req is not None else None
     except LookupError:
         auth = None
@@ -4073,7 +4223,7 @@ def _search_eval_run() -> dict:
             for p in live:
                 res = await _search_tools({"query": p["query"], "limit": 20}, groups=[SERVICE_GROUP], tuning=tun,
                                           embed=False, log_query=False)
-                body = json.loads(res.content[0].text) if not res.isError else {}
+                body = json.loads(res.content[0].text) if not res.is_error else {}
                 ranked = body.get("ranked") or []
                 ranks[name][p["id"]] = next((i for i, n in enumerate(ranked, 1) if keys.get(n) in set(p["gold"])), None)
                 purp[name][p["id"]] = (body.get("purpose") or {}).get("key")
@@ -4727,15 +4877,15 @@ def _tool_is_write(t, original: str, backend: str | None = None) -> bool:
     if TOOL_CLASS_UNIFIED:
         return _tool_class(t, backend, original)[0] == "write"       # 한 판정(MM-5) — 아래는 끈 박스의 종전 판정 그대로
     ann = getattr(t, "annotations", None)
-    if getattr(ann, "readOnlyHint", None) is True:
+    if getattr(ann, "read_only_hint", None) is True:
         return False
-    if getattr(ann, "destructiveHint", None) is True:
+    if getattr(ann, "destructive_hint", None) is True:
         return True
     if backend is not None:
         _read_base_sync()
     if backend is not None and f"{backend}:{original}" in READ_OVERRIDE:
         return False       # 앱이 readOnlyHint=False 를 적었어도 포털이 읽기로 다루는 도구(read_tools.json override — 사용자 결정으로만)
-    if getattr(ann, "readOnlyHint", None) is False:
+    if getattr(ann, "read_only_hint", None) is False:
         return True
     if not _WRITE_NAME.search(original) or _READ_NAME_HINT.search(original):
         return False
@@ -5118,7 +5268,7 @@ async def _search_tools(arguments: dict, *, groups: list[str] | None = None, tun
         save_report·advanced), `anyOf` 인자는 type 이 없어 `any` 로 보였으며 enum·default·설명도 빠졌다. 설명도 220자에서
         잘라 docstring 의 인자 설명(job 의 값 목록)이 사라졌다. 운영 창이 1,048,576 토큰이라 결과 8~20건의 전체 스키마는
         묶이지 않는다. 작은 창의 소비자(에이전트 서버 웹 챗)는 자기 쪽 상한(TOOL_RESULT_MAX)으로 자른다."""
-        sch = getattr(t, "inputSchema", None) or {}
+        sch = getattr(t, "input_schema", None) or {}
         out = {
             "required": sch.get("required") or [],
             "properties": sch.get("properties") or {},
@@ -5131,7 +5281,7 @@ async def _search_tools(arguments: dict, *, groups: list[str] | None = None, tun
     def _args_brief(t) -> dict:
         """기본 — 필수 인자의 스키마와 선택 인자의 이름만(HG-12). 응답이 도구 설명 전문(각 수천 자)과 스키마를 그대로 실어 LLM 문맥을
         먹었다(10-25 PLM-23). 선택 인자는 이름을 남긴다 — 빼면 모르는 인자가 된다(종전 13번째부터 안 보이던 사고). 전부는 detail=true."""
-        sch = getattr(t, "inputSchema", None) or {}
+        sch = getattr(t, "input_schema", None) or {}
         req = list(sch.get("required") or [])
         props = sch.get("properties") or {}
         out = {"required": req, "properties": {k: props[k] for k in req if k in props}}
@@ -5791,7 +5941,7 @@ async def _agents_json(args: dict) -> list[dict]:
     """AIDataHub 의 list_agents 를 **정상 경로**로 부른다 — 인가·캐시·감사가 그대로 적용된다
     (권한 없는 사람은 여기서 막힌다). 결과는 JSON 배열이어야 하고, 아니면 빈 목록이다."""
     res = await _call_tool("list_agents", args)
-    if getattr(res, "isError", False):
+    if getattr(res, "is_error", False):
         return []
     out: list[dict] = []
     for c in (getattr(res, "content", None) or []):
@@ -5982,7 +6132,7 @@ def _request_session() -> str:
     if STATELESS_HTTP:
         return ""
     try:
-        req = _low.request_context.request
+        req = _request_context().request
     except LookupError:
         return ""
     raw = req.headers.get("mcp-session-id") if req is not None else None
@@ -6870,7 +7020,7 @@ class _RoutineError(Exception):
 def _caller_bearer() -> str:
     """포털로 넘길 호출자 Authorization — 사람 PAT 만. 게이트웨이 공유 비밀이거나 없으면 ''."""
     try:
-        req = _low.request_context.request
+        req = _request_context().request
     except LookupError:
         return ""
     auth = ((req.headers.get("authorization") if req is not None else None) or "").strip()
@@ -7337,7 +7487,7 @@ def _onto_pick(query: str, type_arg: str, vocab_types: dict) -> tuple[list[str],
 def _onto_json(res):
     """허브 답 → (사전, 거절 까닭). 오류 · 봉투 실패면 (None, 까닭), JSON 객체가 아니면 (None, '꼴이 다르다')."""
     text = _rt_text(res)
-    if getattr(res, "isError", False) or _envelope_reason(res):
+    if getattr(res, "is_error", False) or _envelope_reason(res):
         return None, (_envelope_reason(res) or text or "오류")[:300]
     try:
         obj = json.loads(text)
@@ -7604,7 +7754,7 @@ async def _artifact_to_ste(a: dict) -> types.CallToolResult:
     async def chunk(off: int) -> dict:
         res = await _call_tool_body(dl, {**base_args, "offset": off})
         text = _rt_text(res)
-        if getattr(res, "isError", False):
+        if getattr(res, "is_error", False):
             raise _SteUploadAbort(f"StepForge 조각(offset {off}) — {text[:300] or '오류'}")
         try:
             body = json.loads(text)
@@ -7868,7 +8018,7 @@ async def _gas_transport(a: dict) -> types.CallToolResult:
             body = json.loads(text)
         except ValueError:
             body = None
-        if getattr(res, "isError", False) or not isinstance(body, dict) or body.get("error"):
+        if getattr(res, "is_error", False) or not isinstance(body, dict) or body.get("error"):
             mats.append({"material_id": i, "error": (str(body.get("error")) if isinstance(body, dict) and body.get("error") else text or "오류")[:300]})
             continue
         rows = ((body.get("domains") or {}).get("physical") or []) if isinstance(body.get("domains"), dict) else []
@@ -7981,7 +8131,7 @@ async def _reliab_conditions(a: dict) -> types.CallToolResult:
             body = json.loads(text)
         except ValueError:
             body = None
-        if getattr(res, "isError", False) or not isinstance(body, dict) or body.get("error"):
+        if getattr(res, "is_error", False) or not isinstance(body, dict) or body.get("error"):
             err = body.get("error") if isinstance(body, dict) and body.get("error") else text
             return done(False, error=f"TestScope {what}을 받지 못했다", detail=str(err or "오류")[:300])
         bodies.append(body)
@@ -8484,7 +8634,7 @@ async def _fig_keep(backend: str, original: str, res):
                  if getattr(c, "type", None) == "image" and isinstance(getattr(c, "data", None), str)]
         # 실패 결과는 두지 않고 손대지 않는다 — 봉투 판정(_envelope_reason)은 structuredContent 의 오류도 본다. 그림만 든 결과에 글 블록을 덧붙이면
         # 그 글이 '첫 글 블록' 이 되어 루틴 원장이 그 실패를 ok 로 적었다(반대 검토 8).
-        if not datas or getattr(res, "isError", False) or _looks_failed(res) or _envelope_reason(res):
+        if not datas or getattr(res, "is_error", False) or _looks_failed(res) or _envelope_reason(res):
             return res
         owner = _request_user()
         if not owner or _request_panel() is not None:
@@ -8519,7 +8669,7 @@ def _fig_public_base() -> str | None:
     """이 호출자의 PC 가 게이트웨이에 닿는 주소의 앞부분 — nginx 를 거쳤으면 그 머리(X-Forwarded-Host · Proto) + /mcp-gw, 사람 PAT 로 게이트웨이에
     바로 붙었으면 그 Host. 박스 안 서비스(웹 챗 · 심의 · 절차 — 사람 PC 가 아니다)가 부른 것이면 None — 안쪽 주소를 사람에게 내주지 않는다."""
     try:
-        req = _low.request_context.request
+        req = _request_context().request
     except LookupError:
         return None
     if req is None:
@@ -8741,7 +8891,7 @@ def _fig_doc_tool(original: str) -> str:
 
 def _fig_doc_err(res) -> str | None:
     """MXWP 호출의 답이 실패면 그 까닭(FastMCP 머리 'Error executing tool X: ' 와 PC 설정 안내는 뗀다), 성공이면 None."""
-    if getattr(res, "isError", False):
+    if getattr(res, "is_error", False):
         text = re.sub(r"^Error executing tool \S+: ", "", _rt_text(res).strip())
         return text.split(_FIG_DOC_STDIO_HELP, 1)[0].strip() or "오류로 답했다"
     return _envelope_reason(res)
@@ -8759,7 +8909,7 @@ def _fig_doc_arg(a: dict, key: str) -> str:
 
 def _fig_doc_json(res) -> dict:
     """성공한 MXWP 답의 객체 — structuredContent, 없으면 첫 글 블록의 JSON."""
-    sc = getattr(res, "structuredContent", None)
+    sc = getattr(res, "structured_content", None)
     if isinstance(sc, dict):
         return sc
     try:
@@ -9298,7 +9448,7 @@ async def _res_sweep_loop() -> None:
 def _request_result_ref() -> bool:
     """이 요청이 결과 손잡이를 청한 연결인가 — 게이트웨이가 PAT 분기에서만 싣는 머리(RESULT_HEADER)를 읽는다. 문맥이 없으면 아니다."""
     try:
-        req = _low.request_context.request
+        req = _request_context().request
     except LookupError:
         return False
     h = req.headers if req is not None else {}
@@ -9316,7 +9466,7 @@ def _res_split(res) -> tuple[str, object, list] | None:
         else:
             keep.append(c)
     text = "\n".join(texts)
-    sc = getattr(res, "structuredContent", None)
+    sc = getattr(res, "structured_content", None)
     if sc is not None:
         sjson = json.dumps(sc, ensure_ascii=False, separators=(",", ":"), default=str)
         if len(sjson) > len(text):
@@ -9349,7 +9499,7 @@ def _res_inner_name(name: str, arguments) -> str:
 async def _res_keep(name: str, arguments, res):
     """바깥 호출의 큰 결과를 머리 + 손잡이로 줄인 **사본**을 준다 — 실패 · 작은 결과 · 주인 없음 · result_* 자신 · 저장 실패면 그대로다.
     ⚠ 던지지 않는다 — 결과 손잡이가 도구 결과를 막으면 안 된다(저장이 안 되면 원문을 준다)."""
-    if res is None or not isinstance(res, types.CallToolResult) or res.isError:
+    if res is None or not isinstance(res, types.CallToolResult) or res.is_error:
         return res
     try:
         tool = _res_inner_name(name, arguments)
@@ -9370,7 +9520,7 @@ async def _res_keep(name: str, arguments, res):
         blocks = ([types.TextContent(type="text", text=head)] if head else []) + [
             types.TextContent(type="text", text=json.dumps(handle, ensure_ascii=False, separators=(",", ":")))]
         return res.model_copy(update={"content": blocks + keep,
-                                      "structuredContent": None if sc is None else {**handle, "head": head}})
+                                      "structured_content": None if sc is None else {**handle, "head": head}})
     except Exception as exc:  # noqa: BLE001 — 결과 손잡이가 도구 결과를 막으면 안 된다
         log.warning("결과 손잡이 실패(%s) — 원문을 그대로 준다: %r", name, exc)
         return res
@@ -9421,7 +9571,7 @@ def _schema_listed(tools: list) -> list:
     """drop 모드의 tools/list 사본 — 빈 껍데기 출력 스키마를 뗀다. 다른 모드 · 필드 있는 스키마는 그대로(같은 객체)."""
     if RESULT_DEDUP != "drop":
         return tools
-    return [t.model_copy(update={"outputSchema": None}) if getattr(t, "outputSchema", None) and _schema_bare(t.outputSchema) else t
+    return [t.model_copy(update={"output_schema": None}) if getattr(t, "output_schema", None) and _schema_bare(t.output_schema) else t
             for t in tools]
 
 
@@ -9458,7 +9608,7 @@ _NO_JSON = object()
 
 def _res_dedup(name: str, arguments, res):
     """바깥 호출 결과의 두 벌을 정리한 **사본** — 위 머리말. 바꿀 것이 없으면 그대로(같은 객체). ⚠ 던지지 않는다(정리가 결과를 막으면 안 된다)."""
-    if RESULT_DEDUP == "0" or not isinstance(res, types.CallToolResult) or res.isError or res.structuredContent is None:
+    if RESULT_DEDUP == "0" or not isinstance(res, types.CallToolResult) or res.is_error or res.structured_content is None:
         return res
     try:
         if _request_panel() is not None:
@@ -9472,7 +9622,7 @@ def _res_dedup(name: str, arguments, res):
         idx = [i for i, c in enumerate(blocks) if getattr(c, "type", None) == "text" and isinstance(getattr(c, "text", None), str)
                and not (FIG_STORE_ON and c.text.startswith(_FIG_NOTE_HEADS))]
         texts = [blocks[i].text for i in idx]
-        kind = _sc_dup_kind(texts, res.structuredContent)
+        kind = _sc_dup_kind(texts, res.structured_content)
         if kind is None:
             return res
         upd: dict = {}
@@ -9483,11 +9633,11 @@ def _res_dedup(name: str, arguments, res):
                 _DEDUP_STAT["saved_chars"] += len(texts[0]) - len(compact)
                 blocks[idx[0]] = blocks[idx[0]].model_copy(update={"text": compact})
                 upd["content"] = blocks
-        if RESULT_DEDUP == "drop" and (t is None or _schema_bare(getattr(t, "outputSchema", None))):
+        if RESULT_DEDUP == "drop" and (t is None or _schema_bare(getattr(t, "output_schema", None))):
             # 구조를 뗀다 — 남는 글(촘촘히 다시 쓴 것)과 같은 값이다. 뗀 몫은 그 글의 길이로 어림한다
             _DEDUP_STAT["dropped"] += 1
             _DEDUP_STAT["saved_chars"] += sum(len(getattr(blocks[i], "text", "")) for i in idx)
-            upd["structuredContent"] = None
+            upd["structured_content"] = None
         return res.model_copy(update=upd) if upd else res
     except Exception as exc:  # noqa: BLE001 — 정리가 도구 결과를 막으면 안 된다
         log.warning("구조 결과 두 벌 정리 실패(%s) — 원문을 그대로 준다: %r", name, exc)
@@ -9859,11 +10009,11 @@ def _ix_result_text(res, exc) -> tuple[str, bool]:
             texts.append(got)
             parsed.append(obj)
     text = "\n".join(texts)
-    sc = res.structuredContent
+    sc = res.structured_content
     if sc is not None and not (len(parsed) == 1 and parsed[0] is not None and parsed[0] == sc):
         sj = json.dumps(_ix_mask(sc), ensure_ascii=False, separators=(",", ":"), default=str)
         text = f"{text}\n{sj}" if text else sj
-    return text, bool(res.isError)
+    return text, bool(res.is_error)
 
 
 def _ix_line(ev: dict) -> bytes:
@@ -9900,10 +10050,11 @@ def _ix_drop(n: int) -> None:
 
 
 def _ix_client() -> str:
-    """이 세션의 initialize clientInfo — 'name/version'(판이 없으면 이름만), 모르면 ''. ⚠ stateless(STATELESS_HTTP)에서는 요청마다 새 서버 세션이라
-    initialize 가 아닌 호출의 세션은 clientInfo 를 모른다 — '' 다(HWAXPortal docs/mcp-modernize — 1단계의 알려진 손실)."""
+    """이 호출의 clientInfo — 'name/version'(판이 없으면 이름만), 모르면 ''. 새 세대(2026-07-28) 요청은 요청마다 `_meta` 에 clientInfo 를 싣고
+    SDK 2.x 가 그것을 문맥의 client_params 로 세운다 — 그래서 늘 안다. ⚠ 옛 세대 stateless(STATELESS_HTTP)에서는 요청마다 새 서버 문맥이라
+    initialize 가 아닌 호출은 clientInfo 를 모른다 — '' 다(HWAXPortal docs/mcp-modernize — 1단계의 알려진 손실, 새 세대 클라이언트에서는 없다)."""
     try:
-        ci = getattr(getattr(getattr(_low.request_context, "session", None), "client_params", None), "clientInfo", None)
+        ci = getattr(getattr(getattr(_request_context(), "session", None), "client_params", None), "client_info", None)
         name, ver = str(getattr(ci, "name", "") or "").strip(), str(getattr(ci, "version", "") or "").strip()
     except Exception:  # noqa: BLE001 — LookupError(문맥 없음) 포함
         return ""
@@ -10677,13 +10828,13 @@ def _routine_read_legacy(t, backend: str, original: str, *, by_name: bool = True
     if key in _routine_read_deny():
         return False
     ann = getattr(t, "annotations", None)
-    if getattr(ann, "destructiveHint", None) is True:
+    if getattr(ann, "destructive_hint", None) is True:
         return False
     if key in READ_OVERRIDE:
         return True        # 앱이 readOnlyHint=False 를 적었어도 포털이 읽기로 다루는 도구(read_tools.json override — 사용자 결정으로만)
-    if getattr(ann, "readOnlyHint", None) is False:
+    if getattr(ann, "read_only_hint", None) is False:
         return False
-    if getattr(ann, "readOnlyHint", None) is True:
+    if getattr(ann, "read_only_hint", None) is True:
         return True
     if key in _routine_read_tools():
         return True
@@ -10735,11 +10886,11 @@ def _tool_class(t, backend: str | None, original: str, lists: tuple | None = Non
             return "write", "deny"
     else:
         reads = deny = frozenset()
-    if getattr(ann, "destructiveHint", None) is True:
+    if getattr(ann, "destructive_hint", None) is True:
         return "write", "app_annotation"
     if key is not None and key in READ_OVERRIDE:
         return "read", "override"
-    hint = getattr(ann, "readOnlyHint", None)
+    hint = getattr(ann, "read_only_hint", None)
     if hint is False:
         return "write", "app_annotation"
     if key is not None and (backend, original) in _DECLARED_READ:
@@ -10756,13 +10907,13 @@ def _tool_class(t, backend: str | None, original: str, lists: tuple | None = Non
 def _exposed_ann(t, backend: str, original: str, lists: tuple | None = None):
     """노출 사본에 실을 annotations — 바꿀 것이 없으면 None. 앱이 readOnlyHint 를 적었으면 늘 None(앱 값 그대로 — MM-5 '느슨하게 바꾸지 않는다')."""
     ann = getattr(t, "annotations", None)
-    if getattr(ann, "readOnlyHint", None) is not None:
+    if getattr(ann, "read_only_hint", None) is not None:
         return None
     cls = _tool_class(t, backend, original, lists)[0]
     if cls == "unknown":
         return None
     flag = cls == "read"
-    return ann.model_copy(update={"readOnlyHint": flag}) if ann is not None else types.ToolAnnotations(readOnlyHint=flag)
+    return ann.model_copy(update={"read_only_hint": flag}) if ann is not None else types.ToolAnnotations(readOnlyHint=flag)
 
 
 def _class_listed(tools: list) -> list:
@@ -10789,12 +10940,12 @@ def _readonly_legacy_ok(t, backend: str, original: str) -> bool:
     if k in _routine_read_deny():
         return False
     ann = getattr(t, "annotations", None)
-    if getattr(ann, "destructiveHint", None) is True:
+    if getattr(ann, "destructive_hint", None) is True:
         return False
     if k in READ_TOOLS:
         return True
     if k in _read_tools_local()["tools"]:
-        return getattr(ann, "readOnlyHint", None) is not False
+        return getattr(ann, "read_only_hint", None) is not False
     return bool(tool_readonly_hint.get((backend, original)))
 
 
@@ -10949,7 +11100,7 @@ async def _routine_call(a: dict) -> types.CallToolResult:
         _ROUTINE_CORR.reset(tok)
     ms = round((time.monotonic() - t0) * 1000)
     text = _rt_text(res)
-    ok = not getattr(res, "isError", False) and not _envelope_reason(res)
+    ok = not getattr(res, "is_error", False) and not _envelope_reason(res)
     try:
         rec = await _routine_portal("POST", f"/runs/{qr}/calls", body={
             "step": step, "backend": resolved[0], "tool": resolved[1], "args": inner, "ok": ok, "ms": ms,
@@ -10971,7 +11122,7 @@ async def _routine_call(a: dict) -> types.CallToolResult:
     else:
         body = list(getattr(res, "content", None) or [])
     return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps(head, ensure_ascii=False))] + body,
-                                isError=bool(getattr(res, "isError", False)))
+                                isError=bool(getattr(res, "is_error", False)))
 
 
 def _rt_report_id(res) -> str | None:
@@ -10995,7 +11146,7 @@ def _rt_job_id(res) -> str | None:
     except ValueError:
         obj = None
     if not isinstance(obj, dict):
-        obj = getattr(res, "structuredContent", None)
+        obj = getattr(res, "structured_content", None)
     jid = str(obj.get("job_id") or "").strip() if isinstance(obj, dict) else ""
     return jid or None
 
@@ -11015,7 +11166,7 @@ async def _rt_fold_orphan(run_id: str, step: str, res) -> str:
         try:
             got = await _call_tool_body(exposed, {"job_id": job_id})
             env = _envelope_reason(got)
-            why = _clip(env or _rt_text(got) or "오류로 답했다", 200) if getattr(got, "isError", False) or env else ""
+            why = _clip(env or _rt_text(got) or "오류로 답했다", 200) if getattr(got, "is_error", False) or env else ""
         except Exception as exc:  # noqa: BLE001 — 접기 실패로 포털의 까닭을 잃지 않는다
             why = type(exc).__name__
         finally:
@@ -11059,7 +11210,7 @@ async def _routine_report(a: dict) -> types.CallToolResult:
                                                       "blocks": ra.get("blocks") or {}, "tags": ra.get("tags") or []})
             finally:
                 _ROUTINE_CORR.reset(tok)
-            rid = None if getattr(res, "isError", False) else _rt_report_id(res)
+            rid = None if getattr(res, "is_error", False) else _rt_report_id(res)
             if rid is None:
                 err = _clip(_envelope_reason(res) or _rt_text(res) or "보고서 id 가 없다", 500)
         await _routine_portal("POST", f"/runs/{qr}/ra", body={"report_id": rid} if rid else {"error": err})
@@ -11080,7 +11231,6 @@ def _rt_chain(steps) -> str:
     return " → ".join(str(s.get("title") or s.get("id") or "") for s in steps or [] if isinstance(s, dict))
 
 
-@_low.list_prompts()
 async def _list_prompts() -> list[types.Prompt]:
     """부른 사람이 볼 수 있는 루틴(내 것 + 공개된 것, 보관 제외)마다 routine-<루틴 id>. 공유 비밀(GW_TOKEN) · 익명은 사람이 아니라 빈 목록이고
     포털이 답하지 않아도 빈 목록이다 — 클라이언트가 붙을 때 부르는 목록이라 여기서 터지면 연결이 오류로 보인다."""
@@ -11168,12 +11318,12 @@ def _purpose_prompt_get(key: str, arguments: dict | None) -> types.GetPromptResu
     groups = _request_groups()
     hit = next(((p, lv) for p, lv in _purposes_for({t.name for t in _visible_tools(groups)}) if p["key"] == key), None)
     if hit is None:
-        raise McpError(types.ErrorData(code=types.INVALID_PARAMS, message=(
+        raise MCPError.from_error_data(types.ErrorData(code=types.INVALID_PARAMS, message=(
             f"모르는 프롬프트: {PURPOSE_PROMPT_PREFIX}{key} — 목적 표에 없거나 이 박스 · 이 계정에서 그 목적의 단계가 하나도 안 보인다")))
     args = {str(k): "" if v is None else str(v) for k, v in (arguments or {}).items()}
     extra = sorted(set(args) - {"task"})
     if extra:
-        raise McpError(types.ErrorData(code=types.INVALID_PARAMS, message=f"이 목적 프롬프트에 없는 입력: {', '.join(extra)}(있는 것: task)"))
+        raise MCPError.from_error_data(types.ErrorData(code=types.INVALID_PARAMS, message=f"이 목적 프롬프트에 없는 입력: {', '.join(extra)}(있는 것: task)"))
     p, lv = hit
     tool_of = {t.name: t for t in list(exposed_tools) + _local_tools()}
     _adopt("prompt", f"{PURPOSE_PROMPT_PREFIX}{key}")
@@ -11221,7 +11371,6 @@ def _rt_prompt_text(rid: str, plan: dict, inputs: dict) -> str:
     ])
 
 
-@_low.get_prompt()
 async def _get_prompt(name: str, arguments: dict[str, str] | None) -> types.GetPromptResult:
     """routine-<루틴 id> → 계획(GET /routines/{id}/plan)의 vars 로 인자를 본다 — 없는 입력 · 빠진 필수는 실행을 만들기 전에 오류로 말한다.
     purpose-<목적 키>(M3 — 사람 PAT · 손잡이를 켠 박스) → 목적 표의 차례 · 입구 · 확인할 쓰기 글(_purpose_prompt_get)."""
@@ -11231,29 +11380,41 @@ async def _get_prompt(name: str, arguments: dict[str, str] | None) -> types.GetP
     rid = (name[len(_RT_PROMPT_PREFIX):] if name.startswith(_RT_PROMPT_PREFIX) and _request_panel() is None
            and _request_service() is None else "")
     if not rid:
-        raise McpError(types.ErrorData(code=types.INVALID_PARAMS,
+        raise MCPError.from_error_data(types.ErrorData(code=types.INVALID_PARAMS,
                                        message=f"모르는 프롬프트: {name} — 이 게이트웨이의 프롬프트는 routine-<루틴 id>"
                                                + (" · purpose-<목적 키>(사람 PAT)" if PURPOSE_PROMPTS_ON else "") + " 다"))
     try:
         plan = await _routine_portal("GET", f"/routines/{quote(rid, safe='')}/plan")
     except _RoutineError as exc:
-        raise McpError(types.ErrorData(code=types.INVALID_REQUEST, message=str(exc))) from None
+        raise MCPError.from_error_data(types.ErrorData(code=types.INVALID_REQUEST, message=str(exc))) from None
     vars_ = [v for v in plan.get("vars") or [] if isinstance(v, dict) and v.get("key")]
     args = {str(k): "" if v is None else str(v) for k, v in (arguments or {}).items()}
     known = {str(v["key"]) for v in vars_}
     extra = sorted(set(args) - known)
     if extra:
-        raise McpError(types.ErrorData(code=types.INVALID_PARAMS, message=(
+        raise MCPError.from_error_data(types.ErrorData(code=types.INVALID_PARAMS, message=(
             f"이 루틴에 없는 입력: {', '.join(extra)}(있는 것: {', '.join(sorted(known)) or '없음'})")))
     inputs = {k: v for k, v in args.items() if v.strip()}
     # 필수의 기본은 참이다(포털 Var.required = True) — 클라이언트는 안 준 인자를 빈 글로 보내기도 해서 빈 글도 빠진 것으로 본다
     missing = [f"{v.get('label') or v['key']}({v['key']})" for v in vars_ if v.get("required", True) is not False and v["key"] not in inputs]
     if missing:
-        raise McpError(types.ErrorData(code=types.INVALID_PARAMS, message=f"필수 입력이 없다 — {', '.join(missing)}"))
+        raise MCPError.from_error_data(types.ErrorData(code=types.INVALID_PARAMS, message=f"필수 입력이 없다 — {', '.join(missing)}"))
     _adopt("prompt", "routine")                       # 루틴 id 는 싣지 않는다 — 갈래만 센다
     return types.GetPromptResult(
         description=f"분석 루틴 — {plan.get('title') or rid}",
         messages=[types.PromptMessage(role="user", content=types.TextContent(type="text", text=_rt_prompt_text(rid, plan, inputs)))])
+
+
+async def _on_list_prompts(params) -> types.ListPromptsResult:
+    return types.ListPromptsResult(prompts=await _list_prompts())
+
+
+async def _on_get_prompt(params: types.GetPromptRequestParams) -> types.GetPromptResult:
+    return await _get_prompt(params.name, params.arguments)
+
+
+_mcp_handler("prompts/list", types.PaginatedRequestParams, _on_list_prompts)
+_mcp_handler("prompts/get", types.GetPromptRequestParams, _on_get_prompt)
 
 
 def _local_tools() -> list[types.Tool]:
@@ -11363,7 +11524,7 @@ def _request_groups() -> list[str]:
     """현재 요청 헤더(X-HWAX-Groups)에서 caller groups 추출.
     요청 컨텍스트·헤더가 없으면 [](=제한 백엔드는 숨김 → fail-closed)."""
     try:
-        req = _low.request_context.request
+        req = _request_context().request
     except LookupError:
         return []
     raw = req.headers.get(GROUPS_HEADER) if req is not None else None
@@ -11373,7 +11534,7 @@ def _request_groups() -> list[str]:
 def _request_muted() -> set[str]:
     """이 요청의 호출자가 포털에서 끈 앱(게이트웨이 앱 키). 헤더는 게이트웨이가 PAT 분기에서만 싣는다."""
     try:
-        req = _low.request_context.request
+        req = _request_context().request
     except LookupError:
         return set()
     raw = req.headers.get(MUTED_HEADER) if req is not None else None
@@ -11383,7 +11544,7 @@ def _request_muted() -> set[str]:
 def _request_view() -> tuple[str, tuple[str, ...], str]:
     """이 요청의 개인 보기 · 영역 · 출처(E-4) — 게이트웨이가 PAT 분기에서 정해 싣는다. 머리가 없으면(GW_TOKEN · 웹 챗 · 절차 · 요청 문맥 없음) 전체다."""
     try:
-        req = _low.request_context.request
+        req = _request_context().request
     except LookupError:
         return "full", (), ""
     h = req.headers if req is not None else {}
@@ -11394,7 +11555,7 @@ def _request_view() -> tuple[str, tuple[str, ...], str]:
 def _request_purpose() -> str:
     """검증된 PAT 이 말한 호출 목적. 없으면 ''(=면제 없음, fail-closed)."""
     try:
-        req = _low.request_context.request
+        req = _request_context().request
     except LookupError:
         return ""
     raw = req.headers.get(PURPOSE_HEADER) if req is not None else None
@@ -11416,7 +11577,7 @@ def _request_corr() -> str:
     if routine:
         return routine
     try:
-        req = _low.request_context.request
+        req = _request_context().request
     except LookupError:
         return ""
     raw = req.headers.get(CORR_HEADER) if req is not None else None
@@ -11426,7 +11587,7 @@ def _request_corr() -> str:
 def _request_user() -> str:
     """현재 요청 헤더(X-HWAX-User)의 호출자 이메일. 없으면 ''(=위임 없음)."""
     try:
-        req = _low.request_context.request
+        req = _request_context().request
     except LookupError:
         return ""
     raw = req.headers.get(USER_HEADER) if req is not None else None
@@ -11456,10 +11617,11 @@ def _clean_ip(host) -> str:
 
 def _request_ip() -> str:
     """이 호출이 온 주소. nginx 를 거친 요청은 uvicorn 이 이미 nginx 의 `$remote_addr` 로 바꿔 두었다(D-2).
-    ⚠ ContextVar 로 옮기지 마라 — 핸들러는 세션 태스크에서 돌아 첫 요청(initialize) 값으로 굳는다(D-3).
+    ⚠ ASGI 층에서 세운 ContextVar 로 옮기지 마라 — 핸들러는 세션 태스크에서 돌아 첫 요청(initialize) 값으로 굳는다(D-3). 처리기 문맥
+    (_request_context — 처리기 어댑터가 요청마다 처리기 안에서 세운다, SDK 1.x 의 request_context 와 같은 자리)에서만 읽는다.
     어떤 이유로든 못 읽으면 '' — 여기서 터지면 `_audit` 의 except 가 **줄 전체**를 삼킨다(D-4)."""
     try:
-        req = _low.request_context.request
+        req = _request_context().request
         return _clean_ip(getattr(getattr(req, "client", None), "host", None))
     except Exception:  # noqa: BLE001 — LookupError(컨텍스트 없음) 포함
         return ""
@@ -11468,7 +11630,7 @@ def _request_ip() -> str:
 def _request_via() -> str:
     """이 호출이 들어온 자격(게이트웨이가 인증 분기에서 싣는다). 없으면 ''."""
     try:
-        req = _low.request_context.request
+        req = _request_context().request
     except LookupError:
         return ""
     raw = req.headers.get(VIA_HEADER) if req is not None else None
@@ -11480,7 +11642,7 @@ def _request_audit_for() -> str:
     ⚠ 감사 줄(_audit)만 부른다. 권한 · 위임 · 신원 · 캐시 · 가림에서 부르면 검증하지 않은 주장이 동작을 바꾼다(시험이 부르는 자리를 고정한다).
     어떤 이유로든 못 읽으면 '' — 여기서 터지면 `_audit` 의 except 가 줄 전체를 삼킨다."""
     try:
-        req = _low.request_context.request
+        req = _request_context().request
         if req is None or _request_via() != "gw-token":
             return ""
         v = unquote(str(req.headers.get(AUDIT_FOR_HEADER) or "")).strip().lower()
@@ -11520,7 +11682,7 @@ def _request_panel() -> dict | None:
     """이 요청이 패널 PAT 로 들어왔으면 그 범위 {app, uri}, 아니면 None. 헤더는 게이트웨이가 패널 분기에서만 싣는다(클라이언트 사본은 버린다).
     ⚠ 헤더가 있는데 못 읽으면 **아무것도 열지 않는 범위**를 돌려준다 — None(일반 요청)으로 떨어뜨리면 패널 요청이 그 사람의 시야 전부가 된다."""
     try:
-        req = _low.request_context.request
+        req = _request_context().request
     except LookupError:
         return None
     raw = req.headers.get(PANEL_HEADER) if req is not None else None
@@ -11593,7 +11755,7 @@ def _request_service() -> dict | None:
     ⚠ 머리가 있는데 작업 꼴이 아니면 **아무것도 열지 않는 작업**(job '')을 돌려준다 — None(일반 요청)으로 떨어뜨리면 정책을 건너뛰는 그룹을 단
     채로 사람 요청처럼 돈다. jti8 은 감사 note 만 쓴다 — 인증 미들웨어가 검증한 그 토큰(Authorization, 두 번 실리면 이미 거절됐다)에서 읽는다."""
     try:
-        req = _low.request_context.request
+        req = _request_context().request
     except LookupError:
         return None
     raw = req.headers.get(SERVICE_HEADER) if req is not None else None
@@ -11715,7 +11877,7 @@ def _service_health() -> dict:
 def _request_readonly() -> bool:
     """이 호출이 읽기 전용 포털 PAT 로 들어왔나(게이트웨이가 PAT 분기에서만 싣는다 — 클라이언트 사본은 버린다)."""
     try:
-        req = _low.request_context.request
+        req = _request_context().request
     except LookupError:
         return False
     return bool(req is not None and (req.headers.get(READONLY_HEADER) or "").strip() == "1")
@@ -11792,9 +11954,9 @@ def _tool_by_route(backend: str, original: str):
 def _label_block(backend: str, original: str) -> str | None:
     """앱 표지가 읽기를 막나 — 'destructiveHint' · 'readOnlyHint=False' 또는 None(관리자 보기 · PATCH 경고가 쓴다)."""
     ann = getattr(_tool_by_route(backend, original), "annotations", None)
-    if getattr(ann, "destructiveHint", None) is True:
+    if getattr(ann, "destructive_hint", None) is True:
         return "destructiveHint"
-    return "readOnlyHint=False" if getattr(ann, "readOnlyHint", None) is False else None
+    return "readOnlyHint=False" if getattr(ann, "read_only_hint", None) is False else None
 
 
 # 읽기 전용 거절 글의 까닭 표지 — 부른 앱이 이 낱말로 '읽기 전용이라 막혔다' 를 가른다(GW-02). 앞머리 `read_only:` 는 그대로다(리스크 앱이 그것으로 판정한다).
@@ -11845,19 +12007,19 @@ def _readonly_denial(name: str, arguments: dict) -> str:
         # 적었으면 막는다(앱 표지보다 느슨하게 바꾸지 않는다 — 루틴 · 패널 판정과 같다). override 는 그대로 연다(사용자 결정).
         if _tool_class(tb, key, orig)[0] == "read":
             return ""
-        if getattr(ann, "destructiveHint", None) is True:
+        if getattr(ann, "destructive_hint", None) is True:
             return f"read_only: '{name}' — {_RO_WHY}은 부를 수 없다 — 앱이 이 도구에 destructiveHint(되돌리기 어려운 쓰기)를 달았다."
-        if getattr(ann, "readOnlyHint", None) is False and k in (READ_TOOLS | _read_tools_local()["tools"]):
+        if getattr(ann, "read_only_hint", None) is False and k in (READ_TOOLS | _read_tools_local()["tools"]):
             return (f"read_only: '{name}' — {_RO_WHY}은 부를 수 없다 — 읽기 목록에 '{k}' 가 있지만 앱이 이 도구에 readOnlyHint=False(쓰기)를 "
                     "달았다. 앱 표지가 이긴다 — 앱이 표지를 고치거나, 사용자 결정으로 추적 read_tools.json 의 override 에 둔다.")
         return (f"read_only: '{name}' — {_RO_WHY}은 조회 도구만 부른다. 이 도구가 조회라면 운영자가 게이트웨이 "
                 f"read_tools.json(또는 박스 덧씌우기 read_tools.local.json — 재기동 없이 먹는다)에 '{k}' 를 더하거나, 앱이 그 도구에 readOnlyHint 를 단다.")
-    if getattr(ann, "destructiveHint", None) is True:
+    if getattr(ann, "destructive_hint", None) is True:
         return f"read_only: '{name}' — {_RO_WHY}은 부를 수 없다 — 앱이 이 도구에 destructiveHint(되돌리기 어려운 쓰기)를 달았다."
     if k in READ_TOOLS:
         return ""
     if k in _read_tools_local()["tools"]:
-        if getattr(ann, "readOnlyHint", None) is False:
+        if getattr(ann, "read_only_hint", None) is False:
             return (f"read_only: '{name}' — {_RO_WHY}은 부를 수 없다 — 박스 덧씌우기 read_tools.local.json 에 '{k}' 가 있지만 앱이 이 도구에 "
                     "readOnlyHint=False(쓰기)를 달았다. 앱 표지가 이긴다 — 앱이 표지를 고치거나, 사용자 결정으로 추적 read_tools.json 의 override 에 둔다.")
         return ""
@@ -12384,7 +12546,7 @@ async def _portal_pat_handoff(app_id: str, conf: dict, email: str, wanted) -> tu
     PAT 다 — 미들웨어는 PAT 분기에서 이 헤더를 그대로 두고, 두 번 실린 요청은 401 로 막는다. GW_TOKEN(에이전트 서버)은 넘길 사람의
     PAT 가 없고, 웹 챗·절차 PAT 는 포털이 원으로 받지 않는다(기록되지 않은 PAT — 수명 늘리기 방지). 그 실패를 앱에 알리면 앱이
     실패 쉼에 들어 그동안 Claude 길의 교환까지 바라지 않으므로 건너뛴다. 요청 문맥이 없는 발급(REST 다리)도 건너뛴다.
-    ⚠ 요청 상태는 `_low.request_context` 에서 읽는다 — ContextVar 로 옮기지 마라(_request_ip 주석, D-3)."""
+    ⚠ 요청 상태는 처리기 문맥(_request_context)에서 읽는다 — ASGI 층의 ContextVar 로 옮기지 마라(_request_ip 주석, D-3)."""
     try:
         url = conf.get("portal_pat_url")
         if not url:
@@ -12410,7 +12572,7 @@ async def _portal_pat_handoff(app_id: str, conf: dict, email: str, wanted) -> tu
                     pass
             return f"portal-pat:skipped-{why}", False
         try:
-            req = _low.request_context.request
+            req = _request_context().request
         except LookupError:
             req = None
         if req is None:
@@ -12613,7 +12775,7 @@ _TOKEN_REJECTED = re.compile(r"^Error executing tool \S+: (?:(?:GET|POST|PUT|PAT
 
 
 def _token_rejected(res) -> bool:
-    if not getattr(res, "isError", False):
+    if not getattr(res, "is_error", False):
         return False
     text = "".join(getattr(c, "text", "") or "" for c in (getattr(res, "content", None) or []))
     return bool(_TOKEN_REJECTED.match(text.strip()))
@@ -12649,7 +12811,7 @@ def _retry_secs(v) -> int | None:
 
 
 def _conn_fail_status(exc: BaseException) -> tuple[int | None, int | None]:
-    """(상태, Retry-After 초) — 401 · 403 · 429 만, 아니면 (None, None). JSON-RPC 오류(McpError)는 문구 맨 앞 · data 의 retry_after, HTTP 오류는
+    """(상태, Retry-After 초) — 401 · 403 · 429 만, 아니면 (None, None). JSON-RPC 오류(MCPError)는 문구 맨 앞 · data 의 retry_after, HTTP 오류는
     응답 상태 · Retry-After 머리글, 둘 다 아니면 문구 속 'NNN 이유' 꼴(httpx 의 "Client error '429 Too Many Requests' …")이다. 묶음
     (ExceptionGroup — 단발 세션의 태스크 그룹이 한두 겹 싼다)은 안까지 보고 먼저 걸린 것을 쓴다."""
     for e in getattr(exc, "exceptions", None) or ():
@@ -12658,7 +12820,7 @@ def _conn_fail_status(exc: BaseException) -> tuple[int | None, int | None]:
             if got[0] is not None:
                 return got
     err = getattr(exc, "error", None)
-    if isinstance(exc, McpError) and err is not None:
+    if isinstance(exc, MCPError) and err is not None:
         m = _CONN_HEAD_STATUS_RX.match(str(getattr(err, "message", "") or ""))
         if m:
             data = getattr(err, "data", None)
@@ -12670,7 +12832,7 @@ def _conn_fail_status(exc: BaseException) -> tuple[int | None, int | None]:
             return code, _retry_secs(exc.response.headers.get("retry-after"))
     except Exception:  # noqa: BLE001 — 읽다 터지는 속성은 상태가 아니다
         pass
-    m = _CONN_REASON_RX.search(str(exc))     # httpx 꼴 'NNN 이유' 만 — 맨 앞의 수는 McpError 에서만 상태다(위)
+    m = _CONN_REASON_RX.search(str(exc))     # httpx 꼴 'NNN 이유' 만 — 맨 앞의 수는 MCPError 에서만 상태다(위)
     return (int(m.group(1)), None) if m else (None, None)
 
 
@@ -12793,8 +12955,8 @@ async def _tools_call_only(sess, name: str, arguments: dict):
             log.warning("MCP 세션에 send_request 가 없다(%s) — call_tool 로 부른다(성공 뒤 출력 스키마 대조가 돌아 실패하면 호출이 실패로 "
                         "보인다). 이 알림은 한 번만 낸다", type(sess).__name__)
         return await sess.call_tool(name, arguments)
-    return await send(types.ClientRequest(types.CallToolRequest(
-        method="tools/call", params=types.CallToolRequestParams(name=name, arguments=arguments))), types.CallToolResult)
+    return await send(types.CallToolRequest(
+        method="tools/call", params=types.CallToolRequestParams(name=name, arguments=arguments)), types.CallToolResult)
 
 
 async def _oneshot(b: "_Backend", hdrs: dict, original: str, arguments: dict, timeout_s: float, op=None):
@@ -12807,20 +12969,28 @@ async def _oneshot(b: "_Backend", hdrs: dict, original: str, arguments: dict, ti
     ⚠ 기한을 넘긴 것은 예외가 아니라 **단계 표시**로 들고 나와 `async with` 밖에서 던진다. 세션과 전송이 안에 태스크 그룹을 두고
       있어 안에서 던진 예외는 `ExceptionGroup` 두 겹에 싸여 나온다(사본 실측) — 호출부가 시간 초과를 연결 실패와 못 가른다.
     ⚠ 답을 받은 뒤에는 세션 닫기가 늦어 바깥 기한이 걸려도 **답을 돌려준다** — 도구는 이미 실행됐다.
+    세대(SDK 2.x — HWAXPortal docs/mcp-modernize M4)는 그 백엔드의 상주 세션이 맞춘 것을 이어 쓴다(b.mode — 호출마다 server/discover 를 다시
+    묻지 않는다). 상주 세션이 아직 없으면 BACKEND_MCP_MODE(auto)로 묻는다. 백엔드가 401 · 403 · 429 로 답해 실패하면 그 상태를 실어 올린다
+    (_HttpStatusSeen — SDK 2.x 가 상태를 지운다).
     """
-    stage, res = "handshake", None
-    with anyio.move_on_after(RECONNECT_TIMEOUT_S + timeout_s + RECONNECT_TIMEOUT_S):
-        async with streamablehttp_client(b.url, headers=hdrs, timeout=BACKEND_HTTP_TIMEOUT_S,
-                                         sse_read_timeout=BACKEND_READ_TIMEOUT_S) as (read, write, _sid):
-            async with ClientSession(read, write) as sess:
+    stage, res, seen = "handshake", None, {}
+    mode = getattr(b, "mode", None) or BACKEND_MCP_MODE
+    prior = getattr(b, "discover", None) if mode not in ("auto", "legacy") else None
+    try:
+        with anyio.move_on_after(RECONNECT_TIMEOUT_S + timeout_s + RECONNECT_TIMEOUT_S):
+            async with _mcp_session(b.url, hdrs, seen=seen) as sess:
                 with anyio.move_on_after(RECONNECT_TIMEOUT_S):
-                    await sess.initialize()
+                    await _mcp_handshake(sess, mode, prior)
                     stage = "call"
                 if stage == "call":
                     with anyio.move_on_after(timeout_s):
                         # op — 도구 호출이 아닌 단발 요청(resources/read — HG-07). 기한 · 단계 표시는 같다.
                         res = await (op(sess) if op is not None else _tools_call_only(sess, original, arguments))
                         stage = "done"
+    except Exception as exc:
+        if stage != "done" and "status" in seen:
+            raise _HttpStatusSeen(seen["status"], seen.get("headers") or {}, exc) from exc
+        raise
     if stage != "done":
         raise _Late(stage)
     return res
@@ -12917,7 +13087,7 @@ async def _collect_ui_resources(key: str, b) -> None:
             lr = await b.session.list_resources()
             try:
                 lt = await b.session.list_resource_templates()
-                tmpls = [x for x in lt.resourceTemplates if str(x.uriTemplate).startswith("ui://")]
+                tmpls = [x for x in lt.resource_templates if str(x.uri_template).startswith("ui://")]
             except Exception:  # noqa: BLE001 — 템플릿이 없는 앱이 많다(method not found)
                 tmpls = (_LAST_UI_RES.get(key) or ([], []))[1]
         _LAST_UI_RES[key] = ([r for r in lr.resources if str(r.uri).startswith("ui://")], tmpls)
@@ -12946,7 +13116,6 @@ def _res_visible(key: str, groups: list[str], muted: set[str]) -> bool:
     return _backend_allowed(key, groups) and key not in muted
 
 
-@_low.list_resources()
 async def _list_resources():
     # 서비스 PAT 는 리소스를 보지 않는다 — 허용 목록은 도구만 적는다(울타리 밖은 닫는다, HWAXPortal docs/core-link §3)
     if _request_service() is not None:
@@ -13016,14 +13185,13 @@ async def _read_skill_resource(uri: str):
         groups = _request_groups()
         hit = next(((p, lv) for p, lv in _purposes_for({t.name for t in _visible_tools(groups)}) if p["key"] == m.group(1)), None)
     if hit is None:
-        raise McpError(types.ErrorData(code=_RES_NOT_FOUND, message=f"Resource not found: {uri}"))
+        raise MCPError.from_error_data(types.ErrorData(code=_RES_NOT_FOUND, message=f"Resource not found: {uri}"))
     p, lv = hit
     md = _purpose_skill_md(p, lv, {t.name: t for t in list(exposed_tools) + _local_tools()})
     _adopt("resource", f"skill:{p['key']}")
-    return types.ServerResult(types.ReadResourceResult(contents=[types.TextResourceContents(uri=uri, mimeType="text/markdown", text=md)]))
+    return types.ReadResourceResult(contents=[types.TextResourceContents(uri=uri, mimeType="text/markdown", text=md)])
 
 
-@_low.list_resource_templates()
 async def _list_resource_templates():
     if _request_service() is not None:
         return []
@@ -13055,11 +13223,11 @@ async def _read_ui_resource(req: types.ReadResourceRequest):
     if (hit is None or not _backend_allowed(hit[0], groups) or (_pnl is not None and hit[0] != _pnl["app"])
             or _request_service() is not None):
         _audit(f"resources/read {_clip(uri, 160)}", hit[0] if hit else None, False, "not found", 0)
-        raise McpError(types.ErrorData(code=_RES_NOT_FOUND, message=f"Resource not found: {uri}"))
+        raise MCPError.from_error_data(types.ErrorData(code=_RES_NOT_FOUND, message=f"Resource not found: {uri}"))
     key = hit[0]
     b = backends.get(key)
     if b is None:
-        raise McpError(types.ErrorData(code=_RES_NOT_FOUND, message=f"Resource not found: {uri}"))
+        raise MCPError.from_error_data(types.ErrorData(code=_RES_NOT_FOUND, message=f"Resource not found: {uri}"))
     email = _request_user()
     app_id = _delegation_app_id(key)
 
@@ -13075,7 +13243,7 @@ async def _read_ui_resource(req: types.ReadResourceRequest):
         elif key in PORTAL_CONN_BACKENDS and email:
             conn = await _portal_connection(PORTAL_CONN_BACKENDS[key], email)
             if conn is None:
-                raise McpError(types.ErrorData(code=types.INVALID_REQUEST, message=(
+                raise MCPError.from_error_data(types.ErrorData(code=types.INVALID_REQUEST, message=(
                     f"{key}: 이 계정은 그쪽 토큰을 아직 등록하지 않았다 — 포털 '개인 토큰 › 외부 연결'(/tokens?tab=connect)에서 등록한 뒤 연다")))
             extra = {"Authorization": None} if key not in _BUILTIN_CONN else None
             if extra is not None and (PORTAL_CONN_META.get(key) or {}).get("request_id", True):
@@ -13084,34 +13252,50 @@ async def _read_ui_resource(req: types.ReadResourceRequest):
             mode = "as-conn"
             res = await _call_as_user(b, "", {}, conn["token"], CALL_TIMEOUT_S, extra_headers=extra, op=op)
         elif key in _CONN_ACTIVE and key not in _BUILTIN_CONN:
-            raise McpError(types.ErrorData(code=types.INVALID_REQUEST, message=(
+            raise MCPError.from_error_data(types.ErrorData(code=types.INVALID_REQUEST, message=(
                 f"{key}: 사람 신원이 없는 호출은 받지 않는다(서비스 계정 없음)")))
         else:
             if b.session is None:
                 raise RuntimeError("backend session down")
             with anyio.fail_after(CALL_TIMEOUT_S):
                 res = await b.session.read_resource(req.params.uri)
-    except McpError as exc:
+    except MCPError as exc:
         _audit(f"resources/read {_clip(uri, 160)}", key, False, _clip(exc.error.message, 200),
                round((time.monotonic() - t0) * 1000), caller=email or None, mode=mode, rid=rid)
         raise
     except Exception as exc:  # noqa: BLE001
         _audit(f"resources/read {_clip(uri, 160)}", key, False, repr(exc), round((time.monotonic() - t0) * 1000),
                caller=email or None, mode=mode, rid=rid)
-        raise McpError(types.ErrorData(code=types.INTERNAL_ERROR, message=f"backend {key} 에서 리소스를 읽지 못했다: {exc!r}")) from None
+        raise MCPError.from_error_data(types.ErrorData(code=types.INTERNAL_ERROR, message=f"backend {key} 에서 리소스를 읽지 못했다: {exc!r}")) from None
     size = _res_bytes_of(res)
     if size > RESOURCE_MAX_BYTES:
         _audit(f"resources/read {_clip(uri, 160)}", key, False, f"resource > {RESOURCE_MAX_BYTES}B", round((time.monotonic() - t0) * 1000),
                caller=email or None, mode=mode, rid=rid)
-        raise McpError(types.ErrorData(code=types.INTERNAL_ERROR, message=(
+        raise MCPError.from_error_data(types.ErrorData(code=types.INTERNAL_ERROR, message=(
             f"리소스가 상한 {RESOURCE_MAX_BYTES:,}바이트(GATEWAY_RESOURCE_MAX_BYTES)를 넘는다({size:,}바이트)")))
     _audit(f"resources/read {_clip(uri, 160)}", key, True, None, round((time.monotonic() - t0) * 1000), caller=email or None, mode=mode,
            rid=rid)
     _adopt("resource", "ui")
-    return types.ServerResult(res)
+    return _strip_peer_stamp(res)
 
 
-_low.request_handlers[types.ReadResourceRequest] = _read_ui_resource
+async def _on_read_resource(params: types.ReadResourceRequestParams) -> types.ReadResourceResult:
+    return await _read_ui_resource(types.ReadResourceRequest(method="resources/read", params=params))
+
+
+async def _on_list_resources(params) -> types.ListResourcesResult:
+    return types.ListResourcesResult(resources=await _list_resources())
+
+
+async def _on_list_resource_templates(params) -> types.ListResourceTemplatesResult:
+    return types.ListResourceTemplatesResult(resource_templates=await _list_resource_templates())
+
+
+# 자원 처리기 셋 — 1.x 는 FastMCP 기본 resources/read 처리기를 request_handlers 로 덮어썼다(안 덮으면 FastMCP 자원 관리자가 이겨 중계가 안 됐다).
+# 2.x 저수준 Server 에는 기본 처리기가 없어 다는 것으로 끝난다.
+_mcp_handler("resources/list", types.PaginatedRequestParams, _on_list_resources)
+_mcp_handler("resources/templates/list", types.PaginatedRequestParams, _on_list_resource_templates)
+_mcp_handler("resources/read", types.ReadResourceRequestParams, _on_read_resource)
 
 
 # 기동 뒤 보기별 tools/list 수 — /health 가 싣는다(개인 보기의 채택을 잰다, E-4 E4-2). 목적 보기(M3)를 켠 박스는 purpose 칸이 는다. 재기동에도 남는 날마다
@@ -13119,11 +13303,10 @@ _low.request_handlers[types.ReadResourceRequest] = _read_ui_resource
 _VIEW_LISTS = {"full": 0, "bundle": 0, "light": 0, **({"purpose": 0} if PURPOSE_VIEW_ON else {})}
 
 
-@_low.list_tools()
 async def _list_tools(req: types.ListToolsRequest):
     # 도구 목록을 caller groups로 필터(보이지 않는 도구는 LLM이 알 수도 없음) + 개인 보기(E-4 — tools/list 에만, _listed_tools).
-    # req 가 None 이면 클라이언트의 목록 요청이 아니라 SDK 가 호출 검증용 캐시를 채우려 부른 것이다(_get_cached_tool_definition) — 그때는 보기를
-    # 얹지 않고 세지도 않는다. 보기는 목록만 줄이고 호출은 지금 그대로여야 한다(목록 밖 도구를 이름으로 부를 때 출력 검증도 그대로다).
+    # req 가 None 이면 클라이언트의 목록 요청이 아니라 안쪽에서 부른 것이다(SDK 1.x 는 호출 검증용 캐시를 채우려 이렇게 불렀다 — 2.x 는 부르지 않고
+    # 새 세대의 머리 대조는 _tool_input_schema 로 찾는다) — 그때는 보기를 얹지 않고 세지도 않는다. 보기는 목록만 줄이고 호출은 지금 그대로여야 한다.
     # 패널 PAT 면 그 앱의 도구에서 막음 목록을 뺀 것만 보인다(HA-20) — 호출 관문(_panel_denial)과 같은 판정이다. 패널은 그 앱 안만 보므로
     # 개인 보기(E-4)는 얹지 않는다. 서비스 PAT 면 그 작업의 허용 목록만 보인다(호출 관문 _service_denial 과 같은 판정, HWAXPortal docs/core-link §3).
     # 바깥 목록(서비스 · 패널 · 사람)에는 부류를 annotations 에 실은 사본을 낸다(_class_listed — MM-5, 끄면 같은 목록). 호출 검증용(req None)은 그대로다.
@@ -13145,8 +13328,27 @@ async def _list_tools(req: types.ListToolsRequest):
     if RESULT_REFS_ON and _request_result_ref():
         # 결과 손잡이를 청한 연결 — 출력 스키마를 뗀다. 줄인 structuredContent({ref, chars, …, head})는 도구의 출력 스키마에 맞지 않아 Claude Code(MCP
         # TS SDK)가 결과를 거절한다. 떼면 클라이언트가 검증하지 않는다. 사본만 바꾼다 — 집계 목록 · 다른 연결의 목록은 그대로다.
-        listed = [t.model_copy(update={"outputSchema": None}) if getattr(t, "outputSchema", None) else t for t in listed]
+        listed = [t.model_copy(update={"output_schema": None}) if getattr(t, "output_schema", None) else t for t in listed]
     return listed
+
+
+async def _on_list_tools(params) -> types.ListToolsResult:
+    return types.ListToolsResult(tools=await _list_tools(types.ListToolsRequest(method="tools/list", params=params)))
+
+
+def _tool_input_schema(name: str) -> dict | None:
+    """새 세대 tools/call 의 Mcp-Param-* 머리 대조가 찾는 도구 입력 스키마(Server(get_tool_input_schema=…)) — 집계 목록 · 게이트웨이 로컬 도구에서
+    이름으로. 호출자 시야로 거르지 않는다(SDK 가 처리기 문맥 밖에서 부른다 — 대조에만 쓰고 권한은 호출 관문이 본다). 모르면 None(대조하지 않는다)."""
+    for t in exposed_tools:
+        if t.name == name:
+            return t.input_schema
+    for t in _local_tools():
+        if t.name == name:
+            return t.input_schema
+    return None
+
+
+_mcp_handler("tools/list", types.PaginatedRequestParams, _on_list_tools)
 
 
 # 게이트웨이 자체 도구 가운데 조회만 하는 것 — 읽기 전용 토큰도 부른다. save_conversation(쓰기)은 빠지고, rest_call 은 메서드로,
@@ -13221,7 +13423,6 @@ async def _call_tool(name: str, arguments: dict):
         _INFLIGHT_CALLS["n"] -= 1
 
 
-@_low.call_tool(validate_input=False)
 async def _call_tool_entry(name: str, arguments: dict):
     """MCP tools/call 의 처리기 — 바깥 호출 하나. 결과 손잡이(_res_keep)는 여기서만 건다 — 안쪽 호출이 줄인 결과를 받으면 그것을 읽는 게이트웨이
     도구(browse_experts · use_experts …)가 빈손이 된다. 박스 스위치와 연결 머리가 둘 다 있을 때만이고, 아니면 _call_tool 의 결과 그대로다.
@@ -13232,6 +13433,48 @@ async def _call_tool_entry(name: str, arguments: dict):
     if RESULT_REFS_ON and _request_result_ref():
         return await _res_keep(name, arguments, res)
     return res
+
+
+def _strip_peer_stamp(res):
+    """백엔드 결과의 `_meta` 에서 그 백엔드의 신원 도장(io.modelcontextprotocol/serverInfo — 새 세대 서버가 결과마다 찍는다)을 뗀다. 그대로 두면
+    중계한 결과가 게이트웨이가 아니라 백엔드 이름으로 도장이 찍혀 나간다(SDK 2.x 는 처리기가 찍은 도장을 덮지 않는다 — runner._stamp_server_info).
+    다른 `_meta` 칸(ui · served …)은 그대로다. 뗄 것이 없으면 같은 객체다."""
+    meta = getattr(res, "meta", None)
+    if not isinstance(meta, dict) or types.SERVER_INFO_META_KEY not in meta:
+        return res
+    rest = {k: v for k, v in meta.items() if k != types.SERVER_INFO_META_KEY}
+    return res.model_copy(update={"meta": rest or None})
+
+
+def _as_call_result(res) -> types.CallToolResult:
+    """처리기의 돌림값을 CallToolResult 로 — SDK 1.x 저수준 call_tool 데코레이터가 하던 꼴 맞추기(2.x 는 하지 않고 결과 형식 대조에서 거절한다).
+    CallToolResult 는 그대로 · dict 는 구조 결과 + 들여쓴 JSON 글 · 블록 목록은 글 블록들 · (블록, dict) 짝은 둘 다. 출력 스키마는 대조하지 않는다 —
+    게이트웨이는 중계라 답을 받는 끝 클라이언트가 대조한다(_tools_call_only 와 같은 자세)."""
+    if isinstance(res, types.CallToolResult):
+        return res
+    if isinstance(res, tuple) and len(res) == 2:
+        return types.CallToolResult(content=list(res[0]), structured_content=res[1], is_error=False)
+    if isinstance(res, dict):
+        return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps(res, indent=2))], structured_content=res,
+                                    is_error=False)
+    if hasattr(res, "__iter__") and not isinstance(res, (str, bytes)):
+        return types.CallToolResult(content=list(res), is_error=False)
+    return types.CallToolResult(content=[types.TextContent(type="text", text=f"Unexpected return type from tool: {type(res).__name__}")],
+                                is_error=True)
+
+
+async def _on_call_tool(params: types.CallToolRequestParams) -> types.CallToolResult:
+    """tools/call 처리기 — SDK 1.x 저수준 call_tool(validate_input=False)의 약속을 그대로 지킨다. 입력은 대조하지 않는다(게이트웨이는 백엔드 스키마를
+    중계할 뿐이고 invoke_tool 의 안쪽 인자는 목록 밖이다). 처리 중 예외는 isError 결과의 글로(2.x 저수준은 JSON-RPC 오류로 올려 클라이언트 모델이
+    까닭을 못 본다 — 1.x 와 같은 글 str(예외)). 결과의 백엔드 신원 도장은 뗀다(_strip_peer_stamp)."""
+    try:
+        res = await _call_tool_entry(params.name, params.arguments or {})
+    except Exception as e:  # noqa: BLE001 — 1.x 데코레이터와 같은 자리(UrlElicitationRequiredError 는 게이트웨이가 내지 않는다)
+        return types.CallToolResult(content=[types.TextContent(type="text", text=str(e))], is_error=True)
+    return _strip_peer_stamp(_as_call_result(res))
+
+
+_mcp_handler("tools/call", types.CallToolRequestParams, _on_call_tool)
 
 
 async def _call_tool_body(name: str, arguments: dict):
@@ -13492,7 +13735,7 @@ async def _call_tool_body(name: str, arguments: dict):
                     log.warning("per-user call %s: 백엔드가 토큰을 거절했다(401) — 토큰 재발급 후 1회 재시도", name)
                     stale = tok
                     continue
-                _audit(name, backend_key, not getattr(res, "isError", False), None,
+                _audit(name, backend_key, not getattr(res, "is_error", False), None,
                        round((time.monotonic() - t0) * 1000),
                        caller=email, mode="as-user-pat", corr=_request_corr(),
                        note="+".join(n for n in ("re-minted" if attempt else None, _sso_fold_note(tok, email), *pp_notes) if n)
@@ -13573,7 +13816,7 @@ async def _call_tool_body(name: str, arguments: dict):
                        round((time.monotonic() - t0) * 1000), caller=email, mode="as-conn", corr=_request_corr(),
                        note="+".join(n for n in (_tok_note, f"status:{_code}" if _code else None) if n) or None, rid=_rid)
                 return types.CallToolResult(content=[types.TextContent(type="text", text=_txt)], isError=True)
-            _audit(name, backend_key, not getattr(res, "isError", False), None,
+            _audit(name, backend_key, not getattr(res, "is_error", False), None,
                    round((time.monotonic() - t0) * 1000),
                    caller=email, mode="as-conn", corr=_request_corr(), res=res, note=_tok_note, rid=_rid)
             # 가림에서 뺄 주소(선언의 mask_keep_hosts — 그 호스트로 여는 링크만, HG-29). 없으면 지금 그대로다.
@@ -13594,12 +13837,12 @@ async def _call_tool_body(name: str, arguments: dict):
             # 상주 세션 검사보다 먼저다 — 이 호출은 단발 세션을 따로 열어 상주 세션을 쓰지 않는다. 검사가 먼저이던 때는
             # 상주 세션이 죽은 순간의 신원 호출이 재연결 분기로 떨어졌다.
             res = await _call_with_identity(b, original, arguments, CALL_TIMEOUT_S, _u, _g)
-            _audit(name, backend_key, not getattr(res, "isError", False), None,
+            _audit(name, backend_key, not getattr(res, "is_error", False), None,
                    round((time.monotonic() - t0) * 1000),
                    caller=_u or None, mode="identity-fwd", corr=_request_corr(), res=res)
             return await _fig_keep(backend_key, original, _cache_put(ckey, _evid_keep(name, _pii_mask(res, tool=(backend_key, original)))))
         res = await _call_shared(b, backend_key, original, arguments)
-        _audit(name, backend_key, not getattr(res, "isError", False), None,
+        _audit(name, backend_key, not getattr(res, "is_error", False), None,
                round((time.monotonic() - t0) * 1000),
                caller=_u or None, mode="service", note=note, corr=_request_corr(), res=res)
         return await _fig_keep(backend_key, original, _cache_put(ckey, _evid_keep(name, _pii_mask(res, tool=(backend_key, original)))))
@@ -13628,7 +13871,7 @@ async def _call_tool_body(name: str, arguments: dict):
                         res = await _call_with_identity(b, original, arguments, CALL_TIMEOUT_S, _u, _g)
                     else:
                         res = await _call_shared(b, backend_key, original, arguments)
-                    _audit(name, backend_key, not getattr(res, "isError", False), None,
+                    _audit(name, backend_key, not getattr(res, "is_error", False), None,
                            round((time.monotonic() - t0) * 1000),
                            caller=_u or None, mode="identity-fwd" if _fwd else "service",
                            note="reconnected" + (f"+{note}" if note else ""),
@@ -13659,16 +13902,25 @@ def _conn_platforms() -> dict[str, str]:
 
 # 비우는 동안(stateless) initialize 인지 보려고 읽는 본문 상한 — initialize 는 수백 바이트다. 이보다 크면 initialize 가 아니라 보고 그대로 넘긴다.
 DRAIN_PEEK_MAX = 64 * 1024
+# 새 연결을 여는 메서드 — 옛 세대의 initialize, 새 세대(2026-07-28)의 server/discover(Client(mode="auto") 가 붙을 때 처음 묻는 것). 비우는 동안 이
+# 둘만 503 이다 — 붙은 클라이언트의 뒤이은 호출(tools/call · tools/list …)은 끝까지 받는다(HG-11).
+_DRAIN_OPENERS = frozenset({"initialize", "server/discover"})
+
+
+def _modern_request(scope) -> bool:
+    """새 세대(2026-07-28) 요청인가 — MCP-Protocol-Version 머리가 있고 옛 핸드셰이크 판이 아니다(SDK 2.x 매니저의 세대 가르기와 같은 규칙)."""
+    pv = dict(scope.get("headers") or {}).get(b"mcp-protocol-version")
+    return pv is not None and pv.decode("latin-1").strip() not in types.version.HANDSHAKE_PROTOCOL_VERSIONS
 
 
 async def _drain_refuses(scope, receive):
-    """비우는 동안 온 stateless POST /mcp 가 새 연결(JSON-RPC initialize)인가 — (막을까, 앱에 넘길 receive).
+    """비우는 동안 온 POST /mcp 가 새 연결(JSON-RPC initialize · server/discover — _DRAIN_OPENERS)인가 — (막을까, 앱에 넘길 receive).
     2026 클라이언트의 Mcp-Method 머리가 있으면 그것만 본다(본문을 읽지 않는다). 없으면 본문을 DRAIN_PEEK_MAX 까지 읽어 method 를 본다 — 묶음
-    (배열)이면 하나라도 initialize 면 막는다. 다 못 읽었거나(상한을 넘었다) JSON 이 아니면 막지 않는다(그 판정은 SDK 가 한다). 읽은 메시지는 받은
+    (배열)이면 하나라도 새 연결이면 막는다. 다 못 읽었거나(상한을 넘었다) JSON 이 아니면 막지 않는다(그 판정은 SDK 가 한다). 읽은 메시지는 받은
     차례 그대로 앱에 다시 넘기고, 그 뒤는 원래 receive 로 잇는다 — 앱은 본문을 처음 읽는 것과 같다."""
     m = dict(scope.get("headers") or {}).get(b"mcp-method")
     if m is not None:
-        return m.decode("latin-1").strip() == "initialize", receive
+        return m.decode("latin-1").strip() in _DRAIN_OPENERS, receive
     msgs, size = [], 0
     while True:
         msg = await receive()
@@ -13685,7 +13937,7 @@ async def _drain_refuses(scope, receive):
             doc = json.loads(b"".join(x.get("body") or b"" for x in msgs))
         except ValueError:
             doc = None
-        refuse = any(isinstance(d, dict) and d.get("method") == "initialize" for d in (doc if isinstance(doc, list) else [doc]))
+        refuse = any(isinstance(d, dict) and d.get("method") in _DRAIN_OPENERS for d in (doc if isinstance(doc, list) else [doc]))
     pending = list(msgs)
 
     async def replay():
@@ -13705,8 +13957,9 @@ def _bearer_gate(app, pat_verifier=None):
         if _DRAIN["on"] and scope.get("path") in ("/mcp", "/mcp/") and scope.get("method") == "POST":
             # 재기동 중 — 열린 연결로 오는 **새 연결(initialize)**은 받지 않는다. 진행 중 · 뒤이은 호출은 그대로 끝까지 간다(HG-11).
             # 세션 방식은 세션 머리 없는 POST 가 곧 initialize 였다. stateless 는 모든 POST 에 세션 머리가 없어 그 셈이면 전부 503 이 된다 — 본문의
-            # JSON-RPC method 를 보고 initialize 만 막는다(_drain_refuses — 읽은 본문은 앱에 그대로 다시 넘긴다).
-            if STATELESS_HTTP:
+            # JSON-RPC method 를 보고 새 연결만 막는다(_drain_refuses — 읽은 본문은 앱에 그대로 다시 넘긴다). 새 세대(2026-07-28)는 세션 손잡이와
+            # 상관없이 세션이 없는 세대라 늘 그 길이다(세션 머리로 가르면 붙은 새 세대 클라이언트의 모든 호출이 503 이 된다).
+            if STATELESS_HTTP or _modern_request(scope):
                 _refuse, receive = await _drain_refuses(scope, receive)
             else:
                 _refuse = not dict(scope.get("headers") or {}).get(b"mcp-session-id")
@@ -13761,6 +14014,8 @@ def _bearer_gate(app, pat_verifier=None):
                 "interactions": _ix_health(),
                 # MCP 전송이 세션을 쥐나(GATEWAY_STATELESS — 기본 켬, HWAXPortal docs/mcp-modernize MM-6). 박스마다 지금 어느 꼴로 도는지 이것으로 본다
                 "stateless": STATELESS_HTTP,
+                # MCP SDK 판 · 백엔드 세대 손잡이 · 백엔드마다 붙은 세대(HWAXPortal docs/mcp-modernize M4) — 어느 앱이 새 세대(SDK 2.x)로 붙었는지 이것으로 본다
+                "mcp": _mcp_health(),
                 # MCP 현대화 M2(계약 정밀화)의 손잡이 — 읽기 · 쓰기 한 판정(MM-5) 등. 박스마다 어느 꼴로 도는지 이것으로 본다(값 · 수만)
                 "contract": _contract_health(),
                 # 목적 묶음(MCP 현대화 M3) — 표 지문 · 덧씌우기 · 목적 수 · 이 박스에 없는 단계 · 손잡이 · 채택 셈. 끈 박스(GATEWAY_PURPOSES=0)에는 칸이 없다
@@ -14414,8 +14669,10 @@ def main():
                  else f"허용 목록 없음({SERVICE_TOOLS_LOCAL_PATH.name}) — 서비스 토큰은 문에서 403 이다")
     app = _bearer_gate(star, pat_verifier)
     log.info("starting hwax-mcp-gateway on %s:%d (path /mcp), %d backends", HOST, PORT, len(BACKENDS))
-    log.info("MCP 전송 — %s(GATEWAY_STATELESS)", "stateless(세션을 쥐지 않는다 · 비우는 동안 initialize 만 503)" if STATELESS_HTTP
-             else "세션 방식(mcp-session-id · 비우는 동안 세션 머리 없는 POST 는 503)")
+    log.info("MCP 전송 — 새 세대(2026-07-28) · 옛 세대를 한 자리에서(SDK %s) · 옛 세대는 %s(GATEWAY_STATELESS) · 백엔드 세대 %s"
+             "(GATEWAY_BACKEND_MCP_MODE) · 본문 상한 %d 바이트(GATEWAY_MAX_REQUEST_BODY)", _MCP_SDK_VERSION,
+             "stateless(세션을 쥐지 않는다 · 비우는 동안 initialize · server/discover 만 503)" if STATELESS_HTTP
+             else "세션 방식(mcp-session-id · 비우는 동안 세션 머리 없는 옛 세대 POST · server/discover 는 503)", BACKEND_MCP_MODE, MAX_REQUEST_BODY)
     log.info("%s", _limits_line())
     log.info("%s", _fig_line())
     log.info("%s", _res_line())

@@ -438,7 +438,8 @@ def view(db_path, audit_path, raw: dict, *, resolve=None, budget_s: float = BUDG
 # 종전 셈(게이트웨이 /health 의 tools_list_by_view)은 프로세스 메모리라 재기동마다 0 이었다 — 그래서 '보기를 아무도 안 쓴다' 를 운영에서 잴 수 없었다.
 # 감사 원장에서 다시 지을 수 없는 셈이라 위 접은 표(usage-rollup.sqlite — 꼴이 바뀌면 버리고 다시 접는다)와 따로 둔다. 사람 · 질의 글은 싣지 않는다 —
 # 무엇(kind)과 어느 것(key — 보기 이름 · 목적 키 · 'routine' · 'ui')의 날마다의 수뿐이다. 파일은 0600 이다.
-ADOPT_KINDS = frozenset(("tools_list", "view_purpose", "prompt", "resource", "list_purpose", "search_purpose"))
+# skills(MCP 현대화 M4 — skills/list · get) · events(events/poll · stream 의 이벤트 이름 · 로컬 도구 events_poll)도 같은 원장에 센다
+ADOPT_KINDS = frozenset(("tools_list", "view_purpose", "prompt", "resource", "list_purpose", "search_purpose", "skills", "events"))
 _ADOPT_KEY = re.compile(r"[A-Za-z0-9_.:*-]{1,80}")
 _ADOPT_SCHEMA = ("CREATE TABLE IF NOT EXISTS adopt (day TEXT NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL, n INTEGER NOT NULL,"
                  " PRIMARY KEY (day, kind, key)) WITHOUT ROWID")

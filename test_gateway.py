@@ -75,6 +75,15 @@ def _no_prod_audit(monkeypatch, tmp_path):
     monkeypatch.setattr(gw, "ADOPTION_ON", True)
     monkeypatch.setattr(gw, "_ADOPT_HEALTH", {"at": -1e9, "data": None})
     monkeypatch.setattr(gw, "_ADOPT_WARN", {"at": -1e9, "errors": 0})
+    # MCP 로드맵 확장(M4 — Skills · Events)도 같다 — 이벤트 원천 박스 덧씌우기 · 허브(버퍼 · 폴러 상태)는 시험마다 새것, 워크플로 skill 폴더는 기본
+    # '없음'(형제 포털 리포의 실제 정본을 읽는 시험은 본문에서 다시 건다), 손잡이는 코드 기본값(켬)
+    monkeypatch.setattr(gw, "EVENT_SOURCES_LOCAL_PATH", tmp_path / "event_sources.local.json")
+    monkeypatch.setattr(gw, "_EV_SOURCES", {"key": None, "data": None, "overlay": None})
+    monkeypatch.setattr(gw, "_EV_HUB", {"epoch": "t0000000", "seq": 0, "buf": [], "ids": set(), "dropped": 0, "src": {}, "wake": None})
+    monkeypatch.setattr(gw, "WORKFLOWS_DIR", tmp_path / "no-workflows")
+    monkeypatch.setattr(gw, "_WORKFLOWS", {"key": None, "items": [], "errors": {}, "dir": False})
+    for _k in ("SKILLS_EXT_ON", "SKILLS_WORKFLOWS_ON", "EVENTS_ON", "EVENTS_TOOL_ON"):
+        monkeypatch.setattr(gw, _k, True)
 
 
 @pytest.fixture(autouse=True)
@@ -19004,3 +19013,716 @@ def test_M4_진짜_SDK_1x_클라이언트가_2x_게이트웨이에_옛_세대로
     assert got["prompts"] == ["routine-rt1"] and "routine_run_start" in got["prompt_text"]
     assert got["resources"] == ["ui://simflow/workflow"] and got["html"] == _PANEL_HTML and sf.reads == ["ui://simflow/workflow"]
     assert got["sid"] is None
+
+
+# ══ MCP 현대화 M4 확장 — Skills over MCP · MCP Events(HWAXPortal docs/mcp-modernize M4) ═══════════════════════════════════════════════════
+# 새 세대 2.x Client 로 server/discover 의 확장 광고 · skills/list · get · resources/read · events/list · poll(커서 이어 받기 · 순서 · 사람 거르기) · stream(짧게),
+# 옛 세대 클라이언트는 그대로인지 본다. 원천 가짜는 진짜 꼴이다 — ste list_job_events(SmartTwinExplorer 가지 mcp-contract 의 JobEvents), SmartTwin
+# job_changes(dev 실호출로 읽은 감싼 꼴 {tool, ok, exit_code, stdout, stderr, result, transport, command}), StepForge auto_changes(가지 feat-mcp-modern 의
+# {items[{kind, subject, inputs, ready, updated_at}], next_since(sf1 base64), complete}), DynaForge auto_changes(KooRemapper 가지 auto-on-c9 — kind 없음 · title).
+from pydantic import TypeAdapter as _M4xTA  # noqa: E402
+
+_M4X_REAL_GROUPS = gw._request_groups           # 헤더(PAT 의 groups)에서 읽는 진짜 함수 — 사람마다 거르기를 보는 시험이 다시 건다
+
+
+class _M4xReq(types.Request):
+    """시험의 확장 요청 — 메서드 · params 를 그대로 싣는다(2.x ClientSession.send_request 가 새 세대 _meta 봉투를 단다)."""
+    method: str
+    params: dict | None = None
+
+
+class _M4xNamed(_M4xReq):
+    name_param = "name"           # events/poll · stream — Mcp-Name 머리(스펙 MUST)
+
+
+async def _m4x_rpc(c, method, params=None, named=False):
+    return await c.session.send_request((_M4xNamed if named else _M4xReq)(method=method, params=params or {}), _M4xTA(dict))
+
+
+async def _m4x_err(coro):
+    try:
+        await coro
+    except gw.MCPError as exc:
+        return exc.error.code
+    return None
+
+
+class _M4xV:
+    """PAT 검증 대역 — 토큰 글 → 클레임(없으면 None)."""
+
+    def __init__(self, table):
+        self.table = table
+
+    async def verify(self, token, aud):
+        return self.table.get(token)
+
+
+@_sl_ctx.asynccontextmanager
+async def _m4x_serve(monkeypatch, claims_by_token):
+    """진짜 HTTP(uvicorn) 게이트웨이 — PAT 검증 대역을 단 인증 미들웨어. 포털 권한 조회는 '모름'(PAT 의 groups 그대로)."""
+    monkeypatch.setattr(gw, "STATELESS_HTTP", True)
+    monkeypatch.setattr(gw._low, "_session_manager", gw._low._session_manager)
+    monkeypatch.setattr(gw, "GW_TOKEN", "gw-secret")
+    monkeypatch.setattr(gw, "_EVID", gw.OrderedDict())
+
+    async def no_access(email, base, **_kw):
+        return None
+    monkeypatch.setattr(gw, "_portal_access", no_access)
+    app = gw._bearer_gate(gw._mcp_http_app(), _M4xV(claims_by_token))
+    sock = _sl_socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    srv = gw.uvicorn.Server(gw.uvicorn.Config(app, log_level="warning", lifespan="on", timeout_graceful_shutdown=2))
+    task = asyncio.ensure_future(srv.serve(sockets=[sock]))
+    try:
+        for _ in range(250):
+            if srv.started:
+                break
+            await asyncio.sleep(0.02)
+        assert srv.started, "시험 서버가 뜨지 않았다"
+        yield f"http://127.0.0.1:{sock.getsockname()[1]}/mcp"
+    finally:
+        srv.should_exit = True
+        await asyncio.wait_for(task, 15)
+        sock.close()
+
+
+def _m4x_hdr(token):
+    return {"Authorization": f"Bearer {token}"}
+
+
+# ── Skills ──
+_M4X_WF_TRY = """// 시험 워크플로 — 보고서 쓰기
+export const meta = {
+  name: 'hwax-try',
+  description: '시험 보고서를 \\'쓴다\\' — 안내 뒤 초안',
+  whenToUse: '기본 길은 ra_guide 로 규칙을 읽고 create_report_draft 로 초안을 만든다. 이 워크플로는 품질을 잴 때만.',
+  phases: [
+    { title: '안내', detail: '규칙을 읽는다' },
+    { title: '초안', detail: '초안을 만든다' },
+  ],
+}
+
+export default async function main() {}
+"""
+_M4X_WF_ST = """export const meta = {
+  name: 'hwax-st-only',
+  description: '해석 제출만',
+  whenToUse: 'submit 으로 낸다.',
+  phases: [],
+}
+"""
+
+
+def _m4x_skill_kit(monkeypatch, tmp_path):
+    _p_table(monkeypatch, tmp_path)
+    _p_catalog(monkeypatch, policy={"st": ["st-users"]}, ann={"run_job": {"readOnlyHint": False}})
+    monkeypatch.setattr(gw, "_request_groups", _M4X_REAL_GROUPS)
+    monkeypatch.setattr(gw, "_UI_RESOURCES", {})
+    wf = tmp_path / "pipeline"
+    wf.mkdir()
+    (wf / "hwax-try.js").write_text(_M4X_WF_TRY, encoding="utf-8")
+    (wf / "hwax-st-only.js").write_text(_M4X_WF_ST, encoding="utf-8")
+    (wf / "broken.js").write_text("export default 1\n", encoding="utf-8")
+    monkeypatch.setattr(gw, "WORKFLOWS_DIR", wf)
+    return {"pat-p": {"email": "p@corp.com", "groups": ["g"]}, "pat-q": {"email": "q@corp.com", "groups": ["g", "st-users"]}}
+
+
+def _m4x_frontmatter(text):
+    head, fm, _body = text.split("---\n", 2)
+    assert head == ""
+    meta = {k: v for k, _s, v in (ln.partition(": ") for ln in fm.strip().splitlines())}
+    return {"name": meta["name"], "description": json.loads(meta["description"])}
+
+
+def test_M4X_discover_에_켠_확장만_광고하고_옛_세대_initialize_에는_없다(monkeypatch):
+    from mcp.client.client import Client
+
+    async def caps(mode):
+        async with Client(gw._low, mode=mode, cache=None) as c:
+            return c.protocol_version, c.server_capabilities
+    pv, cp = asyncio.run(caps("auto"))
+    assert pv == "2026-07-28" and cp.extensions == {gw.SKILLS_EXT_ID: {}, gw.EVENTS_EXT_ID: {}}
+    assert cp.resources is not None and cp.tools is not None, "Skills 는 resources 능력과 함께 선언한다(스펙 MUST)"
+    pv, cp = asyncio.run(caps("legacy"))
+    assert pv != "2026-07-28" and cp.extensions is None, "옛 세대(initialize)의 능력은 종전 그대로다"
+    monkeypatch.setattr(gw, "SKILLS_EXT_ON", False)
+    assert asyncio.run(caps("auto"))[1].extensions == {gw.EVENTS_EXT_ID: {}}
+    monkeypatch.setattr(gw, "EVENTS_ON", False)
+    assert asyncio.run(caps("auto"))[1].extensions is None, "다 끄면 SDK 기본 discover 와 같다"
+
+
+def test_M4X_skills_list_get_read_는_사람마다_거르고_매니페스트가_읽은_바이트와_맞다(monkeypatch, tmp_path):
+    import hashlib as _h
+    claims = _m4x_skill_kit(monkeypatch, tmp_path)
+
+    async def go():
+        out = {}
+        async with _m4x_serve(monkeypatch, claims) as url:
+            async with _sl_client(url, "auto", headers=_m4x_hdr("pat-p")) as (c, _tr):
+                out["caps"] = c.server_capabilities.extensions
+                out["list"] = await _m4x_rpc(c, "skills/list")
+                out["reads"] = {e["uri"]: await c.read_resource(e["uri"]) for e in out["list"]["skills"]}
+                out["get"] = await _m4x_rpc(c, "skills/get", {"uri": out["list"]["skills"][0]["uri"]})
+                out["unknown"] = await _m4x_err(_m4x_rpc(c, "skills/get", {"uri": "skill://hwax/hwax-nope/SKILL.md"}))
+                out["hidden"] = await _m4x_err(_m4x_rpc(c, "skills/get", {"uri": "skill://hwax/hwax-st-only/SKILL.md"}))
+                out["res"] = [str(r.uri) for r in (await c.list_resources()).resources]
+                out["m3_read"] = (await c.read_resource("skill://hwax/drop-prep/SKILL.md")).contents[0].text
+            async with _sl_client(url, "auto", headers=_m4x_hdr("pat-q")) as (c, _tr):
+                out["list_q"] = await _m4x_rpc(c, "skills/list")
+            async with _sl_client(url, "legacy", headers=_m4x_hdr("pat-p")) as (c, _tr):
+                out["legacy_res"] = [str(r.uri) for r in (await c.list_resources()).resources]
+                out["legacy_list"] = await _m4x_err(_m4x_rpc(c, "skills/list"))
+            async with _sl_client(url, "auto") as (c, _tr):
+                out["gw"] = await _m4x_rpc(c, "skills/list")
+            monkeypatch.setattr(gw, "SKILLS_EXT_ON", False)
+            async with _sl_client(url, "auto", headers=_m4x_hdr("pat-p")) as (c, _tr):
+                out["off_list"] = await _m4x_err(_m4x_rpc(c, "skills/list"))
+                out["off_res"] = [str(r.uri) for r in (await c.list_resources()).resources]
+                out["off_caps"] = c.server_capabilities.extensions
+        return out
+    out = asyncio.run(go())
+    assert gw.SKILLS_EXT_ID in out["caps"]
+    lst = out["list"]
+    assert (lst["ttlMs"], lst["cacheScope"], lst["resultType"]) == (300000, "private", "complete")
+    names = [e["frontmatter"]["name"] for e in lst["skills"]]
+    assert names == ["hwax-drop-prep", "hwax-report-write", "hwax-try"], "목적(표 차례) 다음 워크플로 — 부를 도구가 안 보이는 워크플로(st)는 빠진다"
+    for e in lst["skills"]:
+        name = e["frontmatter"]["name"]
+        text = out["reads"][e["uri"]].contents[0].text
+        assert e["uri"] == f"skill://hwax/{name}/SKILL.md", "SKILL.md 부모 폴더 이름 = frontmatter name(스펙 MUST)"
+        assert e["resources"] == [{"uri": e["uri"], "digest": "sha256:" + _h.sha256(text.encode()).hexdigest(), "size": len(text.encode())}]
+        assert _m4x_frontmatter(text) == e["frontmatter"], "frontmatter 칸이 SKILL.md 와 칸마다 같다(호스트가 대조한다)"
+        assert (out["reads"][e["uri"]].ttl_ms, out["reads"][e["uri"]].cache_scope) == (300000, "private")
+    wf_text = out["reads"]["skill://hwax/hwax-try/SKILL.md"].contents[0].text
+    assert "## 차례\n\n1. 안내 — 규칙을 읽는다\n2. 초안 — 초안을 만든다" in wf_text and "- `ra_guide`" in wf_text and "- `create_report_draft`" in wf_text
+    assert "infra/pipeline/hwax-try.js" in wf_text and "export default" not in wf_text, "워크플로 JS 는 내지 않는다(meta 만)"
+    assert out["get"] == {"skill": lst["skills"][0], "ttlMs": 300000, "cacheScope": "private", "resultType": "complete",
+                          "_meta": out["get"]["_meta"]}
+    assert out["unknown"] == out["hidden"] == -32602, "모르는 주소 · 시야 밖은 Invalid params(스펙)"
+    assert out["res"] == [e["uri"] for e in lst["skills"]], "새 세대 자원 목록은 확장 주소다(M3 주소를 겹쳐 내지 않는다)"
+    assert out["m3_read"].startswith("---\nname: hwax-drop-prep\n"), "M3 주소는 그대로 읽힌다(옛 링크)"
+    q = {e["frontmatter"]["name"]: e for e in out["list_q"]["skills"]}
+    assert list(q) == ["hwax-drop-prep", "hwax-report-write", "hwax-st-only", "hwax-try"], "st 권한이 있는 사람에게는 st 워크플로가 선다(파일 이름 차례)"
+    assert q["hwax-drop-prep"]["resources"][0]["digest"] != lst["skills"][0]["resources"][0]["digest"], "사람마다 글이 다르다(cacheScope private)"
+    assert out["legacy_res"] == ["skill://hwax/drop-prep/SKILL.md", "skill://hwax/report-write/SKILL.md"], "옛 세대는 M3 그대로"
+    assert out["legacy_list"] == -32601 and out["gw"]["skills"] == [], "옛 세대에는 메서드가 없다 · 사람 PAT 가 아니면 skill 이 없다"
+    assert out["off_list"] == -32601 and out["off_res"] == out["legacy_res"] and gw.SKILLS_EXT_ID not in (out["off_caps"] or {}), "끄면 종전과 같다"
+    rows = gw._usage_rollup.adopt_query(gw.ADOPTION_PATH, "2000-01-01", "2999-12-31")
+    assert {(r["kind"], r["key"]) for r in rows} >= {("skills", "list"), ("skills", "get"), ("resource", "skill:hwax-try")}
+    h = _health_body()["skills"]
+    assert h["ext"] is False and h["workflows"]["names"] == ["hwax-st-only", "hwax-try"] and list(h["workflows"]["errors"]) == ["broken.js"]
+
+
+def test_M4X_정본_워크플로_다섯이_skill_로_읽히고_SKILL_md_가_Agent_Skills_꼴이다(monkeypatch):
+    """형제 포털 리포의 infra/pipeline/*.js(정본) — 읽기만 한다. meta 를 못 읽는 파일이 없고 이름 · 설명이 Agent Skills 꼴이다."""
+    real = gw._workflows_dir()
+    if not real.is_dir():
+        pytest.skip("형제 HWAXPortal 리포가 없다")
+    monkeypatch.setattr(gw, "WORKFLOWS_DIR", real)
+    wf = gw._workflows()
+    assert wf["errors"] == {} and {"hwax-deliberate", "hwax-risk-review", "hwax-risk-claude"} <= {w["name"] for w in wf["items"]}
+    for w in wf["items"]:
+        assert w["when"].startswith(("기본 길은", "기본은")) and w["phases"], w["name"]
+        md = gw._workflow_skill_md(w, ["deliberate_start"])
+        fm = _m4x_frontmatter(md)
+        assert fm["name"] == w["name"] and gw._SKILL_NAME_RE.fullmatch(fm["name"]) and 0 < len(fm["description"]) <= 1024
+    toks = gw._workflow_tools(next(w for w in wf["items"] if w["name"] == "hwax-deliberate"),
+                              {"deliberate_start": ["deliberate_start"], "deliberate_result": ["deliberate_result"]}, {"deliberate_start"})
+    assert toks == ["deliberate_start"], "meta 가 부르는 도구 가운데 보이는 것만"
+    assert gw._workflow_tools(wf["items"][0], {}, set()) is None, "이 박스에 그 도구가 없으면 skill 이 없다"
+
+
+# ── Events — 원천 가짜(진짜 꼴) ──
+class _EvSess:
+    """백엔드 상주 세션 대역 — 게이트웨이는 tools/call 만 보낸다(_tools_call_only). 답은 부른 때의 신원(_request_user — 처리기 안이면 그 사람, 폴러는 '')으로 짓는다."""
+
+    def __init__(self, fn):
+        self.fn, self.calls = fn, []
+
+    async def send_request(self, req, result_type):
+        p = req.params
+        args, who = dict(p.arguments or {}), gw._request_user()
+        self.calls.append((p.name, args, who))
+        doc, err = self.fn(args, who)
+        if err is not None:
+            return types.CallToolResult(content=[types.TextContent(type="text", text=err)], is_error=True)
+        return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps(doc, ensure_ascii=False))], structured_content=doc)
+
+
+class _EvB:
+    def __init__(self, sess):
+        self.session, self._gen, self.headers, self.url, self.list_only = sess, 0, {}, "http://127.0.0.1:1/mcp", False
+
+
+def _iso(dt):
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class _EvWorld:
+    """원천 넷의 바탕 자료와 진짜 꼴 답."""
+
+    def __init__(self):
+        from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+        self.now = _dt.now(_tz.utc)
+        self.td = _td
+        self.ste = []          # {seq, at, kind, job_id, app, state, owner}
+        self.st = []           # {registry_id, owner, state, changed_at, tool, work_dir}
+        self.sf = []           # {pid, at(float), project, rev}
+        self.df = []           # {id, owner, at(iso), title}
+
+    def ste_add(self, owner, kind, job, state):
+        seq = len(self.ste) + 1
+        self.ste.append({"seq": seq, "at": _iso(self.now), "kind": kind, "job_id": job, "app": "hello", "state": state, "owner": owner})
+
+    def ste_fn(self, args, who):
+        if not who:
+            return None, 'Error executing tool list_job_events: {"error": "bad_input", "detail": "HTTP 400 — 서비스 토큰의 \'내 잡\' 은 없다 — 사람의 토큰으로 부른다"}'
+        cur, lim = int(args.get("cursor", 0)), int(args.get("limit", 100))
+        mine = [e for e in self.ste if e["owner"] == who and e["seq"] > cur]
+        page = mine[:lim]
+        return {"events": [{**{k: e[k] for k in ("seq", "at", "kind", "job_id", "app", "state")}, "mine": True} for e in page],
+                "next_cursor": page[-1]["seq"] if page else cur, "has_more": len(mine) > lim, "scope": "mine"}, None
+
+    def st_fn(self, args, who):
+        wrap = {"tool": "job_changes@1.0.0", "stderr": "", "transport": "local",
+                "command": "/bin/bash /x/dashboard/smarttwin_mcp/tools/job_changes/1.0.0/script.sh"}
+        if not who:
+            inner = {"ok": False, "reason": "요청에 PAT(Authorization: Bearer kst_…)가 없다 — 이 작업은 호출자 권한으로만 실행된다(fail-closed)."}
+            return {**wrap, "ok": False, "exit_code": 1, "stdout": json.dumps(inner, ensure_ascii=False) + "\n", "result": inner}, None
+        cur = args.get("cursor") or _iso(self.now - self.td(hours=24))[:-1]
+        t, _s, i = cur.partition("#")
+        after = (t, int(i) if i.isdigit() else -1)
+        rows = sorted((r for r in self.st if r["owner"] == who and (r["changed_at"], r["registry_id"]) > after),
+                      key=lambda r: (r["changed_at"], r["registry_id"]))
+        lim = int(args.get("limit", 50))
+        page = rows[:lim]
+        evs = [{"kind": "job_state", "registry_id": r["registry_id"], "tool": r["tool"], "work_dir": r["work_dir"], "state": r["state"],
+                "slurm_states": {str(900000 + r["registry_id"]): r["state"].upper()}, "changed_at": r["changed_at"]} for r in page]
+        nxt = f"{page[-1]['changed_at']}#{page[-1]['registry_id']}" if page else cur
+        inner = {"ok": True, "caller": who.split("@")[0], "events": evs, "count": len(evs), "truncated": len(rows) > lim, "next_cursor": nxt}
+        return {**wrap, "ok": True, "exit_code": 0, "stdout": json.dumps(inner, ensure_ascii=False) + "\n", "result": inner}, None
+
+    @staticmethod
+    def _sf_cursor(at, pid):
+        return base64.urlsafe_b64encode(json.dumps(["sf1", at, pid]).encode()).decode().rstrip("=")
+
+    def sf_fn(self, args, who):
+        since = args.get("since")
+        after = None
+        if since:
+            try:
+                got = json.loads(base64.urlsafe_b64decode(since + "=" * (-len(since) % 4)).decode())
+                assert got[0] == "sf1"
+                after = (got[1], got[2])
+            except Exception:  # noqa: BLE001 — StepForge 와 같은 오류 꼴(FastMCP 머리 + 계약 JSON)
+                return None, 'Error executing tool auto_changes: {"error": "bad_since", "detail": "since 는 앞 호출의 next_since 그대로다"}'
+        rows = sorted(self.sf, key=lambda r: (r["at"], r["pid"]))
+        pend = [r for r in rows if after is None or (r["at"], r["pid"]) > after]
+        lim = int(args.get("limit", 200))
+        page = pend[:lim]
+        from datetime import datetime as _dt, timezone as _tz
+        items = [{"kind": "stepforge.revision.changed",
+                  "subject": {"project": r["project"], "revision": r["rev"], "refs": {"step_forge": r["pid"]}},
+                  "inputs": [{"kind": "cad_file", "ref": f"{r['pid']}.stp", "sha256": "ab" * 32, "at": _iso(_dt.fromtimestamp(r["at"], _tz.utc))}],
+                  "ready": {"parsed": True}, "updated_at": _iso(_dt.fromtimestamp(r["at"], _tz.utc))} for r in page]
+        nxt = self._sf_cursor(page[-1]["at"], page[-1]["pid"]) if page else since
+        return {"items": items, "next_since": nxt, "complete": len(pend) <= lim}, None
+
+    def df_fn(self, args, who):
+        since, lim = args.get("since"), int(args.get("limit", 200))
+        n0 = int(since.split(":")[1]) if since else 0
+        rows = [r for r in self.df[n0:] if not who or r["owner"] == who]      # 서비스 계정(설정)은 모든 세션, 그 밖은 볼 수 있는 세션만
+        page = rows[:lim]
+        last = self.df.index(page[-1]) + 1 if page else n0
+        items = [{"subject": {"project": None, "revision": None, "refs": {"dynaforge": r["id"]}}, "inputs": [], "ready": {"deck_ready": False},
+                  "updated_at": r["at"], "title": r["title"]} for r in page]
+        return {"items": items, "next_since": f"df1:{last}" if page or since else None, "complete": len(rows) <= lim}, None
+
+
+_EV_SPECS = [("ste", "list_job_events", "list_job_events"), ("smart-twin-mcp", "job_changes", "job_changes"),
+             ("heax-step_forge", "heaxstep_forge_auto_changes", "auto_changes"),
+             ("heax-kooremapper_mcp", "heaxkooremapper_mcp_auto_changes", "auto_changes")]
+
+
+def _ev_kit(monkeypatch, world, policy=None, svc_jobs=None):
+    """이벤트 시험의 카탈로그 — 원천 넷이 붙은 박스(겹친 auto_changes 는 접두 이름). 사람별 위임 · 신원 전달 · 등록 토큰은 없다(상주 세션 길)."""
+    sessions = {"ste": _EvSess(world.ste_fn), "smart-twin-mcp": _EvSess(world.st_fn), "heax-step_forge": _EvSess(world.sf_fn),
+                "heax-kooremapper_mcp": _EvSess(world.df_fn)}
+    tools = [types.Tool(name=n, description=f"{o} 원천", inputSchema={"type": "object", "properties": {}},
+                        annotations=types.ToolAnnotations(readOnlyHint=True)) for _b, n, o in _EV_SPECS]
+    monkeypatch.setattr(gw, "exposed_tools", tools)
+    monkeypatch.setattr(gw, "route", {n: (b, o) for b, n, o in _EV_SPECS})
+    monkeypatch.setattr(gw, "backends", {b: _EvB(s) for b, s in sessions.items()})
+    monkeypatch.setattr(gw, "POLICY", policy if policy is not None else {"heax-step_forge": ["sf-users"]})
+    monkeypatch.setattr(gw, "_ACCESS_POLICY", {})
+    monkeypatch.setattr(gw, "_ACCESS_POLICY_READY", True)
+    monkeypatch.setattr(gw, "PER_USER_SSO", {})
+    monkeypatch.setattr(gw, "IDENTITY_FWD", set())
+    monkeypatch.setattr(gw, "PORTAL_CONN_BACKENDS", {})
+    monkeypatch.setattr(gw, "EVENTS_POLL_S", 0)            # 박자마다 묻는다(시험)
+    if svc_jobs is not None:
+        _svc_file(svc_jobs)
+    return sessions
+
+
+_EV_ALL_SVC = {"events": {"tools": ["heax-step_forge:auto_changes", "heax-kooremapper_mcp:auto_changes"]},
+               "auto-pipeline": {"tools": ["heax-step_forge:auto_changes", "heax-kooremapper_mcp:auto_changes"]}}
+_EV_CLAIMS = {"pat-a": {"email": "alice@corp.com", "groups": ["g", "sf-users"]}, "pat-b": {"email": "bob@corp.com", "groups": ["g"]},
+              "pat-svc": _svc_claims(sub="system:auto-pipeline", pat_name="service:auto-pipeline")}
+
+
+def test_M4X_events_poll_당겨_받기는_그_사람의_잡만_커서로_이어_받고_차례를_지킨다(monkeypatch):
+    w = _EvWorld()
+    sess = _ev_kit(monkeypatch, w)
+    for i in range(3):                                                     # 지난 이력 — 「지금부터」 는 이것을 내지 않는다
+        w.ste_add("alice@corp.com", "ste.job.finished", f"old{i}", "COMPLETED")
+    w.ste_add("bob@corp.com", "ste.job.finished", "oldb", "COMPLETED")
+
+    async def go():
+        out = {}
+        async with _m4x_serve(monkeypatch, _EV_CLAIMS) as url:
+            async with _sl_client(url, "auto", headers=_m4x_hdr("pat-a")) as (a, _t):
+                out["types_a"] = [e["name"] for e in (await _m4x_rpc(a, "events/list"))["events"]]
+                first = await _m4x_rpc(a, "events/poll", {"name": "ste.job.finished", "arguments": {}, "cursor": None}, named=True)
+                out["first"] = first
+                w.ste_add("alice@corp.com", "ste.job.submitted", "j3", "PENDING")
+                w.ste_add("bob@corp.com", "ste.job.finished", "j4", "FAILED")
+                w.ste_add("alice@corp.com", "ste.job.finished", "j3", "COMPLETED")
+                w.ste_add("alice@corp.com", "ste.job.finished", "j5", "CANCELLED")
+                one = await _m4x_rpc(a, "events/poll", {"name": "ste.job.finished", "arguments": {}, "cursor": first["cursor"], "maxEvents": 1},
+                                     named=True)
+                two = await _m4x_rpc(a, "events/poll", {"name": "ste.job.finished", "arguments": {}, "cursor": one["cursor"]}, named=True)
+                idle = await _m4x_rpc(a, "events/poll", {"name": "ste.job.finished", "arguments": {}, "cursor": two["cursor"]}, named=True)
+                sub = await _m4x_rpc(a, "events/poll", {"name": "ste.job.submitted", "arguments": {}, "cursor": first["cursor"]}, named=True)
+                out.update(one=one, two=two, idle=idle, sub=sub)
+                out["bad_args"] = await _m4x_err(_m4x_rpc(a, "events/poll", {"name": "ste.job.finished", "arguments": {"job_id": "x"},
+                                                                             "cursor": None}, named=True))
+                out["unknown"] = await _m4x_err(_m4x_rpc(a, "events/poll", {"name": "ste.job.exploded", "arguments": {}, "cursor": None},
+                                                         named=True))
+            async with _sl_client(url, "auto", headers=_m4x_hdr("pat-b")) as (b, _t):
+                out["types_b"] = [e["name"] for e in (await _m4x_rpc(b, "events/list"))["events"]]
+                bf = await _m4x_rpc(b, "events/poll", {"name": "ste.job.finished", "arguments": {}, "cursor": None}, named=True)
+                w.ste_add("bob@corp.com", "ste.job.finished", "j6", "COMPLETED")
+                out["b"] = await _m4x_rpc(b, "events/poll", {"name": "ste.job.finished", "arguments": {}, "cursor": bf["cursor"]}, named=True)
+                out["b_sf"] = await _m4x_err(_m4x_rpc(b, "events/poll", {"name": "stepforge.revision.changed", "arguments": {}, "cursor": None},
+                                                      named=True))
+            async with _sl_client(url, "legacy", headers=_m4x_hdr("pat-a")) as (lg, _t):
+                out["legacy"] = await _m4x_err(_m4x_rpc(lg, "events/poll", {"name": "ste.job.finished", "arguments": {}, "cursor": None},
+                                                        named=True))
+                out["legacy_caps"] = lg.server_capabilities.extensions
+        return out
+    out = asyncio.run(go())
+    assert "ste.job.finished" in out["types_a"] and "stepforge.revision.changed" in out["types_a"]
+    assert "stepforge.revision.changed" not in out["types_b"] and "ste.job.finished" in out["types_b"], "원천 앱 권한이 없는 사람에게는 그 종류가 없다"
+    f = out["first"]
+    assert f["events"] == [] and f["truncated"] is False and f["cursor"] and f["nextPollMs"] == gw.EVENTS_PULL_S * 1000, "null 은 지금부터"
+    assert [(e["eventId"], e["name"], e["data"]["job_id"], e["data"]["state"]) for e in out["one"]["events"]] == [
+        ("ste:7", "ste.job.finished", "j3", "COMPLETED")] and out["one"]["hasMore"] is True
+    assert [e["data"]["job_id"] for e in out["two"]["events"]] == ["j5"] and out["two"]["hasMore"] is False, "커서로 이어 받는다 — 남의 잡(j4)은 없다"
+    assert out["idle"]["events"] == [] and out["idle"]["cursor"] == out["two"]["cursor"]
+    assert [e["data"]["job_id"] for e in out["sub"]["events"]] == ["j3"] and out["sub"]["events"][0]["name"] == "ste.job.submitted"
+    e = out["one"]["events"][0]
+    assert set(e) == {"eventId", "name", "timestamp", "data"} and e["timestamp"].endswith("Z") and e["data"]["mine"] is True
+    assert out["bad_args"] == -32602 and out["unknown"] == -32023, "구독 인자는 받지 않는다 · 모르는 이름은 NotFound"
+    assert [x["data"]["job_id"] for x in out["b"]["events"]] == ["j6"], "bob 은 제 잡만 받는다"
+    assert out["b_sf"] == -32024, "원천 백엔드 권한이 없으면 Forbidden"
+    assert out["legacy"] == -32601 and out["legacy_caps"] is None, "옛 세대에는 Events 가 없다"
+    who = {c[2] for c in sess["ste"].calls}
+    assert who == {"alice@corp.com", "bob@corp.com"}, "원천은 그 사람의 신원으로 불렸다(서비스 신원 아님)"
+    audit = [json.loads(ln) for ln in open(gw.AUDIT_PATH, encoding="utf-8")]
+    assert any(r.get("tool") == "list_job_events" and r.get("caller") == "alice@corp.com" for r in audit), "당겨 받기도 감사에 남는다"
+
+
+def test_M4X_폴러_원천은_서비스_신원으로_버퍼에_담고_사람은_백엔드_권한으로_서비스는_허용_목록으로_거른다(monkeypatch):
+    w = _EvWorld()
+    now = w.now.timestamp()
+    w.sf += [{"pid": "p-old", "at": now - 3 * 86400, "project": "과제A", "rev": "dv1"},     # 보존 시간(24시간) 밖 — 처음 따라잡을 때 담지 않는다
+             {"pid": "p-1", "at": now - 3600, "project": "과제A", "rev": "dv2"}]
+    w.df += [{"id": "s1", "owner": "alice@corp.com", "at": _iso(w.now), "title": "a 의 덱"}, {"id": "s2", "owner": "bob@corp.com", "at": _iso(w.now),
+                                                                                              "title": "b 의 덱"}]
+    sess = _ev_kit(monkeypatch, w, svc_jobs=_EV_ALL_SVC)
+
+    async def go():
+        out = {}
+        async with _m4x_serve(monkeypatch, _EV_CLAIMS) as url:
+            out["polled"] = await gw._ev_poll_once()
+            async with _sl_client(url, "auto", headers=_m4x_hdr("pat-a")) as (a, _t):
+                c0 = await _m4x_rpc(a, "events/poll", {"name": "stepforge.revision.changed", "arguments": {}, "cursor": None}, named=True)
+                past = await _m4x_rpc(a, "events/poll", {"name": "stepforge.revision.changed", "arguments": {},
+                                                         "cursor": gw._ev_cursor_encode({"v": 1, "e": gw._EV_HUB["epoch"], "s": 0})}, named=True)
+                w.sf.append({"pid": "p-2", "at": now, "project": "과제B", "rev": None})
+                out["polled2"] = await gw._ev_poll_once()
+                out["new"] = await _m4x_rpc(a, "events/poll", {"name": "stepforge.revision.changed", "arguments": {}, "cursor": c0["cursor"]},
+                                            named=True)
+                out["c0"], out["past"] = c0, past
+                d0 = await _m4x_rpc(a, "events/poll", {"name": "dynaforge.session.changed", "arguments": {}, "cursor": None}, named=True)
+                w.df += [{"id": "s3", "owner": "alice@corp.com", "at": _iso(w.now), "title": "a 의 새 덱"},
+                         {"id": "s4", "owner": "bob@corp.com", "at": _iso(w.now), "title": "b 의 새 덱"}]
+                out["df_a"] = await _m4x_rpc(a, "events/poll", {"name": "dynaforge.session.changed", "arguments": {}, "cursor": d0["cursor"]},
+                                             named=True)
+            async with _sl_client(url, "auto", headers=_m4x_hdr("pat-svc")) as (s, _t):
+                out["svc_types"] = [e["name"] for e in (await _m4x_rpc(s, "events/list"))["events"]]
+                out["svc_df"] = await _m4x_rpc(s, "events/poll", {"name": "dynaforge.session.changed", "arguments": {},
+                                                                  "cursor": gw._ev_cursor_encode({"v": 1, "e": gw._EV_HUB["epoch"], "s": 0})},
+                                               named=True)
+                out["svc_ste"] = await _m4x_err(_m4x_rpc(s, "events/poll", {"name": "ste.job.finished", "arguments": {}, "cursor": None},
+                                                         named=True))
+        return out
+    out = asyncio.run(go())
+    assert out["polled"] == 3, "StepForge 는 보존 시간 안의 하나, DynaForge 는 둘(서비스 계정 시야 — 모든 세션)"
+    assert out["c0"]["events"] == [] and out["c0"]["nextPollMs"] == 0, "null 은 지금부터(버퍼 머리)"
+    assert [x["data"]["subject"]["refs"]["step_forge"] for x in out["past"]["events"]] == ["p-1"], "버퍼 처음부터 — 사람 거르기를 지난 StepForge 몫만"
+    assert out["polled2"] == 1 and [(x["name"], x["data"]["subject"]["project"]) for x in out["new"]["events"]] == [
+        ("stepforge.revision.changed", "과제B")]
+    ev = out["new"]["events"][0]
+    assert ev["eventId"].startswith("stepforge:") and "kind" not in ev["data"] and ev["data"]["inputs"][0]["sha256"] == "ab" * 32
+    assert [x["data"]["subject"]["refs"]["dynaforge"] for x in out["df_a"]["events"]] == ["s3"], \
+        "DynaForge 는 사람에게 버퍼를 열지 않는다 — 그 사람 신원으로 당겨 받아 제 세션만"
+    assert "dynaforge.session.changed" in out["svc_types"] and "ste.job.finished" not in out["svc_types"], "서비스 작업은 허용 목록에 든 원천만"
+    assert [x["data"]["subject"]["refs"]["dynaforge"] for x in out["svc_df"]["events"]] == ["s1", "s2"], "서비스 작업은 폴러 버퍼(모든 세션)"
+    assert out["svc_ste"] == -32024
+    poll_calls = [c for c in sess["heax-step_forge"].calls if c[2] == ""]
+    assert poll_calls and all(c[1]["limit"] == 500 for c in poll_calls), "폴러는 서비스 신원(사람 없음)으로 묻는다"
+    h = _health_body()["events"]
+    assert h["sources"]["stepforge"]["mode"] == "poll" and h["sources"]["ste"]["mode"] == "pull" and h["sources"]["ste"]["why_pull"] == "person-scoped"
+    assert h["sources"]["stepforge"]["poller"]["boot"] is False and h["buffer"]["size"] == 4 and h["buffer"]["head_seq"] == 4
+
+
+def test_M4X_폴러는_허용_목록에_없으면_묻지_않고_원천이_커서를_거절하면_처음부터_따라잡는다(monkeypatch):
+    w = _EvWorld()
+    now = w.now.timestamp()
+    w.sf.append({"pid": "p-1", "at": now - 60, "project": "과제A", "rev": "dv1"})
+    sess = _ev_kit(monkeypatch, w)
+    assert asyncio.run(gw._ev_poll_once()) == 0 and sess["heax-step_forge"].calls == [], "허용 목록(events 작업)이 없으면 서비스 신원으로 묻지 않는다"
+    assert "not-listed" in gw._events_health()["sources"]["stepforge"]["why_pull"]
+    _svc_file(_EV_ALL_SVC)
+    assert asyncio.run(gw._ev_poll_once()) >= 1
+    gw._EV_HUB["src"]["stepforge"]["cursor"] = "망가진-커서"
+    w.sf.append({"pid": "p-2", "at": now, "project": "과제A", "rev": "dv2"})
+    asyncio.run(gw._ev_poll_once())
+    st = gw._EV_HUB["src"]["stepforge"]
+    assert st["cursor"] is None and st["boot"] is True and "bad_since" in st["error"], "원천이 커서를 거절했다 — 처음부터 다시 따라잡는다"
+    assert asyncio.run(gw._ev_poll_once()) == 1 and st["boot"] is False, "다시 따라잡을 때 같은 eventId 는 버퍼에 두 번 들지 않는다"
+    audit = [json.loads(ln) for ln in open(gw.AUDIT_PATH, encoding="utf-8")]
+    assert [r["note"] for r in audit if (r.get("note") or "").startswith("events-poller")][:2] == ["events-poller:+1", "events-poller"]
+
+
+def test_M4X_버퍼_커서는_재기동_밀려남_maxAgeMs_에_truncated_로_알린다(monkeypatch):
+    w = _EvWorld()
+    _ev_kit(monkeypatch, w, policy={}, svc_jobs=_EV_ALL_SVC)
+    src = gw._ev_sources()["stepforge"]
+    _set_request_headers(monkeypatch, {"authorization": "Bearer pat"})
+    monkeypatch.setattr(gw, "_request_groups", lambda: ["g"])
+    monkeypatch.setattr(gw, "EVENTS_BUFFER", 3)
+
+    def ev(i):
+        return {"eventId": f"stepforge:{i}", "name": "stepforge.revision.changed", "timestamp": "2026-11-27T00:00:0%dZ" % i, "data": {"i": i}}
+    assert gw._ev_append(src, [ev(1), ev(2), ev(1)]) == 2, "같은 eventId 는 다시 넣지 않는다"
+    run = lambda cur, **kw: asyncio.run(gw._ev_collect(["stepforge.revision.changed"], cur, kw.get("mx"), kw.get("age"), strict=True))  # noqa: E731
+    c0 = run(None)["cursor"]
+    gw._ev_append(src, [ev(3)])
+    r = run(c0)
+    assert [x["data"]["i"] for x in r["events"]] == [3] and r["truncated"] is False
+    gw._ev_append(src, [ev(4), ev(5), ev(6)])                  # 상한 3 — 4 는 남고 앞(1 · 2 · 3)은 밀려났다
+    r2 = run(r["cursor"])
+    assert [x["data"]["i"] for x in r2["events"]] == [4, 5, 6] and r2["truncated"] is False, "밀려난 것은 이미 받은 것뿐이다"
+    r3 = run(c0)
+    assert [x["data"]["i"] for x in r3["events"]] == [4, 5, 6] and r3["truncated"] is True, "받기 전에 밀려난 것이 있다"
+    monkeypatch.setitem(gw._EV_HUB, "epoch", "다른판000")
+    r4 = run(r2["cursor"])
+    assert r4["truncated"] is True and [x["data"]["i"] for x in r4["events"]] == [4, 5, 6], "재기동(판이 다르다) — 남은 버퍼 처음부터, eventId 로 거른다"
+    for row in gw._EV_HUB["buf"][:2]:
+        row["at"] -= 3600
+    r5 = run(gw._ev_cursor_encode({"v": 1, "e": gw._EV_HUB["epoch"], "s": 3}), age=60_000)
+    assert [x["data"]["i"] for x in r5["events"]] == [6] and r5["truncated"] is True, "maxAgeMs 보다 오래된 것은 건너뛰고 알린다"
+    r6 = run("이건-커서가-아니다")
+    assert r6["truncated"] is True and len(r6["events"]) == 3, "꼴이 틀린 커서는 오류가 아니다(스펙) — 다시 잡고 truncated"
+
+
+def test_M4X_SmartTwin_job_changes_실호출_꼴을_풀고_거절은_원천_오류다():
+    """dev 실호출(11-27)로 본 꼴 — {tool, ok, exit_code, stdout, stderr, result: {ok, caller, events, count, truncated, next_cursor}, transport, command}.
+    PAT 없이 부르면 isError 가 아니라 ok:false 로 온다 — 이벤트 없음으로 읽지 않고 원천 오류로 올린다."""
+    src = gw._ev_sources_parse(gw._EVENT_SOURCES_DEFAULT)["smarttwin"]
+    w = _EvWorld()
+    w.st += [{"registry_id": 5, "owner": "u@corp.com", "state": "completed", "changed_at": "2026-11-27T09:30:00", "tool": "fullangle_drop_simulation",
+              "work_dir": "/data/single/u/a_950001"},
+             {"registry_id": 6, "owner": "u@corp.com", "state": "running", "changed_at": "2026-11-27T09:20:00", "tool": "fullangle_drop_simulation",
+              "work_dir": "/data/single/u/b_950002"}]
+    doc, _e = w.st_fn({"cursor": "2026-11-27T09:00:00"}, "u@corp.com")
+    evs, nxt, more = gw._ev_norm(src, doc)
+    assert [(e["name"], e["data"]["registry_id"], c) for e, c in evs] == [("smarttwin.job.started", 6, "2026-11-27T09:20:00#6"),
+                                                                       ("smarttwin.job.finished", 5, "2026-11-27T09:30:00#5")]
+    assert nxt == "2026-11-27T09:30:00#5" and more is False and evs[1][0]["eventId"] == "smarttwin:5:2026-11-27T09:30:00:completed"
+    bad, _e = w.st_fn({}, "")
+    with pytest.raises(gw._EvError) as ei:
+        gw._ev_norm(src, bad)
+    assert "PAT" in ei.value.message and ei.value.cursor_bad is False
+
+
+def test_M4X_events_stream_은_active_event_heartbeat_뒤_끝_결과로_닫는다(monkeypatch):
+    w = _EvWorld()
+    _ev_kit(monkeypatch, w, svc_jobs=_EV_ALL_SVC)
+    monkeypatch.setattr(gw, "_EV_HEARTBEAT_MS", (50, 200, 1000))
+    monkeypatch.setattr(gw, "EVENTS_STREAM_MAX_S", 1.2)
+    src = gw._ev_sources()["stepforge"]
+    meta = {"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientInfo": {"name": "raw", "version": "1"},
+            "io.modelcontextprotocol/clientCapabilities": {"extensions": {gw.EVENTS_EXT_ID: {}}}}
+    hdr = {"Authorization": "Bearer pat-a", "Accept": "application/json, text/event-stream", "Content-Type": "application/json",
+           "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "events/stream", "Mcp-Name": "stepforge.revision.changed"}
+
+    async def go():
+        async with _m4x_serve(monkeypatch, _EV_CLAIMS) as url:
+            async def later():
+                await asyncio.sleep(0.3)
+                gw._ev_append(src, [{"eventId": "stepforge:x1", "name": "stepforge.revision.changed", "timestamp": "2026-11-27T01:02:03Z",
+                                     "data": {"subject": {"project": "과제C"}}}])
+            asyncio.ensure_future(later())
+            body = {"jsonrpc": "2.0", "id": 41, "method": "events/stream",
+                    "params": {"name": "stepforge.revision.changed", "arguments": {}, "cursor": None, "heartbeatMs": 200, "_meta": meta}}
+            frames = []
+            async with httpx.AsyncClient(timeout=20) as cli:
+                async with cli.stream("POST", url, headers=hdr, json=body) as r:
+                    status, ctype = r.status_code, r.headers.get("content-type", "")
+                    async for ln in r.aiter_lines():
+                        if ln.startswith("data:"):
+                            frames.append(json.loads(ln[5:].strip()))
+                bad = await cli.post(url, headers={**hdr, "Mcp-Method": "events/poll", "Mcp-Name": "other.name"},
+                                     json={"jsonrpc": "2.0", "id": 42, "method": "events/poll",
+                                           "params": {"name": "stepforge.revision.changed", "arguments": {}, "cursor": None, "_meta": meta}})
+            return status, ctype, frames, bad
+    status, ctype, frames, bad = asyncio.run(go())
+    assert status == 200 and ctype.startswith("text/event-stream")
+    kinds = [f.get("method") or ("result" if "result" in f else "error") for f in frames]
+    assert kinds[0] == "notifications/events/active" and kinds[-1] == "result", kinds
+    act = frames[0]["params"]
+    assert act["truncated"] is False and act["heartbeatMs"] == 200 and act["_meta"]["io.modelcontextprotocol/subscriptionId"] == 41
+    evs = [f["params"] for f in frames if f.get("method") == "notifications/events/event"]
+    assert [(e["eventId"], e["data"]["subject"]["project"]) for e in evs] == [("stepforge:x1", "과제C")] and evs[0]["cursor"]
+    assert evs[0]["_meta"]["io.modelcontextprotocol/subscriptionId"] == 41
+    assert "notifications/events/heartbeat" in kinds, "하트비트 간격이 지나면 커서를 실은 하트비트"
+    hb = [f["params"] for f in frames if f.get("method") == "notifications/events/heartbeat"]
+    assert hb[-1]["cursor"] == evs[0]["cursor"], "하트비트의 커서는 마지막으로 내보낸 자리다"
+    fin = frames[-1]
+    assert fin["id"] == 41 and fin["result"]["_meta"]["io.modelcontextprotocol/subscriptionId"] == 41 and fin["result"]["resultType"] == "complete"
+    assert bad.status_code == 400 and _sl_rpc(bad)["error"]["code"] == -32020, "Mcp-Name 이 params.name 과 다르면 HeaderMismatch(스펙)"
+
+
+def test_M4X_events_poll_로컬_도구는_여러_이름을_한_커서로_받고_끄면_사라진다(monkeypatch):
+    w = _EvWorld()
+    w.ste_add("alice@corp.com", "ste.job.finished", "old", "COMPLETED")
+    _ev_kit(monkeypatch, w, svc_jobs=_EV_ALL_SVC)
+
+    async def go():
+        out = {}
+        async with _m4x_serve(monkeypatch, _EV_CLAIMS) as url:
+            async with _sl_client(url, "legacy", headers=_m4x_hdr("pat-a")) as (c, _t):    # Events 를 못 받는 클라이언트(옛 세대)도 도구로 받는다
+                out["listed"] = "events_poll" in {t.name for t in (await c.list_tools()).tools}
+                first = json.loads((await c.call_tool("events_poll", {})).content[0].text)
+                w.ste_add("alice@corp.com", "ste.job.finished", "j1", "COMPLETED")
+                w.st.append({"registry_id": 9, "owner": "alice@corp.com", "state": "failed", "changed_at": _iso(w.now)[:-1], "tool": "t",
+                             "work_dir": "/data/single/alice/x"})
+                gw._ev_append(gw._ev_sources()["stepforge"], [{"eventId": "stepforge:z", "name": "stepforge.revision.changed",
+                                                               "timestamp": "2026-11-27T00:00:00Z", "data": {"n": 1}}])
+                nxt = json.loads((await c.call_tool("events_poll", {"cursor": first["cursor"]})).content[0].text)
+                only = json.loads((await c.call_tool("events_poll", {"cursor": first["cursor"], "names": ["ste.job.finished"]})).content[0].text)
+                bad = await c.call_tool("events_poll", {"names": ["ste.job.exploded"]})
+                out.update(first=first, nxt=nxt, only=only, bad=(bad.is_error, bad.content[0].text))
+        return out
+    out = asyncio.run(go())
+    assert out["listed"] and out["first"]["events"] == [] and out["first"]["cursor"]
+    assert {t["name"] for t in out["first"]["types"]} >= {"ste.job.finished", "smarttwin.job.finished", "stepforge.revision.changed"}
+    got = [(e["name"], e["eventId"]) for e in out["nxt"]["events"]]
+    assert ("stepforge.revision.changed", "stepforge:z") in got and ("ste.job.finished", "ste:2") in got
+    assert ("smarttwin.job.finished", f"smarttwin:9:{_iso(w.now)[:-1]}:failed") in got
+    assert got[0] == ("stepforge.revision.changed", "stepforge:z"), "버퍼 몫이 먼저, 당겨 받는 원천은 원천 키 차례"
+    assert [e["name"] for e in out["only"]["events"]] == ["ste.job.finished"]
+    assert out["bad"][0] is True and "모르는 이벤트" in out["bad"][1]
+    assert gw._readonly_denial("events_poll", {}) == "", "읽기 전용 PAT 도 받는다(안쪽 원천 호출은 그 이름으로 다시 판정된다)"
+    monkeypatch.setattr(gw, "EVENTS_TOOL_ON", False)
+    assert gw._ev_tools() == [] and "events_poll" not in {t.name for t in gw._local_tools()}
+    monkeypatch.setattr(gw, "EVENTS_TOOL_ON", True)
+    monkeypatch.setattr(gw, "route", {})
+    assert gw._ev_tools() == [], "원천이 하나도 없는 박스에는 도구가 없다(늘 빈손인 도구)"
+
+
+def test_M4X_events_poll_이름은_심의_좌석_자유_조회_접두에_걸리지_않는다():
+    """게이트웨이 로컬 읽기 도구 이름이 엔진의 _FREE_ALLOW 접두로 시작하면 심의 · 리스크 심사 좌석에 저절로 열린다(D-18) — 형제 리포 원문(AST)으로 본다."""
+    import ast
+    root = gw.Path(gw.__file__).resolve().parent.parent / "HWAXAgentServer"
+    if not (root / "deliberation.py").exists():
+        pytest.skip("형제 HWAXAgentServer 리포가 없다")
+    allow = next(ast.literal_eval(n.value) for n in ast.parse((root / "deliberation.py").read_text(encoding="utf-8")).body
+                 if isinstance(n, ast.Assign) and any(getattr(x, "id", "") == "_FREE_ALLOW" for x in n.targets))
+    assert len(allow) > 20
+    n = gw.EVENTS_POLL_TOOL.name
+    assert not n.startswith(tuple(allow)) and not n.split("_", 1)[1].startswith(tuple(allow)), n
+    assert gw.EVENTS_POLL_TOOL.annotations.read_only_hint is True
+
+
+def test_M4X_이벤트_원천_덧씌우기는_합치거나_통째로_버린다(monkeypatch):
+    p = gw.EVENT_SOURCES_LOCAL_PATH
+    p.write_text(json.dumps({"ste": {"backend": "ste-prod"}, "smarttwin": None, "stepforge": {"every_s": 60}}), encoding="utf-8")
+    d = gw._ev_sources()
+    assert d["ste"]["backend"] == "ste-prod" and "smarttwin" not in d and d["stepforge"]["every_s"] == 60
+    assert gw._EV_SOURCES["overlay"]["changed"] == ["ste.backend", "smarttwin", "stepforge.every_s"]
+    for bad in ({"ste": {"adapter": "nope"}}, {"x1": {"backend": "b", "tool": "t", "adapter": "auto_changes", "names": ["ste.job.finished"]}},
+                {"ste": {"person": "everyone"}}, {"ste": {"names": ["NotAName"]}}, {"stepforge": {"every_s": 1}}, {"ste": {"oops": 1}}):
+        p.write_text(json.dumps(bad), encoding="utf-8")
+        os.utime(p, ns=(time_ns := (gw._EV_SOURCES["key"] or 0) + 10 ** 9, time_ns))
+        d = gw._ev_sources()
+        assert d["ste"]["backend"] == "ste" and "smarttwin" in d and "덧씌우기를 버렸다" in gw._EV_SOURCES["overlay"]["error"], bad
+
+
+def test_M4X_끄면_events_메서드와_도구가_없고_health_에_값이_실린다(monkeypatch):
+    from mcp.client.client import Client
+    w = _EvWorld()
+    _ev_kit(monkeypatch, w)
+    h = _health_body()
+    assert h["events"]["on"] is True and h["events"]["tool"] is True and set(h["events"]["sources"]) == {"ste", "smarttwin", "stepforge", "dynaforge"}
+    assert h["events"]["buffer"]["cap"] == gw.EVENTS_BUFFER and h["skills"]["ext"] is True and h["skills"]["workflows"]["dir"] is False
+    monkeypatch.setattr(gw, "EVENTS_ON", False)
+
+    async def go():
+        async with Client(gw._low, mode="auto", cache=None) as c:
+            return (await _m4x_err(_m4x_rpc(c, "events/list")), await _m4x_err(_m4x_rpc(c, "events/poll", {"name": "ste.job.finished"}, named=True)),
+                    c.server_capabilities.extensions)
+    lst, poll, ext = asyncio.run(go())
+    assert lst == poll == -32601 and gw.EVENTS_EXT_ID not in (ext or {})
+    assert gw._ev_tools() == [] and _health_body()["events"]["on"] is False
+    res = asyncio.run(gw._call_tool_body("events_poll", {}))
+    assert res.is_error and res.content[0].text.startswith("unknown tool: events_poll"), "끈 박스에서는 게이트웨이 도구가 아니다"
+
+
+def test_M4X_비우는_동안_새_events_stream_은_503_이고_열린_스트림은_끝_결과로_닫힌다(monkeypatch):
+    w = _EvWorld()
+    _ev_kit(monkeypatch, w, svc_jobs=_EV_ALL_SVC)
+    monkeypatch.setattr(gw, "_EV_HEARTBEAT_MS", (50, 5000, 10000))
+    monkeypatch.setattr(gw, "EVENTS_STREAM_MAX_S", 30)
+    monkeypatch.setattr(gw, "_DRAIN", {"on": False})
+    meta = {"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientInfo": {"name": "raw", "version": "1"},
+            "io.modelcontextprotocol/clientCapabilities": {}}
+    hdr = {"Authorization": "Bearer pat-a", "Accept": "application/json, text/event-stream", "Content-Type": "application/json",
+           "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "events/stream", "Mcp-Name": "stepforge.revision.changed"}
+    body = {"jsonrpc": "2.0", "id": 7, "method": "events/stream",
+            "params": {"name": "stepforge.revision.changed", "arguments": {}, "cursor": None, "_meta": meta}}
+
+    async def go():
+        async with _m4x_serve(monkeypatch, _EV_CLAIMS) as url:
+            async def drain_soon():
+                await asyncio.sleep(0.4)
+                gw._DRAIN["on"] = True
+            asyncio.ensure_future(drain_soon())
+            frames, t0 = [], asyncio.get_running_loop().time()
+            async with httpx.AsyncClient(timeout=20) as cli:
+                async with cli.stream("POST", url, headers=hdr, json=body) as r:
+                    async for ln in r.aiter_lines():
+                        if ln.startswith("data:"):
+                            frames.append(json.loads(ln[5:].strip()))
+                took = asyncio.get_running_loop().time() - t0
+                again = await cli.post(url, headers=hdr, json={**body, "id": 8})
+            gw._DRAIN["on"] = False
+            return frames, took, again
+    frames, took, again = asyncio.run(go())
+    assert frames[0]["method"] == "notifications/events/active" and frames[-1]["result"]["_meta"]["io.modelcontextprotocol/subscriptionId"] == 7
+    assert took < 5, f"재기동(비우기)을 보면 곧바로 끝 결과로 닫는다 — {took:.1f}초"
+    assert again.status_code == 503 and again.headers.get("retry-after") == "1", "비우는 동안 새 스트림은 받지 않는다(다시 잇기는 새 프로세스에)"

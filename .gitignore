@@ -49,3 +49,6 @@ usage-adoption.sqlite*
 # build.sh 의 기본 결과 폴더(Drive 로 올릴 바퀴 — 리포에 넣지 않는다)
 .venv.old-*/
 tools/gateway-wheels/out/
+# 이벤트 원천 표의 박스 덧씌우기(HWAXPortal docs/mcp-modernize M4 — Events) — 박스마다 다른 백엔드 키 · 사람 길 · 주기. 무시 목록에 없으면 deploy-all ·
+# update-all 의 git stash -u 가 치운다
+event_sources.local.json

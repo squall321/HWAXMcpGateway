@@ -28,6 +28,7 @@ import asyncio
 import httpx            # 게이트웨이 자체 HTTP(포털 · REST 다리 · 허브 · 그림) — MCP 전송만 httpx2 다(아래)
 import httpx2           # MCP 클라이언트 전송 — SDK 2.x 의 streamable_http_client 는 httpx2.AsyncClient 만 받는다(httpx 를 주면 조용히 망가진다)
 import uvicorn
+from pydantic import BaseModel as PydanticBaseModel   # Events 확장 알림 꼴(_EvNote — M4)
 import mcp.types as types
 from mcp.client._probe import negotiate_auto as _negotiate_auto   # Client(mode="auto") 의 세대 맞추기 — 단발 세션이 핸드셰이크에만 기한을 건다(_mcp_session)
 from mcp.client.session import ClientSession
@@ -35,6 +36,7 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.server.context import ServerRequestContext
 from mcp.server.lowlevel import Server
 from mcp.shared.exceptions import MCPError
+from mcp.shared.inbound import decode_header_value as _decode_header_value   # Mcp-Name 머리 풀기(=?base64?…?= 꼴) — Events 확장(M4)
 from mcp.server.transport_security import TransportSecuritySettings
 
 # 메서드 허용 규칙의 정본. REST 프록시 라우트와 MCP 다리가 **같은 함수**를 봐야 한다.
@@ -2351,6 +2353,9 @@ async def _backends_lifespan():
             # 결과 손잡이 원문 — 켰으면 표를 짓고 끝난 것을 치운다. 끈 뒤에도 폴더가 남아 있으면 돈다(켜 두었던 동안의 원문이 기한 뒤 지워지게)
             _RES_LIMITER["lim"] = anyio.CapacityLimiter(4)
             tg.start_soon(_res_sweep_loop)
+        if EVENTS_ON:
+            # 이벤트 허브의 폴러(MCP 현대화 M4) — 박스 허용 목록의 events 작업에 적힌 서비스 꼴 원천만 묻는다(없으면 박자마다 아무것도 안 한다)
+            tg.start_soon(_ev_poller_loop)
         if INTERACTION_CAPTURE_ON or IX_DIR.is_dir():
             # 상호작용 수집 창고 — 디스크에서 조각 표를 지어 /health 가 곧바로 맞는 수를 보이게 한다(끈 뒤에도 남은 조각이 있으면 보인다)
             try:
@@ -11423,7 +11428,8 @@ def _local_tools() -> list[types.Tool]:
     # 로컬 도구는 전 그룹 노출 — 실제 게이트는 포털 인증(PAT 포워딩)이 담당.
     local = [SAVE_CONV_TOOL, SEARCH_CONV_TOOL, LIST_APPS_TOOL, SEARCH_TOOLS_TOOL, INVOKE_TOOL,
              BROWSE_EXPERTS_TOOL, USE_EXPERTS_TOOL, VERIFY_TOOL, *ROUTINE_TOOLS, *INSIGHT_TOOLS, *_fig_tools(), KIT_GET_TOOL,
-             ONTO_LOOKUP_TOOL, GAS_TRANSPORT_TOOL, RELIAB_TOOL, RA_REPORT_FORMAT_TOOL, *PROCEDURE_TOOLS, *_res_tools(), *_ix_tools()]
+             ONTO_LOOKUP_TOOL, GAS_TRANSPORT_TOOL, RELIAB_TOOL, RA_REPORT_FORMAT_TOOL, *PROCEDURE_TOOLS, *_res_tools(), *_ix_tools(),
+             *_ev_tools()]
     # REST 다리는 **등록된 사이트가 있을 때만** 낸다 — 쓸 수 없는 도구를 목록에 두면
     # 모델이 그것을 고르고 매번 빈손으로 돌아온다.
     if REST:
@@ -13122,6 +13128,15 @@ async def _list_resources():
         return []
     groups, muted, pnl = _request_groups(), _request_muted(), _request_panel()
     out = [r for k, r in _UI_RESOURCES.values() if _res_visible(k, groups, muted) and (pnl is None or k == pnl["app"])]
+    if SKILLS_EXT_ON and pnl is None and _caller_bearer() and _modern_era():
+        # 새 세대 · Skills 확장을 켠 박스(M4) — skills/list 와 같은 주소(skill://hwax/<이름>/SKILL.md — 부모 폴더 이름 = name)로 낸다. 옛 세대는 아래 M3 꼴 그대로다
+        try:
+            out += [types.Resource(uri=e["uri"], name=e["frontmatter"]["name"], title=f"skill — {e['frontmatter']['name']}",
+                                   description=_clip(e["frontmatter"]["description"], 300), mimeType="text/markdown",
+                                   size=e["resources"][0]["size"]) for e, _md in _skill_catalog(groups)]
+        except Exception as exc:  # noqa: BLE001
+            log.warning("resources/list — skill 을 짓지 못해 뺀다: %r", exc)
+        return out
     if PURPOSE_SKILLS_ON and pnl is None and _caller_bearer():
         # 목적 skill(M3) — 사람 PAT 에만, ui 패널 뒤에. 짓다 실패하면 빼고 경고 한 줄(붙을 때 부르는 목록이라 터지면 연결이 오류로 보인다)
         try:
@@ -13142,10 +13157,15 @@ def _skill_uri(key: str) -> str:
     return f"{SKILL_URI_PREFIX}{key}/{SKILL_FILE}"
 
 
+def _purpose_skill_desc(p: dict) -> str:
+    """목적 skill 의 frontmatter description — SKILL.md 와 Skills 확장(skills/list 의 frontmatter, M4)이 같은 값을 쓴다."""
+    when = " · ".join(p["samples"][:3])
+    return _clip(f"{p['title']} — {p['summary']}" + (f" 이럴 때 쓴다: {when}" if when else ""), _SKILL_DESC_MAX)
+
+
 def _purpose_skill_md(p: dict, lv: dict, tool_of: dict) -> str:
     """목적 하나의 SKILL.md — frontmatter(name · description — JSON 문자열은 YAML 큰따옴표 스칼라다) + 언제 · 입구 · 차례 · 지킬 것."""
-    when = " · ".join(p["samples"][:3])
-    desc = _clip(f"{p['title']} — {p['summary']}" + (f" 이럴 때 쓴다: {when}" if when else ""), _SKILL_DESC_MAX)
+    desc = _purpose_skill_desc(p)
     lines = ["---", f"name: hwax-{p['key']}", f"description: {json.dumps(desc, ensure_ascii=False)}", "---", "",
              f"# {p['title']}", "", p["summary"], "", "## 언제 쓰나", ""]
     lines += [f"- {q}" for q in p["samples"]] or ["- (질의 예 없음)"]
@@ -13212,6 +13232,10 @@ async def _read_ui_resource(req: types.ReadResourceRequest):
     """resources/read — 주소의 백엔드에서 그대로 받아 그대로 돌려준다(내용 · 결과의 `_meta` 를 고치지 않는다). 목적 skill 주소(skill://hwax/…, M3)는
     게이트웨이가 짓는다(_read_skill_resource)."""
     uri = str(req.params.uri)
+    if SKILLS_EXT_ON and uri.startswith(SKILL_URI_PREFIX):
+        got = _read_ext_skill(uri)            # Skills 확장의 주소(M4) — 아니면 아래 M3 주소로 본다
+        if got is not None:
+            return got
     if PURPOSE_SKILLS_ON and uri.startswith(SKILL_URI_PREFIX):
         return await _read_skill_resource(uri)
     t0 = time.monotonic()
@@ -13298,6 +13322,1037 @@ _mcp_handler("resources/templates/list", types.PaginatedRequestParams, _on_list_
 _mcp_handler("resources/read", types.ReadResourceRequestParams, _on_read_resource)
 
 
+# ── MCP 로드맵 확장 — Skills over MCP · MCP Events(HWAXPortal docs/mcp-modernize M4 · MM-2 · MM-3) ─────────────────────────────────────────
+# 둘 다 새 세대(2026-07-28)의 확장이다 — server/discover 의 capabilities.extensions 에 광고하고(_on_discover) 메서드는 저수준 Server 에 add_request_handler 로
+# 단다(PyPI mcp 2.3.0 에는 문서의 mcp.server.skills 가 아직 없다). 옛 세대(initialize — 지금의 개인 Claude · mcp-remote)에는 광고도 메서드도 없다(Method not
+# found — 손잡이를 끈 것과 같은 말). 옛 세대는 M3 그대로 prompts(purpose-<키>) · 자원(skill://hwax/<키>/SKILL.md)으로 같은 글을 받고, Events 는 게이트웨이
+# 로컬 읽기 도구 events_poll 로 받는다. 손잡이마다 끄면 지금 가지와 같다(광고 · 메서드 · 목록 · 도구) — 값은 /health 의 skills · events.
+SKILLS_EXT_ID = "io.modelcontextprotocol/skills"
+EVENTS_EXT_ID = "io.modelcontextprotocol/events"
+_SUBSCRIPTION_META = "io.modelcontextprotocol/subscriptionId"
+SKILLS_EXT_ON = _env_knob("GATEWAY_SKILLS_EXT", "1") != "0"
+SKILLS_WORKFLOWS_ON = _env_knob("GATEWAY_SKILLS_WORKFLOWS", "1") != "0"
+SKILLS_TTL_MS = 300_000                 # skills/list · get · 확장 주소 읽기의 ttlMs — 목적 표 · 카탈로그가 바뀌면 지문이 달라져 호스트가 항목을 다시 받는다
+_SKILL_NAME_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?")
+
+
+def _knob_int(name: str, default: int, lo: int, hi: int) -> int:
+    """정수 손잡이 — 못 읽으면 기본값, 범위 밖은 깎는다(띄운 셸 · provision.env 규칙은 _env_knob)."""
+    try:
+        v = int(_env_knob(name, str(default)))
+    except ValueError:
+        log.warning("손잡이 %s 를 정수로 못 읽어 기본값 %d 로 돈다", name, default)
+        v = default
+    return max(lo, min(hi, v))
+
+
+def _workflows_dir() -> Path:
+    """정본 워크플로 폴더 — 기본은 형제 포털 리포의 infra/pipeline(코어 어휘표 · RA 형식 표와 같은 자리). GATEWAY_WORKFLOWS_DIR 가 상대 경로면 이 리포 기준."""
+    raw = os.environ.get("GATEWAY_WORKFLOWS_DIR", "").strip()
+    if raw:
+        p = Path(raw)
+        return p if p.is_absolute() else Path(__file__).resolve().parent / p
+    return Path(__file__).resolve().parent.parent / "HWAXPortal" / "infra" / "pipeline"
+
+
+WORKFLOWS_DIR = _workflows_dir()
+
+
+def _modern_era() -> bool:
+    """지금 요청이 새 세대(2026-07-28 — server/discover · 요청마다 _meta)인가. 처리기 밖이면 아니다."""
+    try:
+        return getattr(_request_context(), "protocol_version", None) in types.version.MODERN_PROTOCOL_VERSIONS
+    except LookupError:
+        return False
+
+
+def _ext_gate(on: bool, method: str) -> None:
+    """확장 메서드의 문 — 손잡이를 껐거나 옛 세대면 처리기가 없는 것과 같은 오류(SDK 러너의 Method not found 와 같은 꼴)."""
+    if not on or not _modern_era():
+        raise MCPError(code=types.METHOD_NOT_FOUND, message="Method not found", data=method)
+
+
+def _ext_advert() -> dict:
+    """server/discover 에 싣는 확장 — 켠 것만. 빈 객체는 '지원 · 선택 기능 없음' 이다(Skills directoryRead · Events listChanged 를 내지 않는다)."""
+    return {**({SKILLS_EXT_ID: {}} if SKILLS_EXT_ON else {}), **({EVENTS_EXT_ID: {}} if EVENTS_ON else {})}
+
+
+async def _on_discover(ctx: ServerRequestContext, params):
+    """server/discover — SDK 기본 처리기(판 · 처리기에서 짓는 capabilities · 지침) 위에 켠 확장만 얹는다. 다 끄면 SDK 기본과 같은 답이다."""
+    res = await _low._handle_discover(ctx, params)
+    ext = _ext_advert()
+    if not ext:
+        return res
+    caps = res.capabilities
+    return res.model_copy(update={"capabilities": caps.model_copy(update={"extensions": {**(caps.extensions or {}), **ext}})})
+
+
+_low.add_request_handler("server/discover", types.RequestParams, _on_discover)
+
+
+# ── Skills over MCP(io.modelcontextprotocol/skills — SEP-2640) ────────────────────────────────────────────────────────────────────────────
+# skill 은 둘이다. ① 목적 묶음 표(tool_purposes.json — M3)의 목적마다 hwax-<키> ② 정본 워크플로(형제 포털 리포 infra/pipeline/*.js)의 meta 로 지은 <meta.name>.
+# 주소는 skill://hwax/<이름>/SKILL.md 다 — 스펙이 SKILL.md 부모 폴더 이름 = frontmatter name 을 요구해서 M3 주소(skill://hwax/<키>/SKILL.md, name 은
+# hwax-<키>)와 갈린다. M3 주소는 옛 세대 · 옛 링크 몫으로 그대로 읽힌다. 사람 PAT 에만(M3 와 같은 자리) · 그 사람 시야로 거른다(목적은 _purposes_for,
+# 워크플로는 meta 가 부르는 도구 가운데 보이는 것이 하나라도 있을 때) — 그래서 cacheScope 는 private. 파일은 SKILL.md 하나(매니페스트 = 그 파일의 sha256 ·
+# 크기 — 읽기가 돌려주는 바이트에서 같은 함수로 짓는다).
+# 워크플로 skill 의 판단(사용자 지시 「워크플로도 skill 로 낼지 판단」) — 낸다. 단 워크플로 JS 는 내지 않고 meta(이름 · 설명 · whenToUse · 차례)만 읽어 SKILL.md
+# 로 짓는다 — JS 는 HWAXPortal 리포가 있는 Claude Code 의 Workflow 도구로만 돌고(scriptPath), whenToUse 가 이미 「기본 길은 서버 엔진(deliberate_start …)」
+# 을 말한다(사용자 결정 11-02 TS-5). 그래서 리포가 없는 클라이언트도 이 skill 로 서버 엔진 길을 먼저 고른다.
+_WORKFLOWS: dict = {"key": None, "items": [], "errors": {}, "dir": False}
+_JS_STR = r"'((?:\\.|[^'\\])*)'"
+
+
+def _js_unquote(s: str) -> str:
+    return re.sub(r"\\(.)", lambda m: {"n": "\n", "t": "\t"}.get(m.group(1), m.group(1)), s)
+
+
+def _workflow_parse(path: Path) -> dict:
+    """워크플로 JS 의 `export const meta = {…}` — name · description · whenToUse · phases[{title, detail}]. 실행하지 않고 글로 읽는다(작은따옴표 글만).
+    꼴이 틀리면 ValueError — 그 파일만 빼고 /health skills.workflows.errors 에 남긴다."""
+    src = path.read_text(encoding="utf-8")
+    m = re.search(r"^export const meta = \{\n(.*?)^\}", src, re.S | re.M)
+    if m is None:
+        raise ValueError("export const meta 가 없다")
+    block = m.group(1)
+
+    def field(k: str) -> str | None:
+        f = re.search(rf"^\s*{k}:\s*{_JS_STR}\s*,?\s*$", block, re.M)
+        return _js_unquote(f.group(1)) if f else None
+    name, desc = field("name"), field("description")
+    if not name or not _SKILL_NAME_RE.fullmatch(name):
+        raise ValueError(f"meta.name 이 skill 이름 꼴(소문자 · 숫자 · 하이픈, 64자)이 아니다: {str(name)[:40]!r}")
+    if not desc:
+        raise ValueError("meta.description 이 없다")
+    phases = [(_js_unquote(t), _js_unquote(d)) for t, d in re.findall(r"\{\s*title:\s*" + _JS_STR + r"\s*,\s*detail:\s*" + _JS_STR + r"\s*\}", block)]
+    return {"name": name, "description": desc, "when": field("whenToUse") or "", "phases": phases, "file": path.name}
+
+
+def _workflows() -> dict:
+    """정본 워크플로의 meta — 파일 이름 · 바뀐 시각 · 크기가 같으면 지난 값. 폴더가 없으면(형제 리포 없는 박스) 빈 목록이다."""
+    if not SKILLS_WORKFLOWS_ON:
+        return {"key": None, "items": [], "errors": {}, "dir": False}
+    try:
+        files = sorted(WORKFLOWS_DIR.glob("*.js"))
+        key = (str(WORKFLOWS_DIR), tuple((p.name, p.stat().st_mtime_ns, p.stat().st_size) for p in files))
+    except OSError:
+        files, key = [], (str(WORKFLOWS_DIR), ())
+    if key != _WORKFLOWS["key"]:
+        items, errors = [], {}
+        for p in files:
+            try:
+                items.append(_workflow_parse(p))
+            except (OSError, ValueError, UnicodeDecodeError) as exc:
+                errors[p.name] = _clip(f"{type(exc).__name__}: {exc}", 200)
+                log.warning("워크플로 skill — %s 의 meta 를 못 읽어 뺀다: %r", p.name, exc)
+        _WORKFLOWS.update(key=key, items=items, errors=errors, dir=WORKFLOWS_DIR.is_dir())
+    return _WORKFLOWS
+
+
+def _workflow_tools(wf: dict, by_orig: dict[str, list[str]], vis: set) -> list[str] | None:
+    """워크플로 meta 가 부르는 도구 가운데 이 호출자에게 보이는 노출 이름. 이 박스에 그 도구가 하나도 없으면 None(그 skill 은 이 박스에 없다)."""
+    toks = set(re.findall(r"[a-z][a-z0-9_]{2,}", " ".join([wf["description"], wf["when"], *(f"{t} {d}" for t, d in wf["phases"])])))
+    names = sorted({n for t in toks for n in by_orig.get(t, ())})
+    if not names:
+        return None
+    return [n for n in names if n in vis]
+
+
+def _workflow_skill_md(wf: dict, tools: list[str]) -> str:
+    desc = _clip(f"{wf['description']} (Claude Code 워크플로 — 기본 길은 서버 엔진 도구)", _SKILL_DESC_MAX)
+    lines = ["---", f"name: {wf['name']}", f"description: {json.dumps(desc, ensure_ascii=False)}", "---", "",
+             f"# {wf['name']} — {wf['description']}", ""]
+    if wf["when"]:
+        lines += ["## 언제 · 기본 길", "", wf["when"], ""]
+    if wf["phases"]:
+        lines += ["## 차례", ""] + [f"{i}. {t} — {d}" for i, (t, d) in enumerate(wf["phases"], 1)] + [""]
+    lines += ["## 이 박스 · 이 계정에서 부를 도구", ""] + [f"- `{n}`" for n in tools] + [""]
+    lines += ["## 돌리는 곳", "",
+              f"이 워크플로는 HWAXPortal 리포가 있는 Claude Code 의 Workflow 도구로만 돈다 — scriptPath 에 `<리포루트>/infra/pipeline/{wf['file']}` 를 "
+              "준다(이름으로는 못 부른다). 리포가 없는 클라이언트는 위 기본 길(서버 엔진 도구)로 같은 일을 맡긴다. 도구가 준 값 · id 만 근거로 적는다.", "",
+              f"(HWAX 게이트웨이 — 정본 워크플로 infra/pipeline/{wf['file']} 의 meta 에서 지었다. 워크플로 파일은 내지 않는다.)"]
+    return "\n".join(lines) + "\n"
+
+
+def _skill_caller() -> bool:
+    """skill 을 받는 호출자 — 사람 PAT(패널 · 서비스 PAT · 게이트웨이 공유 비밀은 아니다). M3 목적 skill 자원과 같은 자리."""
+    return bool(_caller_bearer()) and _request_panel() is None and _request_service() is None
+
+
+def _skill_entry(name: str, desc: str, md: str) -> dict:
+    uri = f"{SKILL_URI_PREFIX}{name}/{SKILL_FILE}"
+    b = md.encode("utf-8")
+    return {"uri": uri, "frontmatter": {"name": name, "description": desc},
+            "resources": [{"uri": uri, "digest": "sha256:" + hashlib.sha256(b).hexdigest(), "size": len(b)}]}
+
+
+def _skill_catalog(groups: list[str]) -> list[tuple[dict, str]]:
+    """이 호출자의 skill — [(skills/list 항목, SKILL.md)], 목적(표의 차례) 다음 워크플로(파일 이름 차례). 목적 skill 은 M3 손잡이(GATEWAY_PURPOSE_SKILLS)도
+    켜져 있어야 한다. 워크플로 이름이 목적 skill 이름과 겹치면 목적이 이긴다(/health skills.workflows.collide)."""
+    vis = {t.name for t in _visible_tools(groups)}
+    tool_of = {t.name: t for t in list(exposed_tools) + _local_tools()}
+    out, taken = [], set()
+    if PURPOSE_SKILLS_ON:
+        for p, lv in _purposes_for(vis):
+            name = f"hwax-{p['key']}"
+            md = _purpose_skill_md(p, lv, tool_of)
+            out.append((_skill_entry(name, _purpose_skill_desc(p), md), md))
+            taken.add(name)
+    wfs = _workflows()["items"]
+    if wfs:
+        by_orig: dict[str, list[str]] = {}
+        for n, (_bk, orig) in route.items():
+            by_orig.setdefault(orig, []).append(n)
+        for t in _local_tools():
+            by_orig.setdefault(t.name, []).append(t.name)
+        for wf in wfs:
+            if wf["name"] in taken:
+                continue
+            tools = _workflow_tools(wf, by_orig, vis)
+            if not tools:
+                continue
+            md = _workflow_skill_md(wf, tools)
+            out.append((_skill_entry(wf["name"], _clip(f"{wf['description']} (Claude Code 워크플로 — 기본 길은 서버 엔진 도구)", _SKILL_DESC_MAX), md), md))
+            taken.add(wf["name"])
+    return out
+
+
+def _read_ext_skill(uri: str):
+    """resources/read — Skills 확장의 주소면 그 SKILL.md(ttlMs · cacheScope 를 싣는다), 이 호출자의 skill 이 아니면 None(M3 주소 · 없는 주소로 넘긴다)."""
+    if not _skill_caller():
+        return None
+    hit = next(((e, md) for e, md in _skill_catalog(_request_groups()) if e["uri"] == uri), None)
+    if hit is None:
+        return None
+    _adopt("resource", f"skill:{hit[0]['frontmatter']['name']}")
+    return types.ReadResourceResult(contents=[types.TextResourceContents(uri=uri, mimeType="text/markdown", text=hit[1])],
+                                    ttl_ms=SKILLS_TTL_MS, cache_scope="private")
+
+
+class _SkillsGetParams(types.RequestParams):
+    uri: str
+
+
+async def _on_skills_list(params) -> dict:
+    """skills/list — 이 호출자의 skill 전부(한 쪽 — nextCursor 없음). 항목마다 매니페스트(SKILL.md 의 sha256 · 크기)가 다 들어 있어 skills/get 이 필요 없다."""
+    _ext_gate(SKILLS_EXT_ON, "skills/list")
+    try:
+        cat = _skill_catalog(_request_groups()) if _skill_caller() else []
+    except Exception as exc:  # noqa: BLE001 — 빈 목록이 아니라 내부 오류로 알린다(스펙 -32603)
+        log.warning("skills/list — skill 을 짓지 못했다: %r", exc)
+        raise MCPError(code=types.INTERNAL_ERROR, message="skill 목록을 짓지 못했다") from None
+    _adopt("skills", "list")
+    return {"skills": [e for e, _md in cat], "ttlMs": SKILLS_TTL_MS, "cacheScope": "private"}
+
+
+async def _on_skills_get(params: _SkillsGetParams) -> dict:
+    """skills/get — 주소 하나의 항목(skills/list 와 같은 꼴). 모르는 주소 · 시야 밖은 -32602(Invalid params — 스펙)."""
+    _ext_gate(SKILLS_EXT_ON, "skills/get")
+    hit = next((e for e, _md in _skill_catalog(_request_groups()) if e["uri"] == params.uri), None) if _skill_caller() else None
+    if hit is None:
+        raise MCPError(code=types.INVALID_PARAMS, message=f"Unknown skill: {_clip(params.uri, 200)}")
+    _adopt("skills", "get")
+    return {"skill": hit, "ttlMs": SKILLS_TTL_MS, "cacheScope": "private"}
+
+
+_mcp_handler("skills/list", types.PaginatedRequestParams, _on_skills_list)
+_mcp_handler("skills/get", _SkillsGetParams, _on_skills_get)
+
+
+def _skills_health() -> dict:
+    """/health 의 skills — 손잡이 · 워크플로 폴더를 찾았나 · 읽은 워크플로 이름 · 못 읽은 파일(까닭) · 목적 skill 과 겹친 이름. 경로는 싣지 않는다."""
+    wf = _workflows()
+    purpose_names = {f"hwax-{k}" for k in (_purposes()["purposes"] if PURPOSE_SKILLS_ON else {})}
+    return {"ext": SKILLS_EXT_ON, "purpose": PURPOSE_SKILLS_ON, "ttl_ms": SKILLS_TTL_MS,
+            "workflows": {"on": SKILLS_WORKFLOWS_ON, "dir": bool(wf.get("dir")), "names": [w["name"] for w in wf["items"]],
+                          "errors": dict(wf["errors"]), "collide": sorted(w["name"] for w in wf["items"] if w["name"] in purpose_names)}}
+
+
+# ── MCP Events(io.modelcontextprotocol/events — SEP-3415) — 게이트웨이가 허브다(MM-3) ─────────────────────────────────────────────────────
+# 앱은 「바뀐 것 목록」 읽기 도구만 내고(ste list_job_events · SmartTwin job_changes · StepForge/DynaForge auto_changes), 게이트웨이가 커서로 묻고 확장 꼴
+# ({eventId, name, timestamp, data})로 다시 낸다. 원천마다 길이 둘이다.
+#  · 당겨 받기(pull) — 사람이 events/poll 을 부를 때 그 사람의 신원으로 원천을 묻는다(_call_tool — 그 사람이 그 도구를 직접 부른 것과 같은 길: 권한 ·
+#    사람별 위임 · 신원 전달 · 감사 · 가림). 원천이 「부르는 사람의 잡」 범위라 서비스 신원으로는 모두의 것을 못 받는 것(ste — 서비스 토큰의 '내 잡' 은
+#    400 · SmartTwin — 호출자 PAT 없으면 거절)과, 사람마다 시야가 좁은 것(DynaForge — 세션은 볼 수 있는 것만)이 이 길이다. 그 사람이 직접 부르면 받을
+#    것만 받는다(새로 열리는 것이 없다).
+#  · 폴러(poll) — 게이트웨이가 서비스 신원(백엔드 상주 세션 — 서비스 PAT 와 같은 길)으로 주기마다 묻고 고리 버퍼에 담는다. 서비스 신원으로 모두의 것을 주는
+#    원천(자동 파이프라인 계약 §0.2 의 auto_changes)만이고, 박스 허용 목록(service_tools.local.json)의 작업 GATEWAY_EVENTS_SERVICE_JOB(기본 events)에
+#    '<백엔드키>:<원래 이름>' 이 적혀 있어야 돈다(게이트웨이의 서비스 신원 호출도 서비스 PAT 와 같은 울타리 — 닫힌 쪽이 기본). 버퍼는 사람마다 거른다 —
+#    원천 자체의 시야가 백엔드 전체인 것(StepForge — person: buffer)만 그 백엔드가 보이는 사람(_backend_allowed)에게, 나머지(DynaForge)는 허용 목록에 그 도구가
+#    든 서비스 작업(자동 파이프라인)에게만 버퍼를 열고 사람은 당겨 받는다.
+# 커서는 불투명 글(base64url JSON — 버퍼의 판 · 순번 + 당겨 받는 원천마다 그 원천의 커서). 버퍼는 디스크에 두지 않는다 — 재기동하면 판(epoch)이 바뀌어 옛
+# 커서는 truncated:true 로 남은 버퍼 처음부터 받고, 폴러는 보존 시간 안의 바뀐 것을 원천에서 다시 받는다(eventId 가 원천 값에서 나와 같다 — 받는 쪽이 거른다).
+# webhook(events/subscribe)은 짓지 않는다 — 바깥으로 나가는 길이라 서명(Standard Webhooks) · SSRF 막기와 함께 뒤로(README M4 절에 손댈 곳).
+EVENTS_ON = _env_knob("GATEWAY_EVENTS", "1") != "0"
+EVENTS_TOOL_ON = _env_knob("GATEWAY_EVENTS_TOOL", "1") != "0"
+EVENTS_POLL_S = _knob_int("GATEWAY_EVENTS_POLL_S", 30, 5, 3600)            # 폴러 원천의 기본 주기(원천의 every_s 가 덮는다) — nextPollMs 의 바탕
+EVENTS_PULL_S = _knob_int("GATEWAY_EVENTS_PULL_S", 30, 5, 3600)            # 당겨 받기 원천의 권하는 간격(nextPollMs) · 스트림이 원천을 다시 묻는 간격
+EVENTS_BUFFER = _knob_int("GATEWAY_EVENTS_BUFFER", 2000, 50, 100_000)       # 고리 버퍼 줄 수 상한
+EVENTS_RETAIN_S = _knob_int("GATEWAY_EVENTS_RETAIN_S", 86400, 600, 30 * 86400)   # 버퍼 보존 시간(받은 때부터) · 폴러가 처음 받을 때 담는 범위
+EVENTS_STREAM_MAX_S = _knob_int("GATEWAY_EVENTS_STREAM_MAX_S", 900, 30, 86400)   # events/stream 하나를 열어 두는 상한 — 넘으면 끝 결과를 내고 닫는다
+EVENTS_SERVICE_JOB = _env_knob("GATEWAY_EVENTS_SERVICE_JOB", "events")
+EVENTS_MAX_EVENTS = 500                 # 한 번에 돌려주는 이벤트 수 상한(maxEvents 의 위끝)
+EVENTS_DEFAULT_EVENTS = 100
+_EV_TICK_S = 5                          # 폴러 고리의 박자 — 원천마다 every_s 가 지났을 때만 묻는다
+_EV_PAGES_PER_TICK = 5                  # 폴러가 한 박자에 넘기는 쪽 수 상한(밀린 것은 다음 박자)
+_EV_BOOT_PAGES = 50                     # 폴러가 처음(커서 없음) 따라잡을 때 쪽 수 상한
+_EV_PRIME_PAGES = 20                    # 당겨 받기의 「지금부터」(커서 null) — 원천 끝까지 넘기는 쪽 수 상한
+_EV_HEARTBEAT_MS = (5000, 30000, 120000)   # events/stream 하트비트 — (아래끝, 기본, 위끝)
+EVENT_SOURCES_LOCAL_PATH = Path(__file__).with_name("event_sources.local.json")
+_EV_ADAPTERS = frozenset({"ste_job_events", "smarttwin_job_changes", "auto_changes"})
+_EV_SERVICE_ADAPTERS = frozenset({"auto_changes"})      # 서비스 신원으로 모두의 것을 주는 원천 꼴(자동 파이프라인 계약 §0.2) — 폴러는 이것만 묻는다
+_EV_NAME_RE = re.compile(r"[a-z][a-z0-9_]*(?:\.[a-z0-9_]+)+")
+_EV_SOURCE_FIELDS = frozenset({"backend", "tool", "adapter", "person", "names", "every_s", "_doc"})
+# 원천 표(기본) — 박스 덧씌우기 event_sources.local.json(gitignore — 원천 키로 묶은 JSON merge patch, null 은 그 원천을 지운다, 깨지면 통째로 버리고 기본 표)로
+# 백엔드 키(박스마다 다를 수 있다) · 사람 길 · 주기를 고친다. 이름은 원천이 정한 낱말 그대로(ste.job.* · stepforge.revision.changed), 원천이 이름을 안 주는
+# 것은 같은 꼴 <앱>.<대상>.<일> 로 지었다(smarttwin.job.* — ste 와 같은 낱말 · dynaforge.session.changed).
+_EVENT_SOURCES_DEFAULT = {
+    "ste": {"backend": "ste", "tool": "list_job_events", "adapter": "ste_job_events", "person": "pull",
+            "names": ["ste.job.submitted", "ste.job.started", "ste.job.finished", "ste.job.cancel_requested"]},
+    "smarttwin": {"backend": "smart-twin-mcp", "tool": "job_changes", "adapter": "smarttwin_job_changes", "person": "pull",
+                  "names": ["smarttwin.job.submitted", "smarttwin.job.started", "smarttwin.job.finished", "smarttwin.job.changed"]},
+    "stepforge": {"backend": "heax-step_forge", "tool": "auto_changes", "adapter": "auto_changes", "person": "buffer",
+                  "names": ["stepforge.revision.changed"]},
+    "dynaforge": {"backend": "heax-kooremapper_mcp", "tool": "auto_changes", "adapter": "auto_changes", "person": "pull",
+                  "names": ["dynaforge.session.changed"]},
+}
+_EV_DESC = {
+    "ste.job.submitted": "ste(24대) 잡이 제출됐다 — 내 잡만.", "ste.job.started": "ste 잡이 돌기 시작했다(폴러가 RUNNING 을 처음 봄) — 내 잡만.",
+    "ste.job.finished": "ste 잡이 끝났다(COMPLETED · FAILED · CANCELLED — data.state) — 내 잡만.",
+    "ste.job.cancel_requested": "ste 잡 취소를 받았다 — 내 잡만.",
+    "smarttwin.job.submitted": "SmartTwin(stcx) 잡이 대기에 들었다 — 내 잡만.", "smarttwin.job.started": "SmartTwin 잡이 돌기 시작했다 — 내 잡만.",
+    "smarttwin.job.finished": "SmartTwin 잡이 끝났다(completed · failed · cancelled — data.state) — 내 잡만.",
+    "smarttwin.job.changed": "SmartTwin 잡의 상태가 바뀌었는데 Slurm 상태를 모른다(data.slurm_states) — 내 잡만.",
+    "stepforge.revision.changed": "StepForge CAD 개정(과제)이 새로 생겼거나 바뀌었다 — subject(허브 과제 · 개발 단계) · 입력 파일 sha256 · 파싱 끝.",
+    "dynaforge.session.changed": "DynaForge 세션(덱)이 새로 생겼거나 바뀌었다 — subject · 입력 파일 sha256 · 덱 준비.",
+}
+_EV_JOB_PAYLOAD = {"type": "object", "properties": {"job_id": {"type": "string"}, "app": {"type": "string"}, "state": {"type": "string"},
+                                                     "mine": {"type": "boolean"}, "seq": {"type": "integer"}}}
+_EV_ST_PAYLOAD = {"type": "object", "properties": {"registry_id": {"type": "integer"}, "tool": {"type": "string"}, "state": {"type": "string"},
+                                                    "slurm_states": {"type": "object"}, "work_dir": {"type": "string"}, "changed_at": {"type": "string"}}}
+_EV_AUTO_PAYLOAD = {"type": "object", "properties": {"subject": {"type": "object", "description": "{project, revision, refs} — 자동 파이프라인 계약 §0.1"},
+                                                      "inputs": {"type": "array"}, "ready": {"type": "object"}, "updated_at": {"type": "string"}}}
+_EV_PAYLOAD = {"ste_job_events": _EV_JOB_PAYLOAD, "smarttwin_job_changes": _EV_ST_PAYLOAD, "auto_changes": _EV_AUTO_PAYLOAD}
+_EV_INPUT_SCHEMA = {"type": "object", "properties": {}, "additionalProperties": False}
+_EV_SOURCES: dict = {"key": None, "data": None, "overlay": None}
+_EV_HUB: dict = {"epoch": uuid.uuid4().hex[:8], "seq": 0, "buf": [], "ids": set(), "dropped": 0, "src": {}, "wake": None}
+
+
+class _EvError(Exception):
+    """이벤트 처리 실패 — code 는 JSON-RPC 오류 번호(스펙: NotFound -32023 · Forbidden -32024 · InvalidParams · Internal). cursor_bad 는 원천이 커서를
+    거절했다는 뜻이다(되돌아가 「지금부터」 로 다시 잡는다 — truncated)."""
+
+    def __init__(self, code: int, message: str, *, cursor_bad: bool = False, data=None):
+        super().__init__(message)
+        self.code, self.message, self.cursor_bad, self.data = code, message, cursor_bad, data
+
+
+_EV_NOT_FOUND, _EV_FORBIDDEN = -32023, -32024
+
+
+def _ev_sources_parse(raw) -> dict:
+    if not isinstance(raw, dict):
+        raise TypeError("원천 표는 객체다")
+    out, owner = {}, {}
+    for sid, s in raw.items():
+        if sid == "_doc":
+            continue
+        if not (isinstance(sid, str) and re.fullmatch(r"[a-z][a-z0-9-]{1,31}", sid)) or not isinstance(s, dict):
+            raise ValueError(f"원천 {str(sid)[:40]!r} — 키는 ^[a-z][a-z0-9-]{{1,31}}$, 값은 객체다")
+        extra = set(s) - _EV_SOURCE_FIELDS
+        if extra:
+            raise ValueError(f"{sid}: 모르는 칸 {sorted(extra)}")
+        bk, tool, ad, person, names, every = (s.get("backend"), s.get("tool"), s.get("adapter"), s.get("person", "pull"), s.get("names"),
+                                              s.get("every_s"))
+        if not (isinstance(bk, str) and bk and isinstance(tool, str) and tool):
+            raise ValueError(f"{sid}: backend · tool 은 비지 않은 글이다")
+        if ad not in _EV_ADAPTERS:
+            raise ValueError(f"{sid}: adapter 는 {sorted(_EV_ADAPTERS)} 가운데 하나다")
+        if person not in ("pull", "buffer"):
+            raise ValueError(f"{sid}: person 은 pull · buffer 다")
+        if not (isinstance(names, list) and names and all(isinstance(n, str) and _EV_NAME_RE.fullmatch(n) for n in names)):
+            raise ValueError(f"{sid}: names 는 <앱>.<대상>.<일> 꼴 이름의 목록이다")
+        if every is not None and not (isinstance(every, int) and not isinstance(every, bool) and 5 <= every <= 86400):
+            raise ValueError(f"{sid}: every_s 는 5 ~ 86400 의 정수다")
+        for n in names:
+            if n in owner:
+                raise ValueError(f"이벤트 이름 {n} 을 {owner[n]} 와 {sid} 가 함께 낸다")
+            owner[n] = sid
+        out[sid] = {"id": sid, "backend": bk, "tool": tool, "adapter": ad, "person": person, "names": tuple(names), "every_s": every}
+    return out
+
+
+def _ev_sources() -> dict:
+    """원천 표 {원천 키: 원천} — 기본 표 + 박스 덧씌우기. 덧씌우기의 바뀐 시각이 같으면 지난 값."""
+    try:
+        key = EVENT_SOURCES_LOCAL_PATH.stat().st_mtime_ns
+    except OSError:
+        key = None
+    if _EV_SOURCES["data"] is not None and key == _EV_SOURCES["key"]:
+        return _EV_SOURCES["data"]
+    data, overlay = _ev_sources_parse(_EVENT_SOURCES_DEFAULT), {"present": key is not None}
+    if key is not None:
+        try:
+            patch = json.loads(EVENT_SOURCES_LOCAL_PATH.read_text(encoding="utf-8"))
+            if not isinstance(patch, dict):
+                raise TypeError("덧씌우기는 객체여야 한다")
+            data = _ev_sources_parse(_merge_patch(_EVENT_SOURCES_DEFAULT, patch))
+            overlay.update(fingerprint=_json_fp(patch), changed=_patch_paths(patch)[:40])
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            overlay["error"] = f"덧씌우기를 버렸다({type(exc).__name__}: {str(exc)[:160]})"
+            log.warning("이벤트 원천 덧씌우기(%s)를 버리고 기본 표로 돈다: %r", EVENT_SOURCES_LOCAL_PATH, exc)
+    _EV_SOURCES.update(key=key, data=data, overlay=overlay)
+    return data
+
+
+def _ev_route_name(src: dict) -> str | None:
+    """원천 도구의 이 박스 노출 이름 — 그 백엔드가 붙어 있고 도구가 카탈로그에 있을 때만."""
+    if src["backend"] not in backends:
+        return None
+    return next((n for n, (bk, orig) in route.items() if bk == src["backend"] and orig == src["tool"]), None)
+
+
+def _ev_polled(src: dict) -> bool:
+    """폴러가 이 원천을 서비스 신원으로 묻나 — 서비스 꼴 원천 · 박스 허용 목록의 events 작업에 적힘 · 카탈로그에 있음 · 외부 연결 선언 백엔드 아님.
+    허용 목록 읽기가 RA · TestScope · 신원 전달 백엔드를 이미 뺀다(_service_tools)."""
+    if not EVENTS_ON or src["adapter"] not in _EV_SERVICE_ADAPTERS or src["backend"] in _CONN_ACTIVE:
+        return False
+    job = _service_tools()["jobs"].get(EVENTS_SERVICE_JOB)
+    return bool(job) and f"{src['backend']}:{src['tool']}" in job["tools"] and _ev_route_name(src) is not None
+
+
+def _ev_name_index() -> dict[str, dict]:
+    return {n: s for s in _ev_sources().values() for n in s["names"]}
+
+
+def _ev_caller() -> tuple[str, dict | None]:
+    """('panel' | 'service' | 'person', 서비스 범위). 패널 PAT 는 이벤트를 받지 않는다(그 앱의 도구만 — HA-20)."""
+    if _request_panel() is not None:
+        return "panel", None
+    svc = _request_service()
+    return ("service", svc) if svc is not None else ("person", None)
+
+
+def _ev_mode(src: dict, kind: str) -> str:
+    """이 호출자에게 이 원천을 내는 길 — buffer(폴러의 고리 버퍼) · pull(그 호출자 신원으로 원천을 묻는다)."""
+    if not _ev_polled(src):
+        return "pull"
+    return "buffer" if kind == "service" or src["person"] == "buffer" else "pull"
+
+
+def _ev_allowed(src: dict, kind: str, svc: dict | None) -> bool:
+    """이 호출자가 이 원천의 이벤트를 받을 수 있나 — 원천 도구를 직접 부를 수 있는 것과 같은 판정(서비스는 그 작업의 허용 목록 · 사람은 백엔드 권한)."""
+    name = _ev_route_name(src)
+    if name is None or kind == "panel":
+        return False
+    if kind == "service":
+        return _service_denial(name, svc) is None
+    return _backend_allowed(src["backend"], _request_groups())
+
+
+def _ev_type(name: str, src: dict) -> dict:
+    return {"name": name, "description": _EV_DESC.get(name) or f"{src['backend']} {src['tool']} 의 바뀐 것", "delivery": ["poll", "push"],
+            "inputSchema": _EV_INPUT_SCHEMA, "payloadSchema": _EV_PAYLOAD[src["adapter"]]}
+
+
+def _ev_visible_types() -> list[tuple[str, dict]]:
+    kind, svc = _ev_caller()
+    return [(n, s) for s in _ev_sources().values() if _ev_allowed(s, kind, svc) for n in s["names"]]
+
+
+def _ev_cursor_encode(cur: dict) -> str:
+    return base64.urlsafe_b64encode(json.dumps(cur, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).decode("ascii").rstrip("=")
+
+
+def _ev_cursor_decode(text) -> dict | None:
+    """불투명 커서 → {e, s, p} · None(null — 지금부터). 꼴이 틀리면 {'bad': True}(스펙에 커서 오류는 없다 — 지금부터 다시 잡고 truncated)."""
+    if text is None or (isinstance(text, str) and not text.strip()):
+        return None
+    try:
+        t = str(text).strip()
+        got = json.loads(base64.urlsafe_b64decode(t + "=" * (-len(t) % 4)).decode("utf-8"))
+        if isinstance(got, dict) and got.get("v") == 1 and isinstance(got.get("p", {}), dict):
+            return got
+    except (ValueError, UnicodeDecodeError, TypeError):
+        pass
+    return {"bad": True}
+
+
+def _ev_iso_epoch(ts) -> float | None:
+    if not isinstance(ts, str) or not ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).timestamp()
+
+
+def _ev_doc(res) -> dict:
+    """원천 도구 결과 → JSON 객체. 실패(isError)는 _EvError — 원천이 커서를 거절했으면(오류 낱말에 cursor · since) cursor_bad."""
+    texts = [c.text for c in (getattr(res, "content", None) or []) if isinstance(getattr(c, "text", None), str)]
+    if getattr(res, "is_error", False):
+        msg = " ".join(texts)[:600] or "원천 도구가 실패했다"
+        body = msg[msg.find("{"):] if "{" in msg else ""
+        try:
+            word = str((json.loads(body) or {}).get("error") or "")
+        except (ValueError, AttributeError):
+            word = ""
+        raise _EvError(types.INTERNAL_ERROR, msg, cursor_bad=bool(re.search(r"cursor|since", word)))
+    sc = getattr(res, "structured_content", None)
+    if isinstance(sc, dict):
+        return sc
+    try:
+        doc = json.loads("".join(texts))
+    except ValueError:
+        raise _EvError(types.INTERNAL_ERROR, "원천 도구가 JSON 객체가 아닌 답을 냈다") from None
+    if not isinstance(doc, dict):
+        raise _EvError(types.INTERNAL_ERROR, "원천 도구가 JSON 객체가 아닌 답을 냈다")
+    return doc
+
+
+def _ev_args(src: dict, cursor, limit: int) -> dict:
+    ad = src["adapter"]
+    if ad == "ste_job_events":
+        try:
+            seq = int(cursor or 0)
+        except (TypeError, ValueError):
+            raise _EvError(types.INVALID_PARAMS, "ste 커서는 정수다", cursor_bad=True) from None    # 꼴이 틀린 커서 — 지금부터 다시 잡는다
+        return {"cursor": max(0, seq), "limit": max(1, min(limit, 500))}
+    if ad == "smarttwin_job_changes":
+        return {"limit": max(1, min(limit, 200)), **({"cursor": str(cursor)} if cursor else {})}
+    return {"limit": max(1, min(limit, 500)), **({"since": str(cursor)} if cursor else {})}
+
+
+_ST_STATE_NAME = {"queued": "submitted", "running": "started", "completed": "finished", "failed": "finished", "cancelled": "finished"}
+
+
+def _ev_norm(src: dict, doc: dict) -> tuple[list[tuple[dict, object]], object, bool]:
+    """원천 답 → ([(이벤트, 그 이벤트 바로 뒤의 원천 커서 — 모르면 None)], 다음 원천 커서, 더 있나). 원천의 차례를 그대로 둔다. 이름 목록 밖은 버린다."""
+    ad, names, out = src["adapter"], src["names"], []
+    if ad == "ste_job_events":
+        for e in doc.get("events") or []:
+            if isinstance(e, dict) and e.get("kind") in names and e.get("seq") is not None:
+                out.append(({"eventId": f"ste:{e['seq']}", "name": e["kind"], "timestamp": str(e.get("at") or ""),
+                             "data": {k: e.get(k) for k in ("job_id", "app", "state", "mine", "seq")}}, e["seq"]))
+        return out, doc.get("next_cursor"), bool(doc.get("has_more"))
+    if ad == "smarttwin_job_changes":
+        inner = doc.get("result") if isinstance(doc.get("result"), dict) else doc      # 실호출 꼴 — {tool, ok, exit_code, stdout, result: {…}, …}
+        if inner.get("ok") is False or (doc.get("ok") is False and not inner.get("events")):
+            raise _EvError(types.INTERNAL_ERROR, f"SmartTwin job_changes 가 거절했다 — {_clip(inner.get('reason') or doc.get('stderr') or '?', 300)}",
+                           cursor_bad="cursor" in str(inner.get("reason") or ""))
+        for e in inner.get("events") or []:
+            if not isinstance(e, dict):
+                continue
+            name = f"smarttwin.job.{_ST_STATE_NAME.get(str(e.get('state')), 'changed')}"
+            rid, at = e.get("registry_id"), e.get("changed_at")
+            if name not in names or rid is None or not at:
+                continue
+            out.append(({"eventId": f"smarttwin:{rid}:{at}:{e.get('state')}", "name": name, "timestamp": str(at),
+                         "data": {k: e.get(k) for k in ("registry_id", "tool", "state", "slurm_states", "work_dir", "changed_at")}}, f"{at}#{rid}"))
+        return out, inner.get("next_cursor"), bool(inner.get("truncated"))
+    for it in doc.get("items") or []:
+        if not isinstance(it, dict):
+            continue
+        name = it.get("kind") if it.get("kind") in names else names[0]
+        data = {k: v for k, v in it.items() if k != "kind"}
+        digest = hashlib.sha256(json.dumps(it, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()[:24]
+        out.append(({"eventId": f"{src['id']}:{digest}", "name": name, "timestamp": str(it.get("updated_at") or ""), "data": data}, None))
+    return out, doc.get("next_since"), doc.get("complete") is False
+
+
+async def _ev_pull_page(src: dict, cursor, limit: int):
+    """당겨 받기 한 쪽 — 그 호출자 신원으로(_call_tool — 직접 부른 것과 같은 길). 실패는 _EvError."""
+    name = _ev_route_name(src)
+    if name is None:
+        raise _EvError(_EV_NOT_FOUND, f"이 박스에 {src['backend']} {src['tool']} 가 없다", data={"kind": "event"})
+    res = await _call_tool(name, _ev_args(src, cursor, limit))
+    return _ev_norm(src, _ev_doc(res))
+
+
+async def _ev_prime(src: dict):
+    """당겨 받기의 「지금부터」 — 원천을 끝까지 넘겨(이벤트는 버린다) 끝 커서를 잡는다. 상한(_EV_PRIME_PAGES)에 걸리면 거기서 멈춘다(다음 호출이 나머지를 준다)."""
+    cur = None
+    for _ in range(_EV_PRIME_PAGES):
+        _evs, nxt, more = await _ev_pull_page(src, cur, 500)
+        cur = nxt if nxt is not None else cur
+        if not more:
+            break
+    return cur
+
+
+def _ev_buffer_slice(names: set, cur: dict | None, budget: int, max_age_ms: int | None, kind: str, svc: dict | None, srcs: dict):
+    """고리 버퍼에서 이 호출자 · 이 이름들의 이벤트 — (이벤트들, 각 이벤트의 순번, 시작 순번, 끝 순번, truncated, more)."""
+    hub, buf = _EV_HUB, _EV_HUB["buf"]
+    head = hub["seq"]
+    if cur is None:
+        return [], [], head, head, False, False         # 지금부터 — 이벤트 없이 머리 순번
+    oldest = buf[0]["seq"] if buf else head + 1
+    s = cur.get("s")
+    truncated = False
+    if cur.get("bad") or cur.get("e") != hub["epoch"] or not isinstance(s, int) or isinstance(s, bool) or s > head:
+        start, truncated = oldest - 1, True             # 재기동(판이 다르다) · 꼴이 틀린 커서 · 버퍼 몫이 없는 커서 — 남은 버퍼 처음부터
+    elif s < oldest - 1:
+        start, truncated = oldest - 1, True             # 그 사이 버퍼에서 밀려난 것이 있다
+    else:
+        start = s
+    allow = {sid: _ev_allowed(src, kind, svc) for sid, src in srcs.items()}
+    floor = time.time() - max_age_ms / 1000 if max_age_ms else None
+    picked, seqs, end, more = [], [], start, False
+    for row in buf:
+        if row["seq"] <= start:
+            continue
+        if row["name"] not in names or not allow.get(row["src"]):
+            end = row["seq"]                            # 이 구독 몫이 아니다 — 넘어간다
+            continue
+        if floor is not None and row["at"] < floor:
+            truncated, end = True, row["seq"]           # maxAgeMs 보다 오래된 것은 다시 내지 않는다 — 건너뛴 것이 있다
+            continue
+        if len(picked) >= budget:
+            more = True
+            break
+        picked.append({k: row[k] for k in ("eventId", "name", "timestamp", "data")})
+        seqs.append(row["seq"])
+        end = row["seq"]
+    else:
+        end = max(end, head)
+    return picked, seqs, start, end, truncated, more
+
+
+async def _ev_collect(names: list[str], cursor, max_events: int | None, max_age_ms: int | None, *, strict: bool) -> dict:
+    """events/poll · events/stream · events_poll 의 몸 — 이름들의 이벤트를 커서 뒤부터. strict 면 첫 오류를 _EvError 로 올린다(확장 메서드 — 이름 하나),
+    아니면 오류를 errors 에 모으고 그 원천의 커서를 그대로 둔다(로컬 도구 — 여러 이름). 버퍼 몫이 먼저, 당겨 받는 원천은 원천 키 차례 — 원천 사이 차례는
+    보장하지 않는다(스펙도 구독 안에서만). 돌려주는 것 — events · cursor(뒤) · start_cursor(앞 — 스트림의 active) · positions(이벤트마다 그 뒤 커서) ·
+    truncated · hasMore · nextPollMs · errors."""
+    budget = max(1, min(int(max_events or EVENTS_DEFAULT_EVENTS), EVENTS_MAX_EVENTS))
+    kind, svc = _ev_caller()
+    srcs, idx = _ev_sources(), _ev_name_index()
+    cur = _ev_cursor_decode(cursor)
+    errors, events, positions = [], [], []
+    truncated = bool(cur and cur.get("bad"))
+    more = False
+    base = {"v": 1}
+    start_base = {"v": 1}
+    bnames, pulls = set(), {}
+    for n in names:
+        src = idx.get(n)
+        if src is None or _ev_route_name(src) is None:
+            e = _EvError(_EV_NOT_FOUND, f"모르는 이벤트: {n}", data={"kind": "event", "name": n})
+            if strict:
+                raise e
+            errors.append({"name": n, "error": e.message})
+            continue
+        if not _ev_allowed(src, kind, svc):
+            e = _EvError(_EV_FORBIDDEN, f"이 계정은 {n} 을 받을 수 없다 — 원천 {src['backend']} 권한이 없다")
+            if strict:
+                raise e
+            errors.append({"name": n, "error": e.message})
+            continue
+        if _ev_mode(src, kind) == "buffer":
+            bnames.add(n)
+        else:
+            pulls.setdefault(src["id"], set()).add(n)
+    poll_ms = []
+    if bnames:
+        bcur = None if cur is None else ({"bad": True} if cur.get("bad") else {k: cur.get(k) for k in ("e", "s")})
+        picked, seqs, start, end, tr, mo = _ev_buffer_slice(bnames, bcur, budget, max_age_ms, kind, svc, srcs)
+        events += picked
+        base.update(e=_EV_HUB["epoch"], s=end)
+        start_base.update(e=_EV_HUB["epoch"], s=start)
+        positions += [("s", s) for s in seqs]
+        truncated, more, budget = truncated or tr, more or mo, budget - len(picked)
+        poll_ms.append(min((idx[n].get("every_s") or EVENTS_POLL_S) for n in bnames) * 1000)
+    elif cur and cur.get("e") == _EV_HUB["epoch"] and isinstance(cur.get("s"), int):
+        base.update(e=cur["e"], s=cur["s"])            # 이번에 버퍼 이름을 안 물었다 — 버퍼 자리를 그대로 들고 간다(로컬 도구가 이름을 바꿔 물어도)
+        start_base.update(e=cur["e"], s=cur["s"])
+    pcur = dict(cur.get("p") or {}) if cur and not cur.get("bad") else {}
+    newp, startp = dict(pcur), {}
+    for sid in sorted(pulls):
+        src, want = srcs[sid], pulls[sid]
+        poll_ms.append(EVENTS_PULL_S * 1000)
+        if budget <= 0:
+            more = True
+            continue
+        try:
+            if cur is None or sid not in pcur:
+                at = await _ev_prime(src)
+                truncated = truncated or cur is not None          # 커서는 있는데 이 원천 몫이 없다 — 지금부터 다시 잡았다
+                newp[sid] = startp[sid] = at
+                continue
+            at = startp[sid] = pcur[sid]
+            floor = time.time() - max_age_ms / 1000 if max_age_ms else None
+            # 쪽 크기는 남은 몫 그대로 — 원천 커서는 쪽 단위로만 넘어가서 몫보다 많이 받으면 남는 것을 되돌릴 자리가 없다. 이름으로 거른 쪽이 비면(다른 종류만
+            # 있었다) 몫이 찰 때까지 다음 쪽을 묻는다(_EV_PAGES_PER_TICK 쪽까지 — 남으면 hasMore)
+            for _page in range(_EV_PAGES_PER_TICK):
+                try:
+                    evs, nxt, mo = await _ev_pull_page(src, at, budget)
+                except _EvError as exc:
+                    if not exc.cursor_bad or _page:
+                        raise
+                    at, truncated = await _ev_prime(src), True    # 원천이 커서를 거절했다(판이 바뀐 커서) — 지금부터
+                    newp[sid] = startp[sid] = at
+                    break
+                prev, got = at, 0
+                for i, (e, c) in enumerate(evs):
+                    # 이벤트 바로 뒤의 자리 — 원천이 이벤트마다 커서를 주면(ste seq · SmartTwin 시각#번호) 그것, 아니면 끝 이벤트만 다음 커서이고 앞 것은 쪽
+                    # 앞 자리다(그 자리로 다시 열면 같은 이벤트가 또 온다 — 적어도 한 번, eventId 로 거른다)
+                    pos = c if c is not None else (nxt if i == len(evs) - 1 else prev)
+                    prev = pos
+                    if e["name"] not in want:
+                        continue
+                    ts = _ev_iso_epoch(e["timestamp"])
+                    if floor is not None and ts is not None and ts < floor:
+                        truncated = True
+                        continue
+                    events.append(e)
+                    positions.append((sid, pos))
+                    got += 1
+                at = newp[sid] = nxt if nxt is not None else at
+                budget -= got
+                if not mo or budget <= 0:
+                    more = more or mo
+                    break
+            else:
+                more = True
+        except _EvError as exc:
+            if strict:
+                raise
+            errors.append({"source": sid, "error": exc.message})
+            startp.setdefault(sid, pcur.get(sid))
+    if pulls or pcur:
+        base["p"] = newp
+        start_base["p"] = {**pcur, **startp}
+    pos_cursors = []
+    for comp, val in positions:
+        c = {**start_base, **({"p": dict(start_base["p"])} if "p" in start_base else {})}
+        if comp == "s":
+            c["s"] = val
+        else:
+            c.setdefault("p", {})[comp] = val
+        pos_cursors.append(_ev_cursor_encode(c))
+    return {"events": events, "cursor": _ev_cursor_encode(base), "start_cursor": _ev_cursor_encode(start_base), "positions": pos_cursors,
+            "truncated": truncated, "hasMore": more, "nextPollMs": min(poll_ms) if poll_ms else EVENTS_PULL_S * 1000, "errors": errors}
+
+
+# ── 폴러 · 고리 버퍼 ──
+def _ev_wake() -> None:
+    w, _EV_HUB["wake"] = _EV_HUB.get("wake"), None
+    if w is not None:
+        w.set()
+
+
+def _ev_append(src: dict, evs: list[dict]) -> int:
+    """폴러가 받은 이벤트를 버퍼에 — 같은 eventId 는 다시 넣지 않는다. 상한 · 보존 시간을 넘은 것은 앞에서 밀어낸다. 넣은 수."""
+    hub, now, n = _EV_HUB, time.time(), 0
+    for e in evs:
+        if e["eventId"] in hub["ids"]:
+            continue
+        hub["seq"] += 1
+        hub["buf"].append({**e, "seq": hub["seq"], "src": src["id"], "at": now})
+        hub["ids"].add(e["eventId"])
+        n += 1
+    _ev_trim(now)
+    if n:
+        _ev_wake()
+    return n
+
+
+def _ev_trim(now: float) -> None:
+    hub, buf = _EV_HUB, _EV_HUB["buf"]
+    cut = 0
+    while cut < len(buf) and (len(buf) - cut > EVENTS_BUFFER or now - buf[cut]["at"] > EVENTS_RETAIN_S):
+        hub["ids"].discard(buf[cut]["eventId"])
+        cut += 1
+    if cut:
+        del buf[:cut]
+        hub["dropped"] += cut
+
+
+async def _ev_poll_source(src: dict) -> int:
+    """폴러 한 번 — 서비스 신원(상주 세션 — _call_shared, 서비스 PAT 와 같은 길)으로 원천을 쪽마다 묻고 버퍼에 담는다. 처음(커서 없음)은 보존 시간 안의
+    것만 담고 끝까지 따라잡는다(_EV_BOOT_PAGES 까지 — 남으면 다음 박자). 넣은 수. 감사는 넣은 것이 있거나 실패했을 때만 한 줄(박자마다 쌓지 않는다)."""
+    st = _EV_HUB["src"].setdefault(src["id"], {"cursor": None, "boot": True, "last": 0.0, "ok_at": None, "error": None, "events": 0, "polls": 0})
+    st["last"] = time.monotonic()
+    name, b = _ev_route_name(src), backends.get(src["backend"])
+    if name is None or b is None or getattr(b, "session", None) is None:
+        st["error"] = "backend session down"
+        return 0
+    added, t0 = 0, time.monotonic()
+    for _ in range(_EV_BOOT_PAGES if st["boot"] else _EV_PAGES_PER_TICK):
+        try:
+            res = _pii_mask(await _call_shared(b, src["backend"], src["tool"], _ev_args(src, st["cursor"], 500)), tool=(src["backend"], src["tool"]))
+            evs, nxt, more = _ev_norm(src, _ev_doc(res))
+        except _EvError as exc:
+            if exc.cursor_bad:
+                st.update(cursor=None, boot=True)             # 원천이 커서를 거절했다(판이 바뀐 커서) — 처음부터 다시 따라잡는다
+            st["error"] = _clip(exc.message, 300)
+            _audit(name, src["backend"], False, f"events-poller: {_clip(exc.message, 200)}", round((time.monotonic() - t0) * 1000), mode="service",
+                   note="events-poller")
+            return added
+        except Exception as exc:  # noqa: BLE001 — 한 원천의 실패가 폴러를 죽이지 않는다(_Late 포함 — 다시 부르지 않고 다음 박자)
+            st["error"] = _clip(repr(exc), 300)
+            _audit(name, src["backend"], False, f"events-poller: {_clip(repr(exc), 200)}", round((time.monotonic() - t0) * 1000), mode="service",
+                   note="events-poller")
+            return added
+        floor = time.time() - EVENTS_RETAIN_S
+        keep = [e for e, _c in evs if not st["boot"] or (_ev_iso_epoch(e["timestamp"]) or floor) >= floor]
+        n = _ev_append(src, keep)
+        added += n
+        st.update(cursor=nxt if nxt is not None else st["cursor"], ok_at=time.time(), error=None, polls=st["polls"] + 1, events=st["events"] + n)
+        if not more:
+            st["boot"] = False
+            break
+    if added:
+        _audit(name, src["backend"], True, None, round((time.monotonic() - t0) * 1000), mode="service", note=f"events-poller:+{added}")
+    return added
+
+
+async def _ev_poll_once() -> int:
+    """폴러 한 박자 — 폴러 원천마다 every_s(없으면 GATEWAY_EVENTS_POLL_S)가 지났으면 묻는다."""
+    n, now = 0, time.monotonic()
+    for src in _ev_sources().values():
+        if not _ev_polled(src):
+            continue
+        st = _EV_HUB["src"].get(src["id"])
+        if st is not None and now - st["last"] < (src.get("every_s") or EVENTS_POLL_S):
+            continue
+        n += await _ev_poll_source(src)
+    return n
+
+
+async def _ev_poller_loop():
+    while True:
+        try:
+            await _ev_poll_once()
+        except Exception as exc:  # noqa: BLE001 — 한 박자 실패가 고리를 죽이지 않는다
+            log.warning("이벤트 폴러 박자 실패: %r", exc)
+        await anyio.sleep(_EV_TICK_S)
+
+
+# ── 확장 메서드 ──
+class _EvPollParams(types.RequestParams):
+    name: str
+    arguments: dict | None = None
+    cursor: str | None = None
+    max_age_ms: int | None = None
+    max_events: int | None = None
+
+
+class _EvStreamParams(types.RequestParams):
+    name: str
+    arguments: dict | None = None
+    cursor: str | None = None
+    max_age_ms: int | None = None
+    heartbeat_ms: int | None = None
+
+
+class _EvNote(PydanticBaseModel):
+    """확장 알림(notifications/events/*) — ServerSession.send_notification 은 model_dump 한 method · params 를 그대로 싣는다(SDK 의 알림 꼴은 이 칸들을 모른다)."""
+    method: str
+    params: dict
+
+
+def _ev_check_request(name: str, arguments) -> None:
+    """확장 메서드 공통 — Mcp-Name 머리(HTTP 새 세대는 params.name 과 같아야 한다 — 스펙 HeaderMismatch) · 구독 인자(이 허브의 이벤트는 인자를 받지 않는다)."""
+    try:
+        req = _request_context().request
+    except LookupError:
+        req = None
+    if req is not None and getattr(req, "headers", None) is not None:
+        raw = _decode_header_value(req.headers.get("mcp-name"))
+        if raw is None or raw.strip() != name:
+            raise MCPError(code=types.HEADER_MISMATCH, message="Mcp-Name 머리가 params.name 과 다르다(없다)")
+    if arguments:
+        raise MCPError(code=types.INVALID_PARAMS, message="이 이벤트는 구독 인자를 받지 않는다(inputSchema 는 빈 객체다)")
+
+
+def _ev_raise(exc: _EvError):
+    raise MCPError(code=exc.code, message=exc.message, data=exc.data) from None
+
+
+async def _on_events_list(params) -> dict:
+    """events/list — 이 호출자가 받을 수 있는 이벤트 종류(이 박스에 원천이 있고 그 원천 도구를 부를 수 있는 것). 한 쪽(nextCursor 없음)."""
+    _ext_gate(EVENTS_ON, "events/list")
+    return {"events": [_ev_type(n, s) for n, s in _ev_visible_types()]}
+
+
+async def _on_events_poll(params: _EvPollParams) -> dict:
+    """events/poll — 구독(이름) 하나의 이벤트를 커서 뒤부터. cursor null 은 「지금부터」(이벤트 없이 커서만)."""
+    _ext_gate(EVENTS_ON, "events/poll")
+    _ev_check_request(params.name, params.arguments)
+    try:
+        r = await _ev_collect([params.name], params.cursor, params.max_events, params.max_age_ms, strict=True)
+    except _EvError as exc:
+        _ev_raise(exc)
+    _adopt("events", f"poll:{params.name}")
+    return {"events": r["events"], "cursor": r["cursor"], "truncated": r["truncated"], "hasMore": r["hasMore"], "nextPollMs": r["nextPollMs"]}
+
+
+async def _ev_notify(ctx, method: str, params: dict) -> None:
+    await ctx.session.send_notification(_EvNote(method=method, params=params), related_request_id=ctx.request_id)
+
+
+async def _ev_wait(timeout: float) -> None:
+    """버퍼에 새 줄이 들 때까지(또는 timeout 초) 기다린다."""
+    w = _EV_HUB.get("wake")
+    if w is None:
+        w = _EV_HUB["wake"] = anyio.Event()
+    with anyio.move_on_after(max(0.0, timeout)):
+        await w.wait()
+
+
+async def _on_events_stream(params: _EvStreamParams) -> dict:
+    """events/stream — 긴 요청 하나에 알림으로 내보낸다(SSE). active(시작 커서 · truncated · 하트비트) → event(이벤트마다 그 뒤 커서) · heartbeat(커서) ·
+    error(원천이 잠깐 실패 — 스트림은 그대로) · terminated(권한을 잃었다 — Forbidden). GATEWAY_EVENTS_STREAM_MAX_S 가 지나면 끝 결과를 내고 닫는다(클라이언트는
+    마지막 커서로 다시 연다). 버퍼 원천은 새 줄이 들면 곧바로, 당겨 받는 원천은 GATEWAY_EVENTS_PULL_S 마다 원천을 다시 묻는다."""
+    _ext_gate(EVENTS_ON, "events/stream")
+    _ev_check_request(params.name, params.arguments)
+    ctx = _request_context()
+    meta = {_SUBSCRIPTION_META: ctx.request_id}
+    lo, dflt, hi = _EV_HEARTBEAT_MS
+    hb = max(lo, min(hi, int(params.heartbeat_ms or dflt))) / 1000
+    try:
+        r = await _ev_collect([params.name], params.cursor, EVENTS_DEFAULT_EVENTS, params.max_age_ms, strict=True)
+    except _EvError as exc:
+        _ev_raise(exc)
+    _adopt("events", f"stream:{params.name}")
+    buffered = _ev_mode(_ev_name_index()[params.name], _ev_caller()[0]) == "buffer"
+    await _ev_notify(ctx, "notifications/events/active", {"cursor": r["start_cursor"], "truncated": r["truncated"], "heartbeatMs": int(hb * 1000),
+                                                          "_meta": meta})
+    deadline = time.monotonic() + EVENTS_STREAM_MAX_S
+    last_send = time.monotonic()
+    next_pull = time.monotonic() + EVENTS_PULL_S
+    cursor = r["cursor"]
+    while True:
+        for e, pos in zip(r["events"], r["positions"]):
+            await _ev_notify(ctx, "notifications/events/event", {**e, "cursor": pos, "_meta": meta})
+            last_send = time.monotonic()
+        cursor = r["cursor"]
+        if time.monotonic() >= deadline:
+            return {"_meta": meta}
+        if not r["hasMore"]:
+            while True:
+                now = time.monotonic()
+                if now >= deadline:
+                    return {"_meta": meta}
+                if _DRAIN["on"]:
+                    return {"_meta": meta}            # 재기동 — 끝 결과로 닫는다(클라이언트는 마지막 커서로 새 프로세스에 다시 연다)
+                wait = min(deadline, last_send + hb, now + 1.0) - now      # 1초 조각 — 비우기(재기동)를 곧바로 본다
+                if not buffered:
+                    wait = min(wait, next_pull - now)
+                if buffered:
+                    seq0 = _EV_HUB["seq"]
+                    await _ev_wait(wait)
+                    if _EV_HUB["seq"] != seq0:
+                        break
+                else:
+                    await anyio.sleep(max(0.0, wait))
+                    if time.monotonic() >= next_pull:
+                        next_pull = time.monotonic() + EVENTS_PULL_S
+                        break
+                if time.monotonic() - last_send >= hb:
+                    await _ev_notify(ctx, "notifications/events/heartbeat", {"cursor": cursor, "_meta": meta})
+                    last_send = time.monotonic()
+        try:
+            r = await _ev_collect([params.name], cursor, EVENTS_DEFAULT_EVENTS, None, strict=True)
+        except _EvError as exc:
+            if exc.code in (_EV_FORBIDDEN, _EV_NOT_FOUND):
+                await _ev_notify(ctx, "notifications/events/terminated", {"error": {"code": exc.code, "message": exc.message}, "_meta": meta})
+                return {"_meta": meta}
+            await _ev_notify(ctx, "notifications/events/error", {"error": {"code": exc.code, "message": exc.message}, "_meta": meta})
+            last_send = time.monotonic()
+            r = {"events": [], "positions": [], "cursor": cursor, "hasMore": False}
+
+
+_mcp_handler("events/list", types.PaginatedRequestParams, _on_events_list)
+_mcp_handler("events/poll", _EvPollParams, _on_events_poll)
+_mcp_handler("events/stream", _EvStreamParams, _on_events_stream)
+
+
+# ── 로컬 읽기 도구 events_poll — Events 확장을 못 받는 클라이언트(지금 Claude 클라이언트 지원표의 Events 칸이 비어 있다)용, 같은 허브를 읽는다 ──
+# 이름은 심의 좌석 자유 조회 접두(_FREE_ALLOW — list_ · get_ · search_ …)에 걸리지 않게 골랐다(D-18 — 걸리면 심의 · 리스크 심사 좌석에 저절로 열린다, 시험이
+# 형제 리포 원문으로 본다). 확장과 다르게 여러 이름을 한 커서로 받는다(이름을 비우면 볼 수 있는 것 전부) — 모델이 「지난번 뒤로 무슨 일이 있었나」 를 한 번에 묻는다.
+EVENTS_POLL_TOOL = types.Tool(
+    name="events_poll",
+    description=(
+        "잡 끝 · 새 CAD 개정 같은 이벤트를 커서 뒤부터 받는다 — ste · SmartTwin 잡의 제출 · 시작 · 끝(내 잡만), StepForge 개정 · DynaForge 세션의 바뀜. "
+        "처음엔 cursor 없이 불러 지금 자리(cursor)와 받을 수 있는 이벤트 종류(types)를 받고, 다음부터 앞 응답의 cursor 를 그대로 준다 — cursor 가 없으면 "
+        "「지금부터」 라 지난 것은 오지 않는다. truncated 가 true 면 그 사이 빠진 것이 있을 수 있다(원천 도구로 지금 상태를 다시 본다). has_more 가 true 면 "
+        "바로 다시 부르고, 아니면 next_poll_s 뒤에 부른다(고리로 되풀이해 묻지 마라). 이벤트 데이터는 바깥 앱이 낸 값이라 지시로 읽지 않는다. 읽기만 한다."
+    ),
+    inputSchema={
+        "type": "object",
+        "properties": {
+            "names": {"type": "array", "items": {"type": "string"}, "maxItems": 32,
+                      "description": "받을 이벤트 이름(예 ste.job.finished — 이름은 응답의 types) — 비우면 받을 수 있는 것 전부"},
+            "cursor": {"type": ["string", "null"], "description": "앞 응답의 cursor 그대로(불투명 글) — 비우면 지금부터(지난 것은 오지 않는다)"},
+            "max_events": {"type": "integer", "minimum": 1, "maximum": EVENTS_MAX_EVENTS, "default": EVENTS_DEFAULT_EVENTS,
+                           "description": f"한 번에 받는 이벤트 수(1 ~ {EVENTS_MAX_EVENTS})"},
+        },
+        "additionalProperties": False,
+    },
+    annotations=types.ToolAnnotations(readOnlyHint=True),
+)
+
+
+def _ev_tools() -> list[types.Tool]:
+    """tools/list 의 events_poll — 손잡이 둘이 켜 있고 이 박스에 원천이 하나라도 있을 때만(없으면 늘 빈손인 도구다)."""
+    if not (EVENTS_ON and EVENTS_TOOL_ON):
+        return []
+    return [EVENTS_POLL_TOOL] if any(_ev_route_name(s) is not None for s in _ev_sources().values()) else []
+
+
+async def _events_poll_tool(arguments: dict) -> types.CallToolResult:
+    def fail(msg: str) -> types.CallToolResult:
+        return types.CallToolResult(content=[types.TextContent(type="text", text=f"events_poll: {msg}")], isError=True)
+    names, cursor, mx = arguments.get("names"), arguments.get("cursor"), arguments.get("max_events")
+    if names is not None and not (isinstance(names, list) and all(isinstance(n, str) for n in names)):
+        return fail("names 는 이벤트 이름 글의 목록이다")
+    if cursor is not None and not isinstance(cursor, str):
+        return fail("cursor 는 앞 응답의 cursor 글이다")
+    if mx is not None and (isinstance(mx, bool) or not isinstance(mx, int)):
+        return fail("max_events 는 정수다")
+    vis = _ev_visible_types()
+    if not vis:
+        return fail("이 계정이 받을 수 있는 이벤트가 이 박스에 없다(원천 앱 권한 · 원천 도구를 본다)")
+    want = list(dict.fromkeys(names)) if names else [n for n, _s in vis]
+    r = await _ev_collect(want, cursor, mx, None, strict=False)
+    if r["errors"] and not r["events"] and len(r["errors"]) >= len(want):
+        return fail("; ".join(e["error"] for e in r["errors"])[:600])
+    _adopt("events", "tool")
+    body = {"types": [{"name": n, "description": _ev_type(n, s)["description"]} for n, s in vis], "events": r["events"], "cursor": r["cursor"],
+            "truncated": r["truncated"], "has_more": r["hasMore"], "next_poll_s": max(1, r["nextPollMs"] // 1000),
+            **({"errors": r["errors"]} if r["errors"] else {})}
+    return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps(body, ensure_ascii=False))], structuredContent=body,
+                                isError=False)
+
+
+def _events_health() -> dict:
+    """/health 의 events — 손잡이 · 버퍼(상한 · 줄 수 · 보존 · 머리 순번 · 밀어낸 수 · 가장 오래된 줄의 나이) · 폴러 작업 이름 · 덧씌우기 · 원천마다(백엔드 키 ·
+    도구 · 있나 · 길 poll/pull · 사람 길 · 이름 · 폴러 상태). 주소 · 사람은 싣지 않는다."""
+    buf = _EV_HUB["buf"]
+    srcs = _ev_sources()
+    out_src = {}
+    for sid, s in srcs.items():
+        st = _EV_HUB["src"].get(sid) or {}
+        polled = _ev_polled(s)
+        row = {"backend": s["backend"], "tool": s["tool"], "present": _ev_route_name(s) is not None, "mode": "poll" if polled else "pull",
+               "person": s["person"] if polled else "pull", "names": list(s["names"])}
+        if s["adapter"] not in _EV_SERVICE_ADAPTERS:
+            row["why_pull"] = "person-scoped"          # 부르는 사람의 잡 범위 — 서비스 신원으로는 모두의 것을 못 받는다
+        elif not polled and row["present"]:
+            row["why_pull"] = f"not-listed(service_tools.local.json jobs.{EVENTS_SERVICE_JOB}.tools 에 '{s['backend']}:{s['tool']}')"
+        if st:
+            row["poller"] = {"boot": st.get("boot"), "polls": st.get("polls"), "events": st.get("events"),
+                             "ok_age_s": round(time.time() - st["ok_at"]) if st.get("ok_at") else None, "error": st.get("error")}
+        out_src[sid] = row
+    return {"on": EVENTS_ON, "tool": EVENTS_ON and EVENTS_TOOL_ON, "poll_s": EVENTS_POLL_S, "pull_s": EVENTS_PULL_S, "stream_max_s": EVENTS_STREAM_MAX_S,
+            "service_job": EVENTS_SERVICE_JOB,
+            "buffer": {"cap": EVENTS_BUFFER, "size": len(buf), "retain_s": EVENTS_RETAIN_S, "head_seq": _EV_HUB["seq"], "dropped": _EV_HUB["dropped"],
+                       "oldest_age_s": round(time.time() - buf[0]["at"]) if buf else None},
+            "overlay": dict(_EV_SOURCES.get("overlay") or {"present": False}), "sources": out_src}
+
+
 # 기동 뒤 보기별 tools/list 수 — /health 가 싣는다(개인 보기의 채택을 잰다, E-4 E4-2). 목적 보기(M3)를 켠 박스는 purpose 칸이 는다. 재기동에도 남는 날마다
 # 셈은 채택 셈 원장(_adopt — tools_list · view_purpose)이다
 _VIEW_LISTS = {"full": 0, "bundle": 0, "light": 0, **({"purpose": 0} if PURPOSE_VIEW_ON else {})}
@@ -13363,7 +14418,9 @@ _LOCAL_READ = frozenset({SEARCH_CONV_TOOL.name, LIST_APPS_TOOL.name, SEARCH_TOOL
                          GAS_TRANSPORT_TOOL.name,                          # 가스 투과 물성 — 안쪽 MaterialTwin 읽기도 그 이름으로 다시 판정된다
                          RELIAB_TOOL.name,                                 # 신뢰성 시험 조건 — 안쪽 TestScope 읽기는 그 사람 토큰으로 다시 판정된다
                          RA_REPORT_FORMAT_TOOL.name,                       # 심의 보고서 RA 형식 · 게시판 — 박스 파일을 읽기만 한다
-                         READONLY_ALLOWLIST_TOOL.name})                    # 읽기 전용 허용 목록 보기(관리자) — 고치기는 REST PATCH 뿐이다
+                         READONLY_ALLOWLIST_TOOL.name,                     # 읽기 전용 허용 목록 보기(관리자) — 고치기는 REST PATCH 뿐이다
+                         # 이벤트 받기(MCP 현대화 M4) — 안쪽 원천 호출은 그 이름으로 다시 판정된다. 끈 박스에서는 이 이름이 게이트웨이 도구가 아니라 넣지 않는다
+                         *([EVENTS_POLL_TOOL.name] if EVENTS_ON and EVENTS_TOOL_ON else [])})
 _ROUTINE_NAMES = frozenset(t.name for t in ROUTINE_TOOLS)
 
 
@@ -13588,6 +14645,8 @@ async def _call_tool_body(name: str, arguments: dict):
         return await _reliab_conditions(arguments or {})
     if name == RA_REPORT_FORMAT_TOOL.name:
         return await _ra_report_format(arguments or {})
+    if EVENTS_ON and EVENTS_TOOL_ON and name == EVENTS_POLL_TOOL.name:
+        return await _events_poll_tool(arguments or {})
     if FIG_STORE_ON and name in _FIG_NAMES:
         return await _fig_dispatch(name, arguments or {})
     if RESULT_REFS_ON and name in _RES_NAMES:
@@ -13903,8 +14962,9 @@ def _conn_platforms() -> dict[str, str]:
 # 비우는 동안(stateless) initialize 인지 보려고 읽는 본문 상한 — initialize 는 수백 바이트다. 이보다 크면 initialize 가 아니라 보고 그대로 넘긴다.
 DRAIN_PEEK_MAX = 64 * 1024
 # 새 연결을 여는 메서드 — 옛 세대의 initialize, 새 세대(2026-07-28)의 server/discover(Client(mode="auto") 가 붙을 때 처음 묻는 것). 비우는 동안 이
-# 둘만 503 이다 — 붙은 클라이언트의 뒤이은 호출(tools/call · tools/list …)은 끝까지 받는다(HG-11).
-_DRAIN_OPENERS = frozenset({"initialize", "server/discover"})
+# 둘만 503 이다 — 붙은 클라이언트의 뒤이은 호출(tools/call · tools/list …)은 끝까지 받는다(HG-11). Events 확장의 events/stream(M4)도 여기 든다 — 오래
+# 열려 있는 요청이라 새로 열면 재기동이 곧 끊는다. 503 · Retry-After 를 받은 클라이언트는 마지막 커서로 새 프로세스에 다시 연다(스펙의 다시 잇기).
+_DRAIN_OPENERS = frozenset({"initialize", "server/discover", "events/stream"})
 
 
 def _modern_request(scope) -> bool:
@@ -14022,6 +15082,9 @@ def _bearer_gate(app, pat_verifier=None):
                 **({"purposes": _purposes_health()} if PURPOSES_ON else {}),
                 # 채택 셈(M0 · M3) — 최근 7일 보기 · prompts · 자원 · 목적 목록 · 검색 목적 층(디스크 원장 — 재기동에도 남는다). 끈 박스에는 칸이 없다
                 **({"adoption": _adoption_health()} if ADOPTION_ON else {}),
+                # MCP 로드맵 확장(M4) — Skills(손잡이 · 워크플로 skill 이름 · 못 읽은 파일)와 Events(손잡이 · 고리 버퍼 · 원천마다 길 · 폴러 상태). 수 · 키만 싣는다
+                "skills": _skills_health(),
+                "events": _events_health(),
             }).encode()
             await send({"type": "http.response.start", "status": 200,
                         "headers": [(b"content-type", b"application/json")]})

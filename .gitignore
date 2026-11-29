@@ -52,3 +52,6 @@ tools/gateway-wheels/out/
 # 이벤트 원천 표의 박스 덧씌우기(HWAXPortal docs/mcp-modernize M4 — Events) — 박스마다 다른 백엔드 키 · 사람 길 · 주기. 무시 목록에 없으면 deploy-all ·
 # update-all 의 git stash -u 가 치운다
 event_sources.local.json
+# 도구 영역 표의 박스 덧씌우기(HWAXPortal docs/request-1125 CT-02) — dev 에 없는 사내 앱의 영역은 그 앱 주인이 정하고 박스가 커밋 없이 적는다. 무시 목록에
+# 없으면 deploy-all · update-all 의 git stash -u 가 치운다
+tool_areas.local.json

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# HWAX MCP 게이트웨이를 에이전트 venv 파이썬으로 기동 (경로 하드코딩 금지 — 스크립트/형제 레포 기준).
+# HWAX MCP 게이트웨이를 게이트웨이 전용 venv(./.venv — 없으면 형제 에이전트 venv) 파이썬으로 기동 (경로 하드코딩 금지 — 스크립트/형제 레포 기준).
 #
 #   ./start.sh                 # 포그라운드(오케스트레이터·systemd 가 쓰는 기본 — 동작 불변)
 #   ./start.sh --bg            # 세션에서 분리해 백그라운드 기동(사람·에이전트가 손으로 띄울 때)
@@ -15,11 +15,21 @@
 #   · 정상이면 아무것도 하지 않고 종료(중복 기동 방지)
 #   · 남의 프로세스면 PID/커맨드를 찍고 실패 — 임시 repro 프로세스가 9110 을 점유한 채 돌던
 #     사고를 조용히 덮지 않는다. 임시 실행은 GATEWAY_PORT 로 반드시 다른 포트를 쓸 것.
+#
+# 파이썬 고르기(HWAXPortal docs/mcp-modernize M4) — ① 게이트웨이 전용 venv ./.venv(MCP SDK 2.x · Python 3.11+, requirements.txt) ② 없으면 종전처럼
+# 형제 에이전트 venv ③ 그것도 없으면 시스템 python3. 이 판의 gateway.py 는 SDK 2.x 로만 돈다(2.x 의 이름 · 처리기 꼴 · httpx2). 고른 파이썬의
+# mcp 가 2.x 가 아니면 **띄우지 않고** 무엇을 하라고 말한다 — restart 도 떠 있는 게이트웨이를 내리기 전에 멈추므로 옛 판 프로세스가 그대로 돈다.
+# venv 짓기: dev `uv venv --python python3.12 .venv && uv pip install --python .venv/bin/python -r requirements.txt`,
+#           바깥에 못 닿는 박스 `tools/gateway-wheels/install.sh <바퀴 꾸러미 폴더>`(README 의 「게이트웨이 전용 venv」 절).
 set -e
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"   # .../HWAXMcpGateway
 PARENT="$(dirname "$HERE")"                             # 형제 레포들이 있는 부모 디렉토리
-PY="$PARENT/HWAXAgentServer/.venv/bin/python"           # 에이전트 venv(형제 레포)
-[ -x "$PY" ] || PY="$(command -v python3)"              # 없으면 시스템 python3 로 폴백
+if [ -x "$HERE/.venv/bin/python" ]; then
+  PY="$HERE/.venv/bin/python"                           # 게이트웨이 전용 venv(SDK 2.x)
+else
+  PY="$PARENT/HWAXAgentServer/.venv/bin/python"         # 종전 — 에이전트 venv(형제 레포)
+  [ -x "$PY" ] || PY="$(command -v python3)"            # 없으면 시스템 python3 로 폴백
+fi
 
 BG=0
 STOP=0
@@ -32,6 +42,20 @@ case "${1:-}" in
   restart) BG=1; STOP=1 ;;
   stop) STOP=2 ;;
 esac
+
+# SDK 판 확인 — stop 은 파이썬 판과 상관없이 내린다. 그 밖(기동 · restart · --bg)은 고른 파이썬에서 mcp 2.x 가 import 되어야 한다.
+if [ "$STOP" != "2" ]; then
+  MCP_VER="$("$PY" -c 'import importlib.metadata as m; print(m.version("mcp"))' 2>/dev/null || echo "")"
+  case "$MCP_VER" in
+    2.*) ;;
+    *)
+      echo "✗ 게이트웨이는 MCP SDK 2.x 로 돈다 — 고른 파이썬($PY)의 mcp 는 '${MCP_VER:-없음}' 이다. 띄우지 않는다(떠 있는 게이트웨이는 건드리지 않았다)." >&2
+      echo "   게이트웨이 전용 venv 를 짓는다 — 바깥에 닿으면:  cd $HERE && python3.12 -m venv .venv && .venv/bin/pip install -r requirements.txt" >&2
+      echo "   닿지 않으면 Drive 바퀴 꾸러미로:  $HERE/tools/gateway-wheels/install.sh <꾸러미 폴더>   (README 「게이트웨이 전용 venv」)" >&2
+      exit 1
+      ;;
+  esac
+fi
 
 CONFIG="${GATEWAY_CONFIG:-$HERE/gateway_config.json}"
 # 포트 결정: GATEWAY_PORT env > config 의 _gateway.port > 9110

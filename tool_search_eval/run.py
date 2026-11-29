@@ -50,22 +50,23 @@ def _original(name: str, app: str) -> str:
 
 async def _snapshot(args) -> None:
     import httpx
-    from mcp.client.session import ClientSession
-    from mcp.client.streamable_http import streamablehttp_client
+    import httpx2
+    from mcp.client.client import Client
+    from mcp.client.streamable_http import streamable_http_client
 
     token = json.loads(Path(args.config).read_text(encoding="utf-8"))["_gateway"]["token"]
     base = args.gateway.rstrip("/")
     async with httpx.AsyncClient(timeout=30) as cli:
         tmap = (await cli.get(f"{base}/tools-map")).json()
     tools = []
-    async with streamablehttp_client(f"{base}/mcp", headers={"Authorization": f"Bearer {token}"}) as (r, w, _):
-        async with ClientSession(r, w) as s:
-            await s.initialize()
+    # SDK 2.x — 전송은 httpx2(머리는 그 클라이언트에), 세대는 Client(mode="auto")가 맞춘다(새 게이트웨이는 새 세대, 옛 게이트웨이는 initialize)
+    async with httpx2.AsyncClient(headers={"Authorization": f"Bearer {token}"}, timeout=httpx2.Timeout(30, read=300)) as hc:
+        async with Client(streamable_http_client(f"{base}/mcp", http_client=hc), mode="auto", cache=None) as c:
             cursor = None
             while True:
-                res = await (s.list_tools(cursor=cursor) if cursor else s.list_tools())
+                res = await c.list_tools(cursor=cursor)
                 tools += res.tools
-                cursor = getattr(res, "nextCursor", None)
+                cursor = res.next_cursor
                 if not cursor:
                     break
     owner = tmap.get("map") or {}
@@ -76,9 +77,10 @@ async def _snapshot(args) -> None:
             local.append(t.name)
             continue
         rows.append({"name": t.name, "app": app, "original": _original(t.name, app),
-                     "description": t.description or "", "inputSchema": t.inputSchema or {"type": "object"},
+                     "description": t.description or "", "inputSchema": t.input_schema or {"type": "object"},
                      # 표지 — 쓰기 감점이 읽기 · 쓰기 한 판정(앱 표지 먼저)을 본다(HWAXPortal docs/mcp-modernize M2). tools/list 사본의 표지다
-                     **({"annotations": t.annotations.model_dump(exclude_none=True)} if getattr(t, "annotations", None) else {})})
+                     # 와이어 꼴(camelCase — readOnlyHint)로 남긴다. SDK 2.x 의 model_dump 는 by_alias 없이 snake_case 를 낸다
+                     **({"annotations": t.annotations.model_dump(by_alias=True, exclude_none=True)} if getattr(t, "annotations", None) else {})})
     out = {"taken_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "gateway": base,
            "apps": {a["app"]: {"label": a.get("label") or "", "description": a.get("description") or "",
                                "reachable": a.get("reachable"), "tool_count": a.get("tool_count")}
@@ -196,7 +198,7 @@ async def _eval(args) -> None:
                 t0 = time.perf_counter()
                 res = await gw._search_tools({"query": p["query"], "limit": LIMIT}, groups=[gw.SERVICE_GROUP], tuning=tuning, log_query=False)
                 ms[method].append((time.perf_counter() - t0) * 1000)
-                body = json.loads(res.content[0].text) if not res.isError else {"ranked": []}
+                body = json.loads(res.content[0].text) if not res.is_error else {"ranked": []}
                 if method == "rrf" and body.get("mode") != "rrf":
                     fallback.append(f'{p["id"]}({body.get("mode_reason")})')
                 ranked = body.get("ranked") or []

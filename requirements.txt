@@ -1,0 +1,11 @@
+# HWAX MCP 게이트웨이 런타임 의존성 — 게이트웨이 전용 venv(./.venv · Python 3.11 이상, 3.12 권장)에 깐다(HWAXPortal docs/mcp-modernize M4).
+# start.sh 는 ./.venv 가 있으면 그것으로 띄운다. 짓기 — dev: uv venv --python python3.12 .venv && uv pip install --python .venv/bin/python -r requirements.txt
+#                                                 바깥에 못 닿는 박스: tools/gateway-wheels/install.sh(Drive 바퀴 꾸러미)
+# 판은 정확히 고정한다 — dev 의 시험 판과 cae00 바퀴 꾸러미의 판이 같아야 한다. 올릴 때는 시험(test_*.py 전부)을 새 venv 에서 돌린 뒤 같이 올린다.
+mcp==2.3.0               # 공식 MCP Python SDK 2.x — 두 세대(2026-07-28 · 옛 initialize)를 한 자리에서 · httpx2 · mcp-types(같은 판)를 끌어온다
+httpx==0.28.1            # 게이트웨이 자체 HTTP(포털 · REST 다리 · 허브 · 그림) — MCP 전송은 httpx2(mcp 가 끌어온다)
+uvicorn==0.54.0          # ASGI 서버(_GracefulServer)
+starlette==1.10.0        # REST 다리 · 미들웨어(rest_proxy) — mcp 의 전송 앱과 같은 판
+PyJWT[crypto]==2.15.1    # 포털 PAT 검증(rest_proxy.PortalPatVerifier — RS256 · JWKS)
+anyio==4.16.0
+pydantic==2.14.4

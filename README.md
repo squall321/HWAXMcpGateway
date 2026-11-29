@@ -279,7 +279,7 @@ TestScope 는 다른 조직의 포털(제 주소로 노출)이라 RA 처럼 두 
 
 진행 중인 도구 호출은 끝날 때까지 감사 줄도 진행 알림도 없다(호출자에게는 15초마다 SSE ping 만 흐른다). 살아 있음은 호출자 쪽(엔진의 ping·상태줄)이 보인다. `/mcp` 세션에는 idle 한도를 두지 않는다 — 수 시간짜리 `deliberate_status` 폴링이 여기서 끊기지 않는 이유다.
 
-그 **15초 ping** 은 sse-starlette 의 기본값이다(MCP SDK 는 간격을 따로 주지 않는다). 호출자들의 한도가 이 수에 기대어 있다 — 게이트웨이를 부르는 쪽의 httpx 침묵 한도는 15초보다 크면 죽은 게이트웨이만 잡고(포털 `upload.mcp_call` 의 timeout·절차 실행기 `CLIENT_TIMEOUT`, 리스크 앱 `HWAXRISK_SOURCE_CALL_TIMEOUT_S`·`ra_client.DEFAULT_TIMEOUT` — 값은 각 리포가 정본이라 여기 적지 않는다), 15초보다 작으면 그것이 실제 호출 상한이다(리스크 앱의 필드 근거 조회 `field_source.FIELD_TIMEOUT_S` 가 그 경우다). 15초를 넘는 '상한' 은 벽시계 기한으로 구현해야 걸린다. 게이트웨이는 에이전트 venv 로 뜨므로 그쪽 라이브러리를 올릴 때 이 전제를 다시 확인한다(시험이 건다).
+그 **15초 ping** 은 sse-starlette 의 기본값이다(MCP SDK 는 간격을 따로 주지 않는다). 호출자들의 한도가 이 수에 기대어 있다 — 게이트웨이를 부르는 쪽의 httpx 침묵 한도는 15초보다 크면 죽은 게이트웨이만 잡고(포털 `upload.mcp_call` 의 timeout·절차 실행기 `CLIENT_TIMEOUT`, 리스크 앱 `HWAXRISK_SOURCE_CALL_TIMEOUT_S`·`ra_client.DEFAULT_TIMEOUT` — 값은 각 리포가 정본이라 여기 적지 않는다), 15초보다 작으면 그것이 실제 호출 상한이다(리스크 앱의 필드 근거 조회 `field_source.FIELD_TIMEOUT_S` 가 그 경우다). 15초를 넘는 '상한' 은 벽시계 기한으로 구현해야 걸린다. 게이트웨이는 전용 venv(아래 「게이트웨이 전용 venv」)로 뜨므로 그 라이브러리(`requirements.txt`)를 올릴 때 이 전제를 다시 확인한다(시험이 건다).
 
 ## 크기 — 게이트웨이는 도구 결과를 자르지 않는다
 
@@ -747,8 +747,26 @@ Claude Code · Desktop 이 세션마다 읽는 글이다(`_INSTRUCTIONS` + `_ins
 
 ## 실행
 ```bash
-./start.sh          # 에이전트 venv 파이썬으로 gateway.py 기동 (streamable-http :9110/mcp)
+./start.sh          # 게이트웨이 전용 venv(./.venv — 없으면 형제 에이전트 venv) 파이썬으로 gateway.py 기동 (streamable-http :9110/mcp)
 ```
+
+### 게이트웨이 전용 venv — MCP SDK 2.x(HWAXPortal docs/mcp-modernize M4)
+
+`gateway.py` 는 공식 MCP Python SDK **2.x**(`requirements.txt` — `mcp==2.3.0`)로만 돈다. 에이전트 서버 venv(Python 3.10 · mcp 1.x)와 떼어 리포 안
+`./.venv`(Python 3.11 이상, 3.12 권장 — gitignore)에 깐다. `start.sh` 는 `./.venv` 가 있으면 그것을, 없으면 종전처럼 형제 에이전트 venv 를 고르고,
+고른 파이썬의 mcp 가 2.x 가 아니면 **띄우지 않고** 할 일을 말한다(`restart` 도 떠 있는 게이트웨이를 내리기 전에 멈춘다 — 옛 판 프로세스가 그대로 돈다).
+
+```bash
+# 바깥(PyPI)에 닿는 박스(dev)
+uv venv --python python3.12 .venv && uv pip install --python .venv/bin/python -r requirements.txt   # 시험까지: -r requirements-test.txt
+# 바깥에 못 닿는 박스(cae00) — dev 가 바퀴 꾸러미를 지어 Drive 로 보낸다(짓기는 dev, 올리기는 사람)
+tools/gateway-wheels/build.sh --python 3.12 --arch x86_64          # dev — 결과 폴더(바퀴 · requirements.lock · SHA256SUMS · MANIFEST · install.sh)
+tools/gateway-wheels/install.sh <받은 꾸러미 폴더> [파이썬]          # 받는 박스 — sha256 대조 · 같은 판 파이썬 · 있던 .venv 는 비켜 두고 새로 · 실패면 되돌림
+```
+
+- 꾸러미는 받는 박스의 파이썬 판 · 아키텍처에 맞춰 짓는다(pydantic-core · rpds-py · cffi 가 바이너리 바퀴 — glibc 2.17 이상, manylinux2014). 3.10 은 받지
+  않는다(mcp 2.x 의 httpx2 는 2.15 부터 3.11+ — 3.10 이면 옛 httpx2 로 내려가 dev 와 판이 갈린다).
+- 판은 `requirements.txt` 에 정확히 고정한다 — dev 시험 판과 꾸러미 판이 같아야 한다(시험 `test_M4_요구_판은_requirements_에_고정되고_이_venv_와_같다`).
 HWAXPortal `infra/services.yaml`에 `mcp-gateway`(tier 16)로 등록되어 오케스트레이터/재부팅이 관리한다(tier15 MCP들 다음, tier20 에이전트 이전). 에이전트는 `mcp_servers.json`에 게이트웨이 단일 엔트리(`{"gateway": {"url": "http://127.0.0.1:9110/mcp", "headers": {"Authorization": "Bearer <GW_TOKEN>"}}}`)만 둔다.
 
 ## 검증
@@ -796,7 +814,7 @@ curl -s http://127.0.0.1:9009/health | python3 -c "import sys,json;print(len(jso
 | search_tools 앱 입구 | `switches.app_entry_first`(켬) | 앱 하나의 이름을 부른 질의 — 그 앱 입구에 `app_entry`, 앱 이름과 일반 낱말(`app_entry_generic`)뿐이면 입구를 첫 줄로 |
 | 보기 `purpose:<키>,…` | `GATEWAY_PURPOSE_VIEW`(켬) | 연결 머리 `X-HWAX-View` 로 tools/list 를 그 목적들의 단계 + 게이트웨이 공통 + 그 목적 앱의 패널 도구로(패널은 `GATEWAY_VIEW_PANELS` — G-1, 보기 셋과 같은 규칙 — 목록만 줄인다). 포털 사람 설정 저장은 아직 세 보기 |
 | MCP prompts `purpose-<키>` | `GATEWAY_PURPOSE_PROMPTS`(켬) | 사람 PAT 에만 · 루틴 뒤. 가져오면 입구 · 차례 · 확인할 쓰기 글(선택 인자 `task`). 부를 때까지 문맥을 먹지 않는다 — 서버 지침(2,048자)에 못 싣는 길 안내 |
-| 자원 `skill://hwax/<키>/SKILL.md` | `GATEWAY_PURPOSE_SKILLS`(켬) | Skills over MCP 내보내기 준비(확장 skills/list 는 SDK 2.x 뒤 M4) — frontmatter `name: hwax-<키>` · `description`, 본문 언제 · 입구 · 차례 · 지킬 것. 사람 PAT 에만 |
+| 자원 `skill://hwax/<키>/SKILL.md` | `GATEWAY_PURPOSE_SKILLS`(켬) | 옛 세대의 skill 길 — 새 세대는 Skills 확장(skills/list · 확장 주소 `skill://hwax/hwax-<키>/SKILL.md`, 아래 「M4 — Skills over MCP · MCP Events」 절) — frontmatter `name: hwax-<키>` · `description`, 본문 언제 · 입구 · 차례 · 지킬 것. 사람 PAT 에만 |
 | `/tools-map` `purposes` · `/health` `purposes` | `GATEWAY_PURPOSES`(켬 — 0 이면 표를 읽지 않고 모든 표면이 꺼진다) | 단계마다 (백엔드, 원래 이름) · 노출 이름 · 까닭 · 확인 · 쓰기 판정과 앱 입구 / 지문 · 덧씌우기 · 목적 수 · 산 목적 · 없는 단계 · 입구 없음 · 입구 쓰기 · 손잡이 |
 
 - 환경 손잡이는 띄운 셸의 환경이 먼저, 없으면 곁의 `provision.env` 줄(M2 와 같은 규칙 — 바꾸면 다시 띄운다). 검색 손잡이는 `search_tuning.json`(박스 덧씌우기로
@@ -807,3 +825,114 @@ curl -s http://127.0.0.1:9009/health | python3 -c "import sys,json;print(len(jso
   `skill:<키>` · `ui`) · 목적 목록(`list_purpose`) · 검색 목적 층(`search_purpose`)을 KST 날마다 디스크 원장 `usage-adoption.sqlite`(이용 통계 표 곁 · 0600 · 사람 ·
   질의 글 없음)에 센다. `/health` 의 `adoption` 은 최근 7일 합, `/usage-rollup` 의 `adoption` 은 기간의 날마다. 끄기 `GATEWAY_ADOPTION_LEDGER=0` · 덮기
   `GATEWAY_ADOPTION_PATH`. 종전 `/health tools_list_by_view` 는 프로세스 메모리(기동 뒤)라 그대로 둔다.
+
+## MCP 현대화 M4 — SDK 2.x(HWAXPortal docs/mcp-modernize M4)
+
+게이트웨이를 공식 SDK 2.x 로 옮겼다. 사람(개인 Claude)이 붙는 쪽은 **두 세대를 한 자리(/mcp)에서** 받는다 — 새 세대(2026-07-28: initialize 없음 ·
+요청마다 `_meta` 의 판 · clientInfo · clientCapabilities · `server/discover`)와 옛 세대(initialize 핸드셰이크 — 지금의 개인 Claude · mcp-remote ·
+SDK 1.x 클라이언트). 백엔드 쪽은 앱이 1.x · 2.x 로 섞여 있어도 한 길(`server/discover` → 옛 서버면 initialize)로 붙는다.
+
+| 무엇 | 1.x 판 | 2.x 판 |
+|---|---|---|
+| 서버 | `FastMCP` 껍데기의 저수준 서버(`fm._mcp_server`)에 데코레이터 | 저수준 `Server` 에 `add_request_handler`(`_mcp_handler` — 정의한 자리에서) |
+| 요청 문맥 | `_low.request_context`(SDK 의 ContextVar) | `_request_context()` — 처리기 어댑터가 처리기 안에서 세운다(⚠ ASGI 층에서 세우지 않는다 — D-3) |
+| 도구 예외 | 1.x 데코레이터가 isError 글로 | 같게 — 2.x 는 JSON-RPC 오류로 올리므로 `_on_call_tool` 이 isError 글로 바꾼다 |
+| 필드 | 낙타(`isError` · `inputSchema` · `readOnlyHint`) | snake(`is_error` · `input_schema` · `read_only_hint`) — 생성자는 둘 다 받지만 **getattr(…, "isError") 는 조용히 빈다**(시험이 소스를 훑는다) |
+| 백엔드 전송 | `streamablehttp_client(headers, timeout, sse_read_timeout)` + httpx | `_mcp_session`(httpx2.AsyncClient + `streamable_http_client` + ClientSession) + `_mcp_handshake`(세대) |
+| 4xx 상태 | httpx.HTTPStatusError | SDK 가 「Server returned an error response」로 지운다 — 응답 고리가 본 401 · 403 · 429 를 `_HttpStatusSeen` 으로 실어 올린다(HG-03 · HG-26) |
+| 본문 상한 | 없음 | SDK 기본 4 MiB → `GATEWAY_MAX_REQUEST_BODY`(기본 128 MiB — share_conversation 50 MB) |
+| Host 검증 | 끔 | 127.0.0.1 이면 SDK 가 켠다 → 늘 끈 설정을 준다 |
+| 비우기(HG-11) | initialize 만 503 | initialize · `server/discover` 만 503 — 새 세대 요청은 세션 손잡이와 상관없이 메서드로 가른다 |
+
+| 손잡이 | 기본 | 뜻 |
+|---|---|---|
+| `GATEWAY_BACKEND_MCP_MODE` | `auto` | 백엔드에 붙는 세대 — `auto`(discover → 옛 서버면 initialize) · `legacy`(늘 initialize — 1.x 게이트웨이와 같은 꼴, 되돌리기) · `2026-07-28`(묻지 않고 새 세대). 상주 세션이 맞춘 세대를 그 백엔드의 단발 세션이 이어 쓴다 |
+| `GATEWAY_MAX_REQUEST_BODY` | 128 MiB | 받는 MCP 요청 본문 상한(바이트) — 넘으면 413 |
+| `GATEWAY_STATELESS` | 켬 | 옛 세대만 가른다(새 세대는 늘 세션이 없다). `0` 이면 옛 세대 세션 방식 — 세션 수 · 쉬는 시간 상한은 1.x 처럼 두지 않는다 |
+
+`/health` 의 `mcp` — SDK 판 · 위 손잡이 · 백엔드마다 지금 붙은 세대(`legacy` · `2026-07-28` · 상주 세션 없음 `null`). 새 세대 결과에는 SDK 가
+게이트웨이 신원 도장(`_meta` 의 serverInfo)을 찍고, 중계한 백엔드 결과의 도장은 뗀다(`_strip_peer_stamp`). 새 세대 요청은 clientInfo 를 요청마다
+실어 stateless 에서도 수집 줄의 client 가 채워진다(옛 세대 stateless 의 「1단계 손실」은 그대로).
+
+## MCP 현대화 M4 — Skills over MCP · MCP Events(HWAXPortal docs/mcp-modernize M4 · MM-2 · MM-3)
+
+새 세대(2026-07-28)의 확장 둘을 게이트웨이가 낸다. `server/discover` 의 `capabilities.extensions` 에 켠 것만 광고하고(`io.modelcontextprotocol/skills` ·
+`io.modelcontextprotocol/events` — 빈 객체), 메서드는 저수준 `Server` 에 `add_request_handler` 로 단다(PyPI mcp 2.3.0 에는 문서의 `mcp.server.skills` 가
+아직 없다). **옛 세대(initialize — 지금의 개인 Claude · mcp-remote)에는 광고도 메서드도 없다**(Method not found) — 옛 세대는 M3 그대로 prompts
+(`purpose-<키>`) · 자원(`skill://hwax/<키>/SKILL.md`)으로 같은 글을 받고, 이벤트는 로컬 읽기 도구 `events_poll` 로 받는다. 손잡이마다 **끄면 지금 가지와 같다**
+(광고 · 메서드 · 자원 목록 · 도구). 값은 `/health` 의 `skills` · `events`.
+
+| 손잡이 | 기본 | 뜻 |
+|---|---|---|
+| `GATEWAY_SKILLS_EXT` | 켬 | Skills 확장 — `skills/list` · `skills/get` · 새 세대 `resources/list` 의 확장 주소. 목적 skill 은 M3 손잡이 `GATEWAY_PURPOSE_SKILLS` 도 켜져 있어야 한다 |
+| `GATEWAY_SKILLS_WORKFLOWS` | 켬 | 정본 워크플로 skill — 형제 포털 리포 `infra/pipeline/*.js` 의 `meta` 를 읽는다(덮기 `GATEWAY_WORKFLOWS_DIR` — 상대면 이 리포 기준) |
+| `GATEWAY_EVENTS` | 켬 | Events 확장 — `events/list` · `events/poll` · `events/stream` · 폴러 고리 |
+| `GATEWAY_EVENTS_TOOL` | 켬 | 로컬 읽기 도구 `events_poll`(이 박스에 원천이 하나라도 있을 때만 목록에) |
+| `GATEWAY_EVENTS_POLL_S` | 30 | 폴러 원천의 기본 주기(원천의 `every_s` 가 덮는다) — 버퍼 이름의 `nextPollMs` |
+| `GATEWAY_EVENTS_PULL_S` | 30 | 당겨 받는 원천의 권하는 간격(`nextPollMs`) · 스트림이 원천을 다시 묻는 간격 |
+| `GATEWAY_EVENTS_BUFFER` · `GATEWAY_EVENTS_RETAIN_S` | 2000 · 86400 | 고리 버퍼 줄 수 상한 · 보존 시간(받은 때부터 — 폴러가 처음 따라잡을 때 담는 범위도 이것) |
+| `GATEWAY_EVENTS_STREAM_MAX_S` | 900 | `events/stream` 하나를 열어 두는 상한 — 넘으면 끝 결과로 닫고 클라이언트는 마지막 커서로 다시 연다 |
+| `GATEWAY_EVENTS_SERVICE_JOB` | `events` | 폴러가 서비스 신원으로 물을 원천을 적는 박스 허용 목록(`service_tools.local.json`)의 작업 이름 |
+
+### Skills — 목적 skill 과 워크플로 skill
+
+- **주소** `skill://hwax/<이름>/SKILL.md` — 스펙이 SKILL.md 부모 폴더 이름 = frontmatter `name` 을 요구해서 M3 주소(`skill://hwax/<키>/SKILL.md`, name 은
+  `hwax-<키>`)와 갈린다. M3 주소는 옛 세대 · 옛 링크 몫으로 그대로 읽힌다. 새 세대 `resources/list` 는 확장 주소만 낸다(겹쳐 내지 않는다).
+- **목적 skill** `hwax-<목적 키>` — 목적 표(`tool_purposes.json`)의 M3 SKILL.md 그대로. **워크플로 skill** `<meta.name>`(`hwax-deliberate` 등 다섯) — JS 는 내지 않고
+  `meta`(이름 · 설명 · whenToUse · 차례)만 글로 읽어 SKILL.md(언제 · 기본 길 / 차례 / 이 박스 · 이 계정에서 부를 도구 / 돌리는 곳)로 짓는다. whenToUse 가 이미
+  「기본 길은 서버 엔진(deliberate_start …)」 이라(사용자 결정 11-02 TS-5) 리포가 없는 클라이언트도 서버 엔진 길을 먼저 고른다. 워크플로 이름이 목적 skill 과
+  겹치면 목적이 이긴다(`/health skills.workflows.collide`), `meta` 를 못 읽은 파일은 빼고 `errors` 에 남긴다.
+- **거르기** — 사람 PAT 에만(M3 와 같은 자리 — 패널 · 서비스 PAT · 공유 비밀은 빈 목록). 목적은 그 사람 시야의 단계가 하나라도 있을 때(`_purposes_for`), 워크플로는
+  `meta` 가 부르는 도구 가운데 그 사람에게 보이는 것이 있을 때(이 박스에 그 도구가 하나도 없으면 없다). 글이 사람마다 달라 `cacheScope: private` · `ttlMs` 300000.
+- **매니페스트** — 파일은 SKILL.md 하나, `{uri, digest: "sha256:…", size}` 는 `resources/read` 가 돌려주는 바이트에서 같은 함수로 짓는다. `skills/get` 의 모르는 주소 ·
+  시야 밖은 `-32602`(스펙). `directoryRead` 는 내지 않는다.
+- **Skills 를 못 받는 클라이언트** — 지금 판의 prompts(`purpose-<키>`) · 자원(M3 주소) · `list_tool_apps(by='purpose')` 로 같은 차례를 받는다(새로 지을 것 없음).
+  워크플로 skill 의 옛 세대 몫은 그 클라이언트가 리포를 가진 Claude Code 라면 이미 로컬 skill 로 보이고, 아니면 서버 엔진 도구가 그 길이다.
+
+### Events — 게이트웨이가 허브(원천은 「바뀐 것 목록」 읽기 도구)
+
+| 원천(기본 표) | 백엔드 키 · 도구 | 이름 | 길 | 까닭 |
+|---|---|---|---|---|
+| ste | `ste` · `list_job_events` | `ste.job.submitted` · `started` · `finished` · `cancel_requested`(원천 낱말 그대로) | 당겨 받기 | 「부르는 사람의 잡」 범위 — 서비스 토큰으로 '내 잡' 을 물으면 400 |
+| smarttwin | `smart-twin-mcp` · `job_changes` | `smarttwin.job.submitted` · `started` · `finished` · `changed`(상태 낱말을 ste 와 같은 꼴로) | 당겨 받기 | 호출자 PAT 의 잡만 — PAT 없으면 거절(ok:false) |
+| stepforge | `heax-step_forge` · `auto_changes` | `stepforge.revision.changed`(원천 `kind` 그대로) | 폴러 → 버퍼(사람도 버퍼) | 서비스 신원으로 모두의 것(계약 §0.2) · 원천의 시야가 백엔드 전체 |
+| dynaforge | `heax-kooremapper_mcp` · `auto_changes` | `dynaforge.session.changed` | 폴러 → 버퍼(서비스 작업만) · 사람은 당겨 받기 | 서비스 계정은 모든 세션이지만 사람은 볼 수 있는 세션만 — 버퍼를 사람에게 열면 남의 세션이 샌다 |
+
+- **당겨 받기** — 사람이 `events/poll` · `stream` · `events_poll` 을 부를 때 **그 사람의 신원으로** 원천을 묻는다(`_call_tool` — 그 도구를 직접 부른 것과 같은 길:
+  권한 · 사람별 위임 · 신원 전달 · 감사 · 가림). 그 사람이 직접 부르면 받을 것만 받는다. 이름으로 거른 쪽이 비면 몫이 찰 때까지 다음 쪽(5쪽까지).
+- **폴러** — `_backends_lifespan` 의 고리가 5초 박자로 돌며 원천마다 `every_s` 가 지났을 때 서비스 신원(백엔드 상주 세션 — 서비스 PAT 와 같은 길 `_call_shared` →
+  `_tools_call_only`)으로 묻는다. **박스 허용 목록 `service_tools.local.json` 의 `jobs.events.tools` 에 `"<백엔드키>:<원래 이름>"` 이 있어야 돈다**(게이트웨이의
+  서비스 신원 호출도 서비스 PAT 와 같은 울타리 — 기본은 닫힘, `/health events.sources.<원천>.why_pull` 이 무엇을 적을지 말한다). 서비스 꼴 원천(`auto_changes`)만이다.
+  처음(커서 없음)은 보존 시간 안의 것만 담고 끝까지 따라잡는다(50쪽까지 — 남으면 다음 박자), 원천이 커서를 거절하면(`bad_since` 등) 처음부터 다시. 감사는 넣은 것이
+  있거나 실패했을 때만 한 줄(`note: events-poller`).
+  ```json
+  {"jobs": {"events": {"tools": ["heax-step_forge:auto_changes", "heax-kooremapper_mcp:auto_changes"]},
+            "auto-pipeline": {"tools": ["heax-step_forge:auto_changes", "heax-kooremapper_mcp:auto_changes"]}}}
+  ```
+- **버퍼 거르기** — 사람: 원천의 `person` 이 `buffer` 이고 그 백엔드가 보일 때(`_backend_allowed`). 서비스 PAT: 그 작업의 허용 목록에 원천 도구가 들 때(`_service_denial`).
+  패널 PAT 는 이벤트를 받지 않는다. 받은 것은 메모리 고리 버퍼(디스크 영속 없음 — 같은 eventId 는 다시 넣지 않는다).
+- **커서** — 불투명 글(base64url JSON: 버퍼의 판(epoch) · 순번 + 당겨 받는 원천마다 그 원천의 커서). `null` 은 「지금부터」(이벤트 없이 커서만 — 당겨 받는 원천은 끝까지
+  넘겨 끝 커서를 잡는다). 재기동하면 판이 바뀌어 옛 커서는 `truncated: true` 로 남은 버퍼 처음부터, 밀려난 것이 있으면 `truncated`, `maxAgeMs` 보다 오래된 것은 건너뛰고
+  `truncated`, 꼴이 틀린 커서도 오류가 아니라 다시 잡고 `truncated`(스펙). 차례는 구독(이름) 안에서만 보장한다(원천의 차례 그대로).
+- **오류** — 모르는 이름 `-32023`(NotFound, `data.kind: event`) · 원천 권한 없음 `-32024`(Forbidden) · 구독 인자(이 허브의 이벤트는 `inputSchema` 가 빈 객체)
+  `-32602` · 원천 실패 `-32603`(클라이언트는 커서를 그대로 두고 다시) · HTTP 새 세대에서 `Mcp-Name` 이 `params.name` 과 다르면 `-32020`(HTTP 400).
+- **`events/stream`** — `notifications/events/active`(시작 커서 · truncated · heartbeatMs) → `event`(이벤트마다 그 뒤 커서) · `heartbeat`(커서) · `error`(원천이 잠깐
+  실패 — 스트림은 그대로) · `terminated`(권한을 잃었다). 알림마다 `_meta["io.modelcontextprotocol/subscriptionId"]` = 그 요청의 JSON-RPC id. 버퍼 원천은 새 줄이
+  들면 곧바로, 당겨 받는 원천은 `GATEWAY_EVENTS_PULL_S` 마다. 상한이 지나거나 재기동(비우기)을 보면 끝 결과로 닫는다 — 비우는 동안 새 `events/stream` 은 503
+  (`_DRAIN_OPENERS`).
+- **로컬 도구 `events_poll`**(`readOnlyHint`, 읽기 전용 PAT 도 — 안쪽 원천 호출은 그 이름으로 다시 판정된다) — Events 를 못 받는 클라이언트(지금 Claude 클라이언트
+  지원표의 Events 칸이 비어 있다)용. 여러 이름을 한 커서로(비우면 받을 수 있는 것 전부) · 응답의 `types` 가 받을 수 있는 종류. 이름은 심의 좌석 자유 조회 접두
+  (`_FREE_ALLOW`)에 걸리지 않는다(D-18 — 시험이 형제 리포 원문으로 본다). 서비스 PAT 는 게이트웨이 도구를 부르지 않으므로 확장 메서드(`events/poll`)를 쓴다.
+- **원천 표 덧씌우기** `event_sources.local.json`(gitignore — 원천 키로 묶은 JSON merge patch, `null` 은 그 원천을 지운다, 깨지면 통째로 버리고 기본 표 ·
+  `/health events.overlay.error`) — 박스마다 다른 백엔드 키 · `person` · `every_s` 를 고친다. 칸은 `backend · tool · adapter(ste_job_events · smarttwin_job_changes ·
+  auto_changes) · person(pull · buffer) · names · every_s`. ⚠ `person: buffer` 는 원천 자체의 시야가 백엔드 전체일 때만 둔다(DynaForge 에 두면 남의 세션이 보인다).
+
+### webhook(`events/subscribe`)을 지을 때 손댈 곳 — 이번에는 짓지 않았다(바깥으로 나가는 길)
+
+1. 처리기 `events/subscribe` · `events/unsubscribe`(`delivery.url` · `secret` · TTL 갱신) — `https` 만 · 목적지 IP 대조(이름 풀이 뒤 사설 · 루프백 · 링크로컬 거절 —
+   DNS 다시 풀기 막기는 연결할 IP 를 고정) · 끝점 확인(도전값) · 구독 원장(사람 · 작업 · 이름 · 주소 지문 · 만료 — 디스크, 0600).
+2. 내보내기 일꾼 — `_ev_append` 가 넣은 줄을 구독마다 거르되 **보낼 때 권한을 다시 본다**(`_ev_allowed` 는 요청 문맥이 없으니 원장의 신원으로 `_portal_access` ·
+   `_backend_allowed` 를 다시 계산) · Standard Webhooks 서명(`webhook-id` · `webhook-timestamp` · `webhook-signature: v1,<HMAC-SHA256 base64>`) · 다시 보내기 ·
+   권한을 잃으면 서명한 `terminated` · 감사 한 줄 · 사내 프록시(`NO_PROXY` 유도와 같은 자리).
+3. 당겨 받는 원천(ste · SmartTwin · DynaForge 사람 몫)은 webhook 으로 낼 수 없다 — 사람 신원으로 대신 묻는 폴러가 따로 있어야 하고(사람별 위임 토큰 `_user_pat` 을
+   주기마다 찍는 일) 그것은 사용자 결정이다. 버퍼 원천만 `_ev_type` 의 `delivery` 에 `webhook` 을 더한다.

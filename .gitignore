@@ -45,6 +45,13 @@ interaction_spool/
 tool_purposes.local.json
 # 채택 셈 원장(HWAXPortal docs/mcp-modernize M0 · M3 — 보기 · prompts · 자원 읽기의 날마다 수) — 이용 통계 표 곁에 생긴다. 원장이 리포 안이면 리포 안이다
 usage-adoption.sqlite*
+# 게이트웨이 전용 venv(HWAXPortal docs/mcp-modernize M4) — .venv/ 는 위에 있다. 바퀴 꾸러미로 다시 지을 때 비켜 둔 옛 venv(tools/gateway-wheels/install.sh)와
+# build.sh 의 기본 결과 폴더(Drive 로 올릴 바퀴 — 리포에 넣지 않는다)
+.venv.old-*/
+tools/gateway-wheels/out/
+# 이벤트 원천 표의 박스 덧씌우기(HWAXPortal docs/mcp-modernize M4 — Events) — 박스마다 다른 백엔드 키 · 사람 길 · 주기. 무시 목록에 없으면 deploy-all ·
+# update-all 의 git stash -u 가 치운다
+event_sources.local.json
 # 도구 영역 표의 박스 덧씌우기(HWAXPortal docs/request-1125 CT-02) — dev 에 없는 사내 앱의 영역은 그 앱 주인이 정하고 박스가 커밋 없이 적는다. 무시 목록에
 # 없으면 deploy-all · update-all 의 git stash -u 가 치운다
 tool_areas.local.json

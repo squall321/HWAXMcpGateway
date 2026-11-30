@@ -19016,6 +19016,12 @@ def reject_legacy() -> str:
     raise RuntimeError("GET /api/cluster → HTTP 401: expired")
 
 
+@m.tool()
+def big_modern(n: int) -> str:
+    """n 글자 글 — 1.x 서버는 답을 늘 SSE 로 낸다(cae00 의 1.x 앱 · StepForge 1.x 판)."""
+    return "A" * n
+
+
 @m.resource("ui://legacy/panel", mime_type="text/html")
 def panel() -> str:
     return "<p>legacy</p>"
@@ -19056,6 +19062,12 @@ def reject_modern() -> str:
 def crash_modern() -> str:
     """ToolError 가 아닌 예외 — 2.x 는 글을 가린다."""
     raise RuntimeError("secret detail")
+
+
+@m.tool()
+def big_modern(n: int) -> str:
+    """n 글자 글 — SSE 한 사건이 1 MiB 를 넘는 큰 결과(StepForge 조각 1 MB 의 base64 꼴)."""
+    return "A" * n
 
 
 @m.resource("ui://modern/panel", mime_type="text/html")
@@ -19199,6 +19211,267 @@ def test_M4_새_세대_백엔드_SDK_2x_는_새_세대로_붙고_단발_세션�
     assert crash.is_error and crash.content[0].text == "Error executing tool crash_modern" and "secret" not in crash.content[0].text
     assert rr.contents[0].text == "<p>modern</p>"
     assert one.content[0].text == "Bearer user-tok" and extra_probes == 0, "단발 세션은 상주 세션의 세대를 이어 쓴다"
+
+
+@pytest.mark.parametrize("wire", ["1x", "2x-legacy", "2x-modern"])
+def test_BG3_백엔드_결과가_SSE_한_사건_1MiB_를_넘어도_받는다(tmp_path, monkeypatch, wire):
+    """SDK 2.x 클라이언트(streamable_http_client)는 SSE 한 사건을 기본 1 MiB 까지만 받는다(httpx2 EventSource — 넘으면 SSEError 로 그 호출이 실패).
+    1.x(httpx-sse)는 상한이 없었다. 옛 세대(initialize)로 붙은 백엔드는 답을 SSE 로 낸다 — 1.x 앱 전부 · 2.x 앱의 옛 세대 길. 그래서 StepForge
+    download_artifact 조각 하나(1,000,000 바이트 → base64 1,333,336자)가 그 상한을 넘어 artifact_to_ste_upload 가 첫 조각에서 멈춘다(HWAXPortal
+    docs/ste-stepforge-1117 BG-3 — 옛 세대 StepForge). 새 세대(2026-07-28)는 JSON 한 덩이로 답해 상한에 걸리지 않았다. 상한은
+    GATEWAY_BACKEND_MAX_EVENT_BYTES(기본 128 MiB) — 상주 세션 · 단발 세션 둘 다. 상한을 줄이면 그 크기를 넘는 SSE 답은 지금처럼 실패한다(손잡이가
+    실제로 건너간다)."""
+    n = 1_400_000
+    if wire == "1x":
+        _m4_need_legacy_py()
+        py, src, args = _M4_AGENT_PY, _M4_LEGACY_SRV, ("1",)
+    else:
+        py, src, args = _m4_sys.executable, _M4_MODERN_SRV, ()
+        if wire == "2x-legacy":
+            monkeypatch.setattr(gw, "BACKEND_MCP_MODE", "legacy")
+
+    async def body(b):
+        one = await gw._oneshot(b, {"Authorization": "Bearer user-tok"}, "big_modern", {"n": n}, 30)
+        shared = await gw._tools_call_only(b.session, "big_modern", {"n": n})
+        return b.mode, one, shared
+    with _m4_server(tmp_path, py, src, *args) as url:
+        mode, one, shared = asyncio.run(_m4_with_backend(url, {}, body))
+        assert (mode == "legacy") is (wire != "2x-modern"), mode
+        assert not one.is_error and one.content[0].text == "A" * n, "단발 세션(사람별 위임 길)"
+        assert not shared.is_error and shared.content[0].text == "A" * n, "상주 세션"
+        if wire == "2x-modern":
+            return                                   # JSON 답 — 사건 상한과 무관하다
+        monkeypatch.setattr(gw, "BACKEND_MAX_EVENT_BYTES", 200_000)
+
+        async def small(b):
+            try:
+                await gw._oneshot(b, {}, "big_modern", {"n": n}, 30)
+            except Exception as exc:  # noqa: BLE001
+                return exc
+            return None
+        exc = asyncio.run(_m4_with_backend(url, {}, small))
+    assert exc is not None and "200000 byte limit" in repr(exc), repr(exc)
+
+
+# BG-3 진짜 전선 — StepForge download_artifact 의 조각 답 꼴(app/mcp_server.py _download_chunk)을 그대로 내는 가짜 앱(파일에서 seek 해 읽는다 · 파일 sha256 은
+# 한 번 잰다)과, ste routes/uploads.py 의 PUT 처럼 본문을 흘려 디스크에 쓰며 sha256 을 재는 가짜 ste 를 진짜 하위 프로세스(소켓)로 띄운다.
+_BG3_SF_SRV = r'''
+import base64, hashlib, os, sys
+port, path, chunk = int(sys.argv[1]), sys.argv[2], int(sys.argv[3])
+try:                                            # SDK 2.x — 옛 세대(initialize)로 붙으면 답이 SSE 다
+    import uvicorn
+    from mcp.server.mcpserver import MCPServer
+    from mcp.server.transport_security import TransportSecuritySettings
+    m = MCPServer("fake-step_forge")
+
+    def run():
+        uvicorn.run(m.streamable_http_app(stateless_http=True,
+                                          transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False)),
+                    host="127.0.0.1", port=port, log_level="warning")
+except ImportError:                             # SDK 1.x — 답은 늘 SSE 다(cae00 의 1.x StepForge 판)
+    from mcp.server.fastmcp import FastMCP
+    from mcp.server.transport_security import TransportSecuritySettings
+    m = FastMCP("fake-step_forge", host="127.0.0.1", port=port, stateless_http=True, log_level="WARNING")
+    m.settings.transport_security = TransportSecuritySettings(enable_dns_rebinding_protection=False)
+
+    def run():
+        m.run(transport="streamable-http")
+_SHA = {}
+
+
+def _sha():
+    st = os.stat(path)
+    k = (st.st_mtime_ns, st.st_size)
+    if k not in _SHA:
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for b in iter(lambda: f.read(1 << 20), b""):
+                h.update(b)
+        _SHA.clear()
+        _SHA[k] = h.hexdigest()
+    return _SHA[k]
+
+
+@m.tool()
+def download_artifact(project_id: str, kind: str, ref: str = "", content: str = "", offset: int | None = None, full: bool = False) -> dict:
+    """StepForge 조각 받기와 같은 답 꼴."""
+    size = os.path.getsize(path)
+    out = {"project_id": project_id, "kind": kind, "ref": ref, "filename": os.path.basename(path), "bytes": size,
+           "rest_path": f"/api/projects/{project_id}/artifacts/{kind}/{ref}", "public_url": None}
+    if offset is None:
+        out["too_large"] = True
+        return out
+    with open(path, "rb") as f:
+        f.seek(offset)
+        piece = f.read(chunk)
+    out.update({"content": "base64", "encoding": "base64", "offset": offset, "chunk_bytes": len(piece),
+                "more_after": size - offset - len(piece), "file_sha256": _sha(), "note": "조각",
+                "data_base64": base64.b64encode(piece).decode("ascii")})
+    return out
+
+
+run()
+'''
+
+_BG3_STE_SRV = r'''
+import hashlib, os, secrets, sys
+import uvicorn
+from starlette.applications import Starlette
+from starlette.requests import ClientDisconnect
+from starlette.responses import JSONResponse
+from starlette.routing import Route
+port, root = int(sys.argv[1]), sys.argv[2]
+UP = {}
+
+
+def view(u):
+    return {k: u[k] for k in ("id", "owner_id", "expires_at", "used_at", "files", "bytes", "sha256")}
+
+
+async def create(req):
+    if not req.headers.get("authorization", "").startswith("Bearer ") or not req.headers.get("x-forwarded-user"):
+        return JSONResponse({"detail": "인증 없음"}, 401)
+    uid = secrets.token_hex(6)
+    os.makedirs(os.path.join(root, uid))
+    UP[uid] = {"id": uid, "owner_id": 7, "expires_at": "E", "used_at": None, "files": [], "bytes": 0, "sha256": {}}
+    return JSONResponse({**view(UP[uid]), "ticket": "TICKET", "put_path": f"/api/uploads/{uid}/{{filename}}"}, 201)
+
+
+async def status(req):
+    u = UP.get(req.path_params["uid"])
+    return JSONResponse(view(u)) if u else JSONResponse({"detail": "업로드가 없다"}, 404)
+
+
+async def put(req):
+    u = UP.get(req.path_params["uid"])
+    if not u:
+        return JSONResponse({"detail": "업로드가 없다"}, 404)
+    name = req.path_params["name"]
+    d = os.path.join(root, u["id"])
+    tmp = os.path.join(d, f".{secrets.token_hex(8)}.part")
+    h = hashlib.sha256()
+    got = 0
+    try:
+        with open(tmp, "wb") as out:                # ste 처럼 흘려 쓴다 — 본문을 메모리에 모으지 않는다
+            async for c in req.stream():
+                got += len(c)
+                out.write(c)
+                h.update(c)
+        os.replace(tmp, os.path.join(d, name))
+    except ClientDisconnect:
+        return JSONResponse({"detail": "본문이 도중에 끊겼다"}, 400)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    if name not in u["files"]:
+        u["files"].append(name)
+    u["bytes"] = sum(os.path.getsize(os.path.join(d, f)) for f in u["files"])
+    u["sha256"][name] = h.hexdigest()
+    return JSONResponse({"id": u["id"], "file": name, "bytes": got, "files": sorted(u["files"]), "sha256": dict(u["sha256"])})
+
+
+uvicorn.run(Starlette(routes=[Route("/api/uploads", create, methods=["POST"]), Route("/api/uploads/{uid}", status),
+                              Route("/api/uploads/{uid}/{name}", put, methods=["PUT"])]), host="127.0.0.1", port=port, log_level="warning")
+'''
+
+
+def _bg3_sha(path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+_BG3_SRC = ["3.5", *([os.environ["GATEWAY_BIG_UPLOAD_MB"]] if os.environ.get("GATEWAY_BIG_UPLOAD_MB") else []),
+            *(f"file:{p}" for p in os.environ.get("GATEWAY_BG3_FILES", "").split(os.pathsep) if p)]
+
+
+@pytest.mark.parametrize("src", _BG3_SRC)
+def test_BG3_진짜_전선으로_StepForge_조각을_ste_에_흘려_sha256_이_맞는다(tmp_path, monkeypatch, src):
+    """HWAXPortal docs/ste-stepforge-1117 BG-3 — 게이트웨이의 진짜 길(_call_tool_body 의 사람별 위임 → 단발 세션 → 진짜 MCP 전선 · 가림 · 근거 원장 →
+    본문 생성기 → 진짜 HTTP PUT)로 옮긴다. 가짜는 둘뿐이다 — StepForge 조각 답 꼴을 그대로 내는 앱 하나 · ste 의 흘려 쓰는 PUT. 앱은 옛 세대(SSE 로
+    답하는 길 — 1.x 앱이 있으면 1.x, 없으면 2.x 앱에 옛 세대로)라 조각마다 SSE 한 사건이 1 MiB 를 넘는다(GATEWAY_BACKEND_MAX_EVENT_BYTES 가 없으면 첫 조각에서 멈춘다).
+    기본은 3.5 MB(조각 넷). 손으로 — GATEWAY_BIG_UPLOAD_MB=129.7(11-17 과제 전체 STEP 크기) · GATEWAY_BG3_FILES=<실제 파일 경로(콜론으로 여럿)>.
+    큰 판은 걸린 시간 · 이 프로세스의 최대 RSS 증가를 찍고, RSS 가 파일 크기의 절반을 넘게 늘면 붉다(통째로 쥐면 파일 크기만큼 는다)."""
+    import anyio
+    import resource
+    if src.startswith("file:"):
+        path = _M4Path(src[5:])
+        assert path.is_file(), path
+        fname = path.name
+    else:
+        path, fname = tmp_path / "project_full.step", "project_full.step"
+        left = int(float(src) * 1_000_000)
+        with open(path, "wb") as f:                  # 무작위 바이트(가림 · 근거 원장이 건드리면 sha256 이 어긋난다) — 메모리에 다 올리지 않고 쓴다
+            while left > 0:
+                n = min(left, 8 << 20)
+                f.write(os.urandom(n))
+                left -= n
+            f.write(b"END;")
+    size, want = path.stat().st_size, _bg3_sha(path)
+    if _M4_AGENT_PY.exists() and _m4_py_mcp_major(_M4_AGENT_PY) == 1:
+        sf_py = _M4_AGENT_PY
+    else:
+        sf_py = _m4_sys.executable
+        monkeypatch.setattr(gw, "BACKEND_MCP_MODE", "legacy")
+    store = tmp_path / "ste-store"
+    store.mkdir()
+    monkeypatch.setitem(gw.PER_USER_SSO, "ste", {})
+    monkeypatch.setitem(gw.PER_USER_SSO, "step_forge", {"secret": "s"})
+    monkeypatch.setattr(gw, "route", {"download_artifact": ("heax-step_forge", "download_artifact")})
+    monkeypatch.setattr(gw, "_request_user", lambda: "a@x.com")
+    monkeypatch.setattr(gw, "_request_groups", lambda: [])
+    monkeypatch.setattr(gw, "_request_service", lambda: None)
+    monkeypatch.setattr(gw, "_backend_allowed", lambda k, g: True)
+
+    async def aff(email, groups):
+        return ""
+
+    async def user_pat(app_id, email, *, stale=None, notes=None):
+        return "user-tok"
+
+    async def mint(app_id, email):
+        return "ste-tok", None
+
+    async def proof(*a):
+        return {}
+    monkeypatch.setattr(gw, "_portal_affiliation", aff)
+    monkeypatch.setattr(gw, "_user_pat", user_pat)
+    monkeypatch.setattr(gw, "_rest_mint", mint)
+    monkeypatch.setattr(gw, "_proof_headers", proof)
+    with _m4_server(tmp_path, sf_py, _BG3_SF_SRV, str(path), "1000000") as sf_url, \
+            _m4_server(tmp_path, _m4_sys.executable, _BG3_STE_SRV, str(store)) as ste_url:
+        monkeypatch.setitem(gw.REST, "ste", {"base": ste_url[:-len("/mcp")], "per_user": "ste"})
+
+        async def go():
+            b = gw._Backend("heax-step_forge", sf_url, {})
+            monkeypatch.setitem(gw.backends, "heax-step_forge", b)
+            async with anyio.create_task_group() as tg:
+                await tg.start(b.run)
+                try:
+                    assert b.session is not None, f"상주 세션이 서지 않았다: {b._failed!r}"
+                    rss0, t0 = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss, _m4_time.monotonic()
+                    # 실제 파일은 이름을 주지 않는다 — StepForge 가 준 이름(공동은 cavity.step · ref 빈칸)을 그대로 쓰는 길
+                    res = await gw._artifact_to_ste({"project_id": "P1", "kind": "cavity_step" if src.startswith("file:") else "worked_step",
+                                                     **({} if src.startswith("file:") else {"filename": fname})})
+                    return b.mode, res, _m4_time.monotonic() - t0, (resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - rss0) * 1024
+                finally:
+                    b._stop.set()
+        mode, res, took, grew = asyncio.run(go())
+    out = json.loads(res.content[0].text)
+    print(f"\nBG-3 {src}: {size:,} B · 조각 {-(-size // 1_000_000)} · {took:.1f}초 · 최대 RSS 증가 {grew / 1e6:.1f} MB · 세대 {mode}")
+    assert mode == "legacy", "SSE 로 답하는 옛 세대 길을 본다"
+    assert res.is_error is False and out["ok"] is True, out
+    assert out["bytes"] == size and out["sha256"] == want and out["ste_verified"] is True, out
+    stored = [p for p in store.rglob(fname)]
+    assert len(stored) == 1 and _bg3_sha(stored[0]) == want, "ste 디스크의 파일이 원본과 같다"
+    assert not list(store.rglob("*.part")), "조각 파일이 남지 않는다"
+    calls = [json.loads(ln) for ln in open(gw.AUDIT_PATH, encoding="utf-8") if '"download_artifact"' in ln]
+    assert len(calls) == -(-size // 1_000_000) and all(c["ok"] and c["mode"] == "as-user-pat" for c in calls), \
+        "조각마다 그 사람 명의로 한 번씩"
+    if size > 50_000_000:
+        assert grew < size / 2, f"게이트웨이가 파일을 통째로 쥐지 않는다(RSS 증가 {grew:,} B · 파일 {size:,} B)"
 
 
 def test_M4_되돌리기_손잡이_legacy_면_2x_백엔드에도_initialize_로_붙는다(tmp_path, monkeypatch):
@@ -19461,6 +19734,7 @@ def test_M4_health_에_SDK_판과_백엔드마다_붙은_세대가_실린다(mon
     asyncio.run(gw._bearer_gate(None, None)({"type": "http", "path": "/health", "headers": []}, None, send))
     h = json.loads(sent[1]["body"])["mcp"]
     assert h["sdk"].startswith("2.") and h["backend_mode"] == gw.BACKEND_MCP_MODE and h["max_request_body"] == gw.MAX_REQUEST_BODY
+    assert h["max_backend_event"] == gw.BACKEND_MAX_EVENT_BYTES == 128 * 1024 * 1024, "백엔드 답의 SSE 사건 상한(BG-3) — 기본 128 MiB"
     assert h["backend_eras"] == {"docforge": "2026-07-28", "down": None, "ste": "legacy"}
 
 

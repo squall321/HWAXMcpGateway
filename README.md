@@ -841,6 +841,7 @@ SDK 1.x 클라이언트). 백엔드 쪽은 앱이 1.x · 2.x 로 섞여 있어�
 | 백엔드 전송 | `streamablehttp_client(headers, timeout, sse_read_timeout)` + httpx | `_mcp_session`(httpx2.AsyncClient + `streamable_http_client` + ClientSession) + `_mcp_handshake`(세대) |
 | 4xx 상태 | httpx.HTTPStatusError | SDK 가 「Server returned an error response」로 지운다 — 응답 고리가 본 401 · 403 · 429 를 `_HttpStatusSeen` 으로 실어 올린다(HG-03 · HG-26) |
 | 본문 상한 | 없음 | SDK 기본 4 MiB → `GATEWAY_MAX_REQUEST_BODY`(기본 128 MiB — share_conversation 50 MB) |
+| 백엔드 답 SSE 한 사건 | 없음 | SDK 기본 1 MiB(넘으면 그 호출 실패 — 옛 세대 앱의 큰 결과 · StepForge 조각) → `GATEWAY_BACKEND_MAX_EVENT_BYTES`(기본 128 MiB) |
 | Host 검증 | 끔 | 127.0.0.1 이면 SDK 가 켠다 → 늘 끈 설정을 준다 |
 | 비우기(HG-11) | initialize 만 503 | initialize · `server/discover` 만 503 — 새 세대 요청은 세션 손잡이와 상관없이 메서드로 가른다 |
 
@@ -848,6 +849,7 @@ SDK 1.x 클라이언트). 백엔드 쪽은 앱이 1.x · 2.x 로 섞여 있어�
 |---|---|---|
 | `GATEWAY_BACKEND_MCP_MODE` | `auto` | 백엔드에 붙는 세대 — `auto`(discover → 옛 서버면 initialize) · `legacy`(늘 initialize — 1.x 게이트웨이와 같은 꼴, 되돌리기) · `2026-07-28`(묻지 않고 새 세대). 상주 세션이 맞춘 세대를 그 백엔드의 단발 세션이 이어 쓴다 |
 | `GATEWAY_MAX_REQUEST_BODY` | 128 MiB | 받는 MCP 요청 본문 상한(바이트) — 넘으면 413 |
+| `GATEWAY_BACKEND_MAX_EVENT_BYTES` | 128 MiB | 백엔드 답의 SSE 한 사건 상한(바이트) — 옛 세대(initialize)로 붙은 앱은 답을 SSE 로 낸다. SDK 기본 1 MiB 면 StepForge 조각(1 MB → base64 1.33 MB)을 옮기는 `artifact_to_ste_upload` 가 첫 조각에서 멈춘다(HWAXPortal docs/ste-stepforge-1117 BG-3). 새 세대는 JSON 한 덩이라 무관 |
 | `GATEWAY_STATELESS` | 켬 | 옛 세대만 가른다(새 세대는 늘 세션이 없다). `0` 이면 옛 세대 세션 방식 — 세션 수 · 쉬는 시간 상한은 1.x 처럼 두지 않는다 |
 
 `/health` 의 `mcp` — SDK 판 · 위 손잡이 · 백엔드마다 지금 붙은 세대(`legacy` · `2026-07-28` · 상주 세션 없음 `null`). 새 세대 결과에는 SDK 가

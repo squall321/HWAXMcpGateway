@@ -306,6 +306,14 @@ MAX_REQUEST_BODY = int(os.environ.get("GATEWAY_MAX_REQUEST_BODY") or 128 * 1024 
 if MAX_REQUEST_BODY <= 0:
     log.warning("GATEWAY_MAX_REQUEST_BODY=%d 는 따르지 않는다 — 0 이하는 '끔' 이 아니다(SDK 가 거절한다). 기본값 128 MiB 로 돈다", MAX_REQUEST_BODY)
     MAX_REQUEST_BODY = 128 * 1024 * 1024
+# 백엔드 답의 SSE 한 사건 상한(바이트). SDK 2.x 클라이언트는 기본 1 MiB 를 넘는 사건을 SSEError 로 끊는다(SDK 1.x 는 상한이 없었다). 옛 세대
+# (initialize)로 붙은 앱은 답을 SSE 로 내므로 그 앱의 1 MiB 넘는 결과가 모두 실패했다 — StepForge 조각(1 MB → base64 1.33 MB)을 옮기는
+# artifact_to_ste_upload 가 첫 조각에서 멈췄다(HWAXPortal docs/ste-stepforge-1117 BG-3). 새 세대(2026-07-28)는 JSON 한 덩이라 걸리지 않는다.
+# 받는 본문 상한과 같은 128 MiB 로 둔다 — 1.x 의 '상한 없음' 과 거의 같고 메모리는 지킨다.
+BACKEND_MAX_EVENT_BYTES = int(os.environ.get("GATEWAY_BACKEND_MAX_EVENT_BYTES") or 128 * 1024 * 1024)
+if BACKEND_MAX_EVENT_BYTES <= 0:
+    log.warning("GATEWAY_BACKEND_MAX_EVENT_BYTES=%d 는 따르지 않는다 — 0 이하는 '끔' 이 아니다. 기본값 128 MiB 로 돈다", BACKEND_MAX_EVENT_BYTES)
+    BACKEND_MAX_EVENT_BYTES = 128 * 1024 * 1024
 # 죽은 백엔드 재활 주기(초) — 부팅 때 없던 백엔드가 나중에 떠도 재시작 없이 합류.
 REVIVE_INTERVAL_S = int(os.environ.get("GATEWAY_REVIVE_INTERVAL", "60"))
 # 연결 상태 백엔드의 list_tools 확인 타임아웃 — 행 걸린 백엔드가 revive 루프를 막지 않게.
@@ -1290,7 +1298,7 @@ async def _mcp_session(url: str, headers: dict, *, seen: dict | None = None):
     hooks = {"response": [_status_hook(seen)]} if seen is not None else None
     async with httpx2.AsyncClient(headers=headers, event_hooks=hooks,
                                   timeout=httpx2.Timeout(BACKEND_HTTP_TIMEOUT_S, read=BACKEND_READ_TIMEOUT_S)) as hc:
-        async with streamable_http_client(url, http_client=hc) as (read, write):
+        async with streamable_http_client(url, http_client=hc, max_sse_event_size=BACKEND_MAX_EVENT_BYTES) as (read, write):
             async with ClientSession(read, write) as session:
                 yield session
 
@@ -2601,9 +2609,10 @@ _MCP_SDK_VERSION = importlib.metadata.version("mcp")
 
 
 def _mcp_health() -> dict:
-    """/health 의 mcp — SDK 판 · 백엔드 세대 손잡이(GATEWAY_BACKEND_MCP_MODE) · 받는 본문 상한 · 백엔드마다 지금 붙은 세대('legacy' — 옛 initialize
+    """/health 의 mcp — SDK 판 · 백엔드 세대 손잡이(GATEWAY_BACKEND_MCP_MODE) · 받는 본문 상한 · 백엔드 답의 SSE 한 사건 상한 · 백엔드마다 지금 붙은 세대('legacy' — 옛 initialize
     세대(SDK 1.x 앱), '2026-07-28' — 새 세대, None — 상주 세션 없음). 백엔드 키는 같은 응답의 backends 와 같은 것이다(주소 · 토큰은 없다)."""
     return {"sdk": _MCP_SDK_VERSION, "backend_mode": BACKEND_MCP_MODE, "max_request_body": MAX_REQUEST_BODY,
+            "max_backend_event": BACKEND_MAX_EVENT_BYTES,
             "backend_eras": {k: (getattr(b, "mode", None) if getattr(b, "session", None) is not None else None)
                              for k, b in sorted(backends.items())}}
 
@@ -16000,9 +16009,11 @@ def main():
     app = _bearer_gate(star, pat_verifier)
     log.info("starting hwax-mcp-gateway on %s:%d (path /mcp), %d backends", HOST, PORT, len(BACKENDS))
     log.info("MCP 전송 — 새 세대(2026-07-28) · 옛 세대를 한 자리에서(SDK %s) · 옛 세대는 %s(GATEWAY_STATELESS) · 백엔드 세대 %s"
-             "(GATEWAY_BACKEND_MCP_MODE) · 본문 상한 %d 바이트(GATEWAY_MAX_REQUEST_BODY)", _MCP_SDK_VERSION,
+             "(GATEWAY_BACKEND_MCP_MODE) · 본문 상한 %d 바이트(GATEWAY_MAX_REQUEST_BODY) · 백엔드 답 SSE 사건 상한 %d 바이트"
+             "(GATEWAY_BACKEND_MAX_EVENT_BYTES)", _MCP_SDK_VERSION,
              "stateless(세션을 쥐지 않는다 · 비우는 동안 initialize · server/discover 만 503)" if STATELESS_HTTP
-             else "세션 방식(mcp-session-id · 비우는 동안 세션 머리 없는 옛 세대 POST · server/discover 는 503)", BACKEND_MCP_MODE, MAX_REQUEST_BODY)
+             else "세션 방식(mcp-session-id · 비우는 동안 세션 머리 없는 옛 세대 POST · server/discover 는 503)", BACKEND_MCP_MODE, MAX_REQUEST_BODY,
+             BACKEND_MAX_EVENT_BYTES)
     log.info("%s", _limits_line())
     log.info("%s", _fig_line())
     log.info("%s", _res_line())

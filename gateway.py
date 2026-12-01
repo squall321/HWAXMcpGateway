@@ -11445,6 +11445,128 @@ async def _rt_fold_orphan(run_id: str, step: str, res) -> str:
     return (f"막 시작한 심의({job_id})는 " if job_id else "막 시작한 심의는 ") + done
 
 
+# ── 분석 루틴 RA 초안의 그림(HWAXPortal docs/report-figures RF-44 · 사용자 결정 12-01 — RF-13 의 미룸을 뒤집음) ─────────────────────────────
+# 루틴 원장은 결과 글만 두지만 그림 보관이 덧붙인 '그림 저장 —' 줄은 남는다. 포털이 보고서를 렌더할 때 그 ref 를 단계 · 도구와 함께 저장본의
+# ra.figures 로 준다. 여기서 그 가운데 **부른 사람(실행의 주인 — 포털이 실행을 주인에게만 돌려준다)의 그림만** 포털 /agent/figures/upload 로 그
+# 사람 명의로 올려 file_id 를 받고, 초안을 만드는 같은 create_report_draft 호출의 extra_blocks 에 그림 칸으로 싣는다 — 에이전트 서버 /보고서 와 같은
+# 꼴이다(먼저 올리고 쓰기는 한 번 — RF-1, 새 보고서라 보고서마다 한 줄 · 판 번호(RF-41 · RF-42)가 걸릴 자리가 없다). 결과 블록 끝에 그림마다 한
+# 줄(올린 것은 [그림 N — 단계 · 도구], 못 올린 것은 까닭)을 남기고 답에 셈(ra_figures)을 싣는다. 형식 · 크기는 첨부 그림과 같은 래스터 · 8 MB 까지.
+# 끄기 GATEWAY_ROUTINE_REPORT_FIGS=0 — 종전처럼 글만(기본 켬 — 에이전트 서버 첨부 그림 REPORT_FIG_ATTACHMENTS 와 같은 판단).
+ROUTINE_FIGS_ON = os.environ.get("GATEWAY_ROUTINE_REPORT_FIGS", "1").strip() != "0"
+ROUTINE_FIGS_MAX = 40                  # 한 보고서의 그림 칸 — 에이전트 서버 report_figures.FIGURES_MAX 와 같다(RA 한 쪽 블록 상한 200 에 템플릿 칸을 두고)
+_RT_FIG_BYTES_MAX = 8 * 1024 * 1024    # 한 장 — 에이전트 서버 첨부 그림(vision.MAX_BYTES 기본)과 같은 8 MB(GATEWAY_FIG_MAX_BYTES 를 키운 박스에서도)
+_RT_FIG_RASTER = frozenset(("image/png", "image/jpeg", "image/gif", "image/webp"))
+# 그림 하나만의 문제인 포털 답(꼴 · 크기 · 해시 · RA 가 그 파일만 거절) — 그 밖(자격 · 연결 · RA 오류)은 남은 그림도 같으니 더 부르지 않는다(에이전트 서버
+# report_figures._PER_FIGURE 와 같은 넷 + 둘)
+_RT_FIG_PER_FIGURE = frozenset({"too_large", "unsupported_media_type", "sha256_mismatch", "empty_file", "bad_meta", "ra_rejected"})
+_RT_FIG_GONE = "그림이 없다 — 보관 기한(7일)이 지났거나 이 실행의 주인 그림이 아니다"
+
+
+async def _rt_fig_upload(base: str, auth: str, meta: dict, ref: str, raw: bytes, caption: str) -> tuple[str | None, str, bool]:
+    """포털 /agent/figures/upload 에 한 장 — (file_id, '', False) 또는 (None, 까닭, 남은 그림도 멈출까). 꼴은 figure_to_report(_fig_report)와 같은
+    multipart(meta JSON · file)이고 호출자 PAT 를 그대로 넘긴다."""
+    filename = _fig_filename(meta, ref)
+    body = {"caption": caption, "tool": meta["tool"], "mime": meta["mime"], "sha256": meta["sha256"], "filename": filename, "ref": ref}
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(PORTAL_SAVE_TIMEOUT_S, connect=8.0)) as cli:
+            r = await cli.post(f"{base}/agent/figures/upload", headers={"Authorization": auth},
+                               files={"meta": (None, json.dumps(body, ensure_ascii=False).encode("utf-8"), "application/json"),
+                                      "file": (filename, raw, meta["mime"])})
+    except httpx.HTTPError as exc:
+        return None, f"포털에 닿지 못했다({type(exc).__name__})", True
+    try:
+        data = r.json() if "json" in r.headers.get("content-type", "") else None
+    except ValueError:
+        data = None
+    if r.status_code == 200 and isinstance(data, dict) and data.get("ok") and data.get("file_id"):
+        return str(data["file_id"]), "", False
+    if r.status_code == 404 and not (isinstance(data, dict) and data.get("error")):
+        return None, "포털에 그림 올리기 창구(/agent/figures/upload)가 없다 — 포털이 이 게이트웨이보다 낡았다", True
+    detail = data.get("detail") if isinstance(data, dict) else None
+    if isinstance(detail, dict):                  # 포털 AuthError 의 code 꼴 — {"detail": {"code", "message"}}
+        detail = detail.get("message")
+    why = _clip(str(detail or "포털이 받지 않았다").strip().rstrip("."), 200)
+    return None, f"{why}(HTTP {r.status_code})", not (isinstance(data, dict) and data.get("error") in _RT_FIG_PER_FIGURE)
+
+
+async def _rt_figures(figs) -> dict:
+    """저장본의 ra.figures → {blocks: 그림 칸들, lines: 결과 블록 끝에 남길 줄들, ok: [(번호, 칸 id, ref)], failed: [{ref, reason}], found}.
+    실패해도 예외를 올리지 않는다 — 그림마다 까닭이 남고 초안은 글대로 만든다. 같은 호출이 낸 svg 와 래스터 짝(StepForge png+svg_live)의 svg 는 셈에
+    넣지 않는다(래스터 쪽이 같은 그림이다 — 에이전트 서버 report_figures 의 짝 PNG 와 같은 판단)."""
+    owner, auth, base = _request_user(), _caller_bearer(), _portal_api_base()
+    stop = ("사람 PAT 로만 올린다 — 서비스 자격으로는 그림을 올리지 않는다" if not (owner and auth)
+            else "포털 주소가 없다(gateway_config.json portal.api_base)" if not base else "")
+    entries, seen = [], set()
+    for f in figs if isinstance(figs, list) else []:
+        ref = str(f.get("ref") or "") if isinstance(f, dict) else ""
+        if _FIG_REF_RE.fullmatch(ref) and ref not in seen:
+            seen.add(ref)
+            entries.append((ref, f))
+    metas = {ref: await _fig_thread(_fig_load, ref) for ref, _f in entries} if not stop else {}
+    raster_calls = {f.get("call_id") for ref, f in entries
+                    if (metas.get(ref) or {}).get("owner") == owner and (metas.get(ref) or {}).get("mime") in _RT_FIG_RASTER}
+    res: dict = {"blocks": [], "lines": [], "ok": [], "failed": [], "found": 0}
+    by_sha: dict[str, str] = {}
+    for ref, f in entries:
+        where = " · ".join(x for x in (str(f.get("title") or f.get("step") or "")[:80],
+                                        str(f.get("tool") or "").split(":", 1)[-1][:80]) if x)
+        meta = metas.get(ref)
+        mine = meta is not None and meta["owner"] == owner
+        if mine and meta["mime"] == "image/svg+xml" and f.get("call_id") in raster_calls:
+            continue                                # 짝의 svg — 같은 호출의 래스터가 같은 그림이다
+        res["found"] += 1
+        why = (stop or ("" if mine else _RT_FIG_GONE)
+               or ("SVG 는 보고서 그림으로 넣지 않는다(래스터 png · jpeg · gif · webp 만)" if meta["mime"] not in _RT_FIG_RASTER else "")
+               or (f"{_fig_size(_RT_FIG_BYTES_MAX)} 를 넘는다" if meta["bytes"] > _RT_FIG_BYTES_MAX else "")
+               or (f"보고서 하나에 그림은 {ROUTINE_FIGS_MAX}장까지 싣는다 — 나머지는 figure_get 으로 받는다"
+                   if len(res["ok"]) >= ROUTINE_FIGS_MAX else ""))
+        if not why and meta["sha256"] in by_sha:   # ref 가 달라도 같은 바이트(다른 도구가 같은 그림을 냈다) — 칸 하나 · 같은 표지
+            res["found"] -= 1
+            res["lines"].append(by_sha[meta["sha256"]])
+            continue
+        if not why:
+            try:
+                raw = await _fig_bytes(meta)
+            except _FigError:
+                raw, why = None, _RT_FIG_GONE
+        if not why:
+            n = len(res["ok"]) + 1
+            cap = f"그림 {n} — {where}" if where else f"그림 {n}"      # where 는 160자 남짓 — 캡션 상한(500) 안
+            fid, why, fatal = await _rt_fig_upload(base, auth, meta, ref, raw, cap)
+            if fid is None:
+                stop = why if fatal else stop
+            else:
+                bid = f"fig_{meta['sha256'][:16]}"
+                res["blocks"].append({"id": bid, "type": "image", "props": {"max_count": 1},
+                                      "content": {"files": [{"file_id": fid, "caption": cap,
+                                                             "alt": (f"{where} 도구 그림" if where else "도구 그림")[:200]}]}})
+                res["ok"].append((n, bid, ref))
+                by_sha[meta["sha256"]] = f"[그림 {n} — {where}]" if where else f"[그림 {n}]"
+                res["lines"].append(by_sha[meta["sha256"]])
+                continue
+        res["failed"].append({"ref": ref, "reason": why})
+        res["lines"].append(f"[그림 — 올리지 못함: {why} · {where}]" if where else f"[그림 — 올리지 못함: {why}]")
+    return res
+
+
+def _rt_fig_items(lines: list[str]) -> list[str]:
+    """결과 블록 끝에 더할 항목 — 머리 한 줄 + 그림 줄들을 RA 항목 상한(포털 RA_ITEM_MAX 1,900자) 안으로 나눈다."""
+    out, buf = [], "루틴 단계가 받은 그림(보고서 끝의 그림 칸)"
+    for ln in lines:
+        if len(buf) + 1 + len(ln) > 1900:
+            out.append(buf)
+            buf = ln[:1900]
+        else:
+            buf = f"{buf}\n{ln}"
+    return out + [buf]
+
+
+def _rt_fig_summary(res: dict) -> dict:
+    """답 · 화면에 싣는 셈 — 에이전트 서버 report_figures.Figures.summary 와 같은 꼴."""
+    return {"found": res["found"], "attached": len(res["ok"]), "failed": len(res["failed"]),
+            "reasons": list(dict.fromkeys(f["reason"] for f in res["failed"]))[:5], "failed_refs": [f["ref"] for f in res["failed"]][:20]}
+
+
 async def _routine_report(a: dict) -> types.CallToolResult:
     run_id = str(a.get("run_id") or "").strip()
     if not run_id:
@@ -11468,20 +11590,44 @@ async def _routine_report(a: dict) -> types.CallToolResult:
                     "ra_note": "이 실행의 Report Archive 초안은 이미 있다 — 다시 만들지 않고 그 id 를 돌려준다"})
     elif mode == "auto" or (mode == "ask" and a.get("upload") is True):
         exposed = _rt_exposed(ROUTINE_RA_BACKEND, "create_report_draft")
-        rid, err = None, None
+        rid, err, figs = None, None, None
         if exposed is None:
             err = "이 박스 게이트웨이에 Report Archive 가 없다"
         else:
+            blocks = ra.get("blocks") or {}
+            if ROUTINE_FIGS_ON and ra.get("figures"):
+                # 단계가 받은 그림(RF-44) — 먼저 올리고 같은 만들기 호출에 칸으로 싣는다. 결과 블록 끝에 그림마다 한 줄
+                figs = await _rt_figures(ra["figures"])
+                if figs["lines"]:
+                    blocks = {**blocks, "results": [*(blocks.get("results") or []), *_rt_fig_items(figs["lines"])]}
             tok = _ROUTINE_CORR.set(f"routine:{run_id}:report"[:120])
             try:
                 res = await _call_tool_body(exposed, {**_ra_format_args("deliberation"),
                                                       "title": ra.get("title") or "분석 루틴 보고서",
-                                                      "blocks": ra.get("blocks") or {}, "tags": ra.get("tags") or []})
+                                                      "blocks": blocks,
+                                                      **({"extra_blocks": figs["blocks"]} if figs and figs["blocks"] else {}),
+                                                      "tags": ra.get("tags") or []})
             finally:
                 _ROUTINE_CORR.reset(tok)
             rid = None if getattr(res, "is_error", False) else _rt_report_id(res)
             if rid is None:
                 err = _clip(_envelope_reason(res) or _rt_text(res) or "보고서 id 가 없다", 500)
+            if figs is not None:
+                # 저장되지 않았으면 올린 그림도 보고서에 없다. RA 가 우리 칸을 경고로 버렸으면(경고 글에 칸 id) 그 그림은 못 들어감이다(RF-7 의 이쪽)
+                try:
+                    warns = [str(w) for w in (json.loads(_rt_text(res) or "{}").get("warnings") or [])] if rid else []
+                except (ValueError, AttributeError):
+                    warns = []
+                for n, bid, ref in list(figs["ok"]):
+                    hit = next((w for w in warns if bid in w), None)
+                    if rid is None or hit is not None:
+                        figs["ok"].remove((n, bid, ref))
+                        figs["failed"].append({"ref": ref, "reason": "보고서가 저장되지 않았다" if rid is None
+                                               else f"Report Archive 가 그림 {n} 의 칸을 받지 않았다({_clip(hit, 200)})"})
+                out["ra_figures"] = _rt_fig_summary(figs)
+                if figs["failed"]:
+                    out["warnings"] = [*out["warnings"], f"그림 {figs['found']}장 중 {len(figs['failed'])}장은 RA 초안에 싣지 못했다"
+                                                         f" — 예: {figs['failed'][0]['reason']}"]
         await _routine_portal("POST", f"/runs/{qr}/ra", body={"report_id": rid} if rid else {"error": err})
         out.update({"ra_report_id": rid} if rid else {"ra_error": err})
     elif mode == "ask":

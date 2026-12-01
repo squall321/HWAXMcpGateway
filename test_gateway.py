@@ -20573,3 +20573,155 @@ def test_M4X_비우는_동안_새_events_stream_은_503_이고_열린_스트림�
     assert frames[0]["method"] == "notifications/events/active" and frames[-1]["result"]["_meta"]["io.modelcontextprotocol/subscriptionId"] == 7
     assert took < 5, f"재기동(비우기)을 보면 곧바로 끝 결과로 닫는다 — {took:.1f}초"
     assert again.status_code == 503 and again.headers.get("retry-after") == "1", "비우는 동안 새 스트림은 받지 않는다(다시 잇기는 새 프로세스에)"
+
+
+# ── 분석 루틴 RA 초안의 그림(HWAXPortal docs/report-figures RF-44) ──────────────────────────────────────────────────────────────
+# RF-13 은 루틴 RA 초안이 그림 길을 타지 않는다고 남겼다. 사용자 결정(12-01) 「짓는다」 — 포털이 저장본의 ra.figures(원장 결과 끝 '그림 저장 —' 줄의
+# ref · 단계 · 도구)를 주면, 부른 사람(실행의 주인)의 그림만 포털 /agent/figures/upload 로 그 사람 명의로 올려 같은 만들기 호출의 extra_blocks 에 싣는다.
+_RT_REAL_CLIENT = httpx.AsyncClient      # 한 시험에서 가짜 포털을 여러 번 세울 때 — 앞에서 바꿔 끼운 것을 다시 감싸지 않게
+
+
+def _rt_fig_portal(monkeypatch, responder):
+    sent = []
+
+    def handler(req):
+        sent.append(req)
+        return responder(req)
+    monkeypatch.setattr(gw.httpx, "AsyncClient", lambda **kw: _RT_REAL_CLIENT(transport=httpx.MockTransport(handler), **kw))
+    monkeypatch.setattr(gw, "PORTAL", {"api_base": "http://portal.test"})
+    monkeypatch.setattr(gw, "GW_TOKEN", "gw-secret")
+    return sent
+
+
+def _rt_fig_kit(monkeypatch, figures, *, mode="auto", ra_out='{"report_id": 58, "warnings": []}', is_error=False, responder=None,
+                auth="Bearer pat-a"):
+    rendered = {"report_md": "# 보고서", "warnings": ["w"],
+                "ra": {"upload": mode, "title": "t", "blocks": {"results": ["VOC\n요약"]}, "tags": ["분석 루틴"], "figures": figures}}
+    seen, inner = _rt_kit(monkeypatch, result_text=ra_out, is_error=is_error, extra={("POST", "/runs/r1/report"): rendered})
+    sent = _rt_fig_portal(monkeypatch, responder or (lambda req: httpx.Response(200, json={"ok": True, "file_id": f"f{len(sent)}"})))
+    _set_request_headers(monkeypatch, {gw.USER_HEADER: "a@corp.com", "authorization": auth})
+    return seen, inner, sent
+
+
+def _rt_fig(ref, call="geo.c1", title="형상", tool="heax-step_forge:section_view"):
+    return {"ref": ref, "step": "geo", "title": title, "tool": tool, "call_id": call}
+
+
+def test_루틴_RA_초안은_주인의_그림만_올려_같은_만들기_호출에_그림_칸으로_싣는다(monkeypatch):
+    own = _fig_stored(raw=_PNG, tool="section_view")
+    pair = _fig_stored(raw=_SVG, tool="section_view")
+    theirs = _fig_stored(owner="b@corp.com", raw=_PNG2)
+    gone = "fig_" + "z" * 22
+    figs = [_rt_fig(own), _rt_fig(pair), _rt_fig(theirs, call="geo.c2", tool="heax-step_forge:render_3d"), _rt_fig(gone, call="geo.c3")]
+    seen, inner, sent = _rt_fig_kit(monkeypatch, figs)
+    out = json.loads(_rt_run("routine_report_submit", {"run_id": "r1"})[1])
+    (req,) = sent
+    assert str(req.url) == "http://portal.test/agent/figures/upload" and req.headers["authorization"] == "Bearer pat-a"
+    parts = _multipart(req)
+    assert json.loads(parts["meta"][2]) == {"caption": "그림 1 — 형상 · section_view", "tool": "section_view", "mime": "image/png",
+                                            "sha256": hashlib.sha256(_PNG).hexdigest(), "filename": f"section_view-{own}.png", "ref": own}
+    assert parts["file"][2] == _PNG, "남의 그림 · 없는 그림은 포털에 보내지 않는다 — 짝의 svg 도"
+    [(exposed, args, _corr)] = inner
+    assert exposed == "create_report_draft" and list(args) == ["template_id", "template_version", "title", "blocks", "extra_blocks", "tags"]
+    assert args["extra_blocks"] == [{"id": f"fig_{hashlib.sha256(_PNG).hexdigest()[:16]}", "type": "image", "props": {"max_count": 1},
+                                     "content": {"files": [{"file_id": "f1", "caption": "그림 1 — 형상 · section_view",
+                                                            "alt": "형상 · section_view 도구 그림"}]}}]
+    assert args["blocks"]["results"][0] == "VOC\n요약", "포털이 렌더한 블록은 그대로 — 끝에 그림 줄 항목 하나"
+    assert args["blocks"]["results"][1] == ("루틴 단계가 받은 그림(보고서 끝의 그림 칸)\n[그림 1 — 형상 · section_view]\n"
+                                            f"[그림 — 올리지 못함: {gw._RT_FIG_GONE} · 형상 · render_3d]\n"
+                                            f"[그림 — 올리지 못함: {gw._RT_FIG_GONE} · 형상 · section_view]")
+    assert out["ra_report_id"] == "58" and out["ra_figures"] == {"found": 3, "attached": 1, "failed": 2, "reasons": [gw._RT_FIG_GONE],
+                                                                  "failed_refs": [theirs, gone]}
+    assert out["warnings"] == ["w", f"그림 3장 중 2장은 RA 초안에 싣지 못했다 — 예: {gw._RT_FIG_GONE}"]
+
+
+def test_루틴_그림을_끄거나_그림이_없으면_만들기_호출이_종전과_같다(monkeypatch):
+    own = _fig_stored()
+    _seen, base, _sent = _rt_fig_kit(monkeypatch, [])
+    want = json.loads(_rt_run("routine_report_submit", {"run_id": "r1"})[1])
+    _seen, inner, sent = _rt_fig_kit(monkeypatch, [_rt_fig(own)])
+    monkeypatch.setattr(gw, "ROUTINE_FIGS_ON", False)
+    got = json.loads(_rt_run("routine_report_submit", {"run_id": "r1"})[1])
+    assert sent == [] and inner[0][1] == base[0][1] and got == want and "ra_figures" not in got
+    assert "extra_blocks" not in base[0][1] and base[0][1]["blocks"] == {"results": ["VOC\n요약"]}
+
+
+def test_루틴_그림은_사람_PAT_로만_올리고_공유_비밀이면_까닭만_남긴다(monkeypatch):
+    own = _fig_stored()
+    _seen, inner, sent = _rt_fig_kit(monkeypatch, [_rt_fig(own)], auth="Bearer gw-secret")
+    out = json.loads(_rt_run("routine_report_submit", {"run_id": "r1"})[1])
+    assert sent == [] and "extra_blocks" not in inner[0][1]
+    assert out["ra_figures"]["failed"] == 1 and "사람 PAT 로만" in out["ra_figures"]["reasons"][0]
+    assert "사람 PAT 로만" in inner[0][1]["blocks"]["results"][-1]
+
+
+def test_루틴_그림_하나의_거절은_다음_그림을_막지_않고_자격_연결은_남은_그림을_멈춘다(monkeypatch):
+    a, b = _fig_stored(raw=_PNG), _fig_stored(raw=_PNG2, tool="get_view")
+
+    def one_bad(req):
+        if json.loads(_multipart(req)["meta"][2])["ref"] == a:
+            return httpx.Response(415, json={"ok": False, "error": "unsupported_media_type", "detail": "꼴을 받지 않습니다."})
+        return httpx.Response(200, json={"ok": True, "file_id": "f9"})
+    _seen, inner, sent = _rt_fig_kit(monkeypatch, [_rt_fig(a), _rt_fig(b, call="geo.c2")], responder=one_bad)
+    out = json.loads(_rt_run("routine_report_submit", {"run_id": "r1"})[1])
+    assert len(sent) == 2 and [x["content"]["files"][0]["file_id"] for x in inner[0][1]["extra_blocks"]] == ["f9"]
+    assert out["ra_figures"]["reasons"] == ["꼴을 받지 않습니다(HTTP 415)"] and "[그림 1 — 형상 · section_view]" in inner[0][1]["blocks"]["results"][-1]
+    _seen, inner, sent = _rt_fig_kit(monkeypatch, [_rt_fig(a), _rt_fig(b, call="geo.c2")],
+                                     responder=lambda req: httpx.Response(503, json={"ok": False, "error": "ra_error", "detail": "RA 불통"}))
+    out = json.loads(_rt_run("routine_report_submit", {"run_id": "r1"})[1])
+    assert len(sent) == 1, "자격 · 연결 · RA 오류는 남은 그림도 같다 — 더 부르지 않는다"
+    assert out["ra_figures"]["failed"] == 2 and out["ra_figures"]["reasons"] == ["RA 불통(HTTP 503)"]
+    _seen, inner, sent = _rt_fig_kit(monkeypatch, [_rt_fig(a)], responder=lambda req: httpx.Response(404, json={"detail": "Not Found"}))
+    out = json.loads(_rt_run("routine_report_submit", {"run_id": "r1"})[1])
+    assert "포털이 이 게이트웨이보다 낡았다" in out["ra_figures"]["reasons"][0]
+
+
+def test_루틴_그림_칸을_RA_가_버리거나_보고서가_저장되지_않으면_못_들어감(monkeypatch):
+    a = _fig_stored()
+    bid = f"fig_{hashlib.sha256(_PNG).hexdigest()[:16]}"
+    _rt_fig_kit(monkeypatch, [_rt_fig(a)], ra_out=json.dumps({"report_id": 58, "warnings": [f"extra block '{bid}'(image): 건너뜀"]}))
+    out = json.loads(_rt_run("routine_report_submit", {"run_id": "r1"})[1])
+    assert out["ra_report_id"] == "58" and out["ra_figures"]["attached"] == 0 and bid in out["ra_figures"]["reasons"][0]
+    _rt_fig_kit(monkeypatch, [_rt_fig(a)], ra_out="RA 토큰을 등록하세요", is_error=True)
+    out = json.loads(_rt_run("routine_report_submit", {"run_id": "r1"})[1])
+    assert "ra_error" in out and out["ra_figures"]["reasons"] == ["보고서가 저장되지 않았다"]
+
+
+def test_루틴_그림_같은_바이트는_칸_하나_SVG_만이면_까닭_크기_장수_상한(monkeypatch):
+    a, a2 = _fig_stored(raw=_PNG), _fig_stored(raw=_PNG, tool="get_view")
+    svg = _fig_stored(raw=_SVG, tool="section_svg")
+    _seen, inner, sent = _rt_fig_kit(monkeypatch, [_rt_fig(a), _rt_fig(a2, call="geo.c2"), _rt_fig(svg, call="geo.c3")])
+    out = json.loads(_rt_run("routine_report_submit", {"run_id": "r1"})[1])
+    assert len(sent) == 1 and len(inner[0][1]["extra_blocks"]) == 1
+    lines = inner[0][1]["blocks"]["results"][-1].split("\n")[1:]
+    assert lines[0] == lines[1] == "[그림 1 — 형상 · section_view]" and lines[2].startswith("[그림 — 올리지 못함: SVG 는 보고서 그림으로")
+    assert (out["ra_figures"]["found"], out["ra_figures"]["attached"], out["ra_figures"]["failed"]) == (2, 1, 1)
+    b = _fig_stored(raw=_PNG2, tool="get_view")
+    monkeypatch.setattr(gw, "ROUTINE_FIGS_MAX", 1)
+    _seen, inner, sent = _rt_fig_kit(monkeypatch, [_rt_fig(a), _rt_fig(b, call="geo.c2")])
+    out = json.loads(_rt_run("routine_report_submit", {"run_id": "r1"})[1])
+    assert len(sent) == 1 and "1장까지" in out["ra_figures"]["reasons"][0]
+    monkeypatch.setattr(gw, "_RT_FIG_BYTES_MAX", 10)
+    _seen, inner, sent = _rt_fig_kit(monkeypatch, [_rt_fig(a)])
+    out = json.loads(_rt_run("routine_report_submit", {"run_id": "r1"})[1])
+    assert sent == [] and "를 넘는다" in out["ra_figures"]["reasons"][0]
+
+
+def test_루틴_그림_ask_의_나중_올리기도_같은_그림을_싣고_이미_있으면_안_올린다(monkeypatch):
+    a = _fig_stored()
+    _seen, inner, sent = _rt_fig_kit(monkeypatch, [_rt_fig(a)], mode="ask")
+    out = json.loads(_rt_run("routine_report_submit", {"run_id": "r1"})[1])
+    assert sent == [] and inner == [] and "ra_figures" not in out, "묻기 루틴은 upload=true 전까지 올리지 않는다"
+    out = json.loads(_rt_run("routine_report_submit", {"run_id": "r1", "upload": True})[1])
+    assert len(sent) == 1 and inner[0][1]["extra_blocks"] and out["ra_figures"]["attached"] == 1
+    rendered = {"report_md": "x", "ra_report_id": "58", "ra": {"upload": "auto", "title": "t", "blocks": {}, "tags": [], "figures": [_rt_fig(a)]}}
+    _seen, inner = _rt_kit(monkeypatch, extra={("POST", "/runs/r1/report"): rendered})
+    sent = _rt_fig_portal(monkeypatch, lambda req: httpx.Response(200, json={"ok": True, "file_id": "f1"}))
+    _set_request_headers(monkeypatch, {gw.USER_HEADER: "a@corp.com", "authorization": "Bearer pat-a"})
+    out = json.loads(_rt_run("routine_report_submit", {"run_id": "r1"})[1])
+    assert sent == [] and inner == [] and "ra_figures" not in out, "이미 만든 초안이면 그림도 다시 올리지 않는다"
+
+
+def test_루틴_그림_스위치는_기본_켬이다():
+    src = open(gw.__file__, encoding="utf-8").read()
+    assert 'ROUTINE_FIGS_ON = os.environ.get("GATEWAY_ROUTINE_REPORT_FIGS", "1").strip() != "0"' in src and gw.ROUTINE_FIGS_ON is True

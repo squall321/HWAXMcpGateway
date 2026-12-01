@@ -600,6 +600,7 @@ svg 만). 감사 줄에는 그 결과의 `images` · `image_bytes` 가 붙는다
 | `GATEWAY_FIG_OWNER_MAX_COUNT` | 5000 | 사람당 장 수 — 넘으면 그 사람의 오래된 것부터 |
 | `GATEWAY_FIG_TICKET_TTL_S` | 3600 | 받기 표의 수명 |
 | `GATEWAY_FIG_SWEEP_S` | 3600 | 청소 주기(기동 때 한 번 디스크에서 표를 짓는다). 상한은 쓸 때마다 지킨다 |
+| `GATEWAY_ROUTINE_REPORT_FIGS` | 켬 | 분석 루틴 RA 초안(`routine_report_submit`)에 단계가 받은 그림을 싣는다(HWAXPortal docs/report-figures RF-44) — 포털이 준 `ra.figures` 가운데 부른 사람의 래스터 그림(8 MB · 40장까지)만 포털 `/agent/figures/upload` 로 그 사람 명의로 올려 같은 만들기 호출의 `extra_blocks` 에 싣고, 결과 블록 끝에 그림마다 한 줄 · 답에 `ra_figures` 셈. `0` 이면 종전처럼 글만 |
 
 ## 결과 손잡이 — 큰 도구 결과를 머리 + 손잡이로(선택, 기본 꺼짐 — HWAXPortal docs/token-saving offload-v2 §3-2 B · TS-3 · TS-6)
 

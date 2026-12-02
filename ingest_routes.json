@@ -24,19 +24,19 @@
   "dynaforge-report-intake": {
    "site": "dyna-forge",
    "app": "heax-kooremapper_mcp",
-   "label": "해석 리포트 하나 한 번에 반입(세션 만들기 · 지정 + K파일 + 리포트 + scenario) — 압축 512 MB · 풀어 2,048 MB, 묶음 적재 없음(같은 리포트를 다시 올리면 하나 더 생긴다)",
+   "label": "해석 리포트 하나 한 번에 반입(세션 만들기 · 지정 + K파일 + 리포트 + scenario) — 압축 512 MB · 풀어 2,048 MB. 한 호출에 리포트 하나 — 묶음은 캠페인 적재로(DF-01): 런 목록을 먼저 올리고 런마다 campaign_id · run_key 를 붙이면 같은 내용은 건너뛴다(캠페인 없이 다시 올리면 하나 더 생긴다)",
    "method": "POST",
    "path": "/apps/kooremapper_api/api/v1/reports/intake",
    "portal_gate": false,
    "token": "app_token",
    "token_hint": "kr_",
-   "token_note": "그 DynaForge 인스턴스가 낸 kr_ PAT 를 Authorization: Bearer 로 — 포털 토큰은 받지 않는다(dev 에서 받은 kr_ 는 운영에서 401). 401 의 detail 로 가린다: '인증 토큰이 필요합니다.' = 머리가 API 에 안 닿음 · '…취소·만료되었습니다.' = 이 서버가 낸 kr_ 아님 · detail 없는 401 = 앞에서 막힘",
+   "token_note": "그 DynaForge 인스턴스가 낸 kr_ PAT 를 Authorization: Bearer 로 — 포털 토큰은 받지 않는다(dev 에서 받은 kr_ 는 운영에서 401). 401 의 detail 로 가린다: '인증 토큰이 필요합니다.' = 머리가 API 에 안 닿음 · '…취소·만료되었습니다.' = 이 서버가 낸 kr_ 아님 · detail 없는 401 = 앞에서 막힘. 분당 한도를 켠 박스는 올리기 길 전체가 토큰 하나에 나눠 쓴다(넘으면 429 · Retry-After)",
    "content_type": "multipart/form-data",
-   "fields": "file(리포트 HTML(.gz) 또는 묶음 .zip · .tar(.gz)) · kfile? · scenario? · session_id? · session_name? · kind? · label? · project? · dev_rev? · variation? · doe? · focus?",
+   "fields": "file(리포트 HTML(.gz) 또는 묶음 .zip · .tar(.gz)) · kfile? · scenario? · session_id? · session_name? · kind? · label? · project? · dev_rev? · variation? · doe? · focus? · campaign_id? · run_key?(캠페인 묶음 — 만들기 POST /apps/kooremapper_api/api/v1/campaigns · 런 목록 POST …/campaigns/{campaign_id}/runs · 받음 · 건너뜀 · 거절 상태 GET …/campaigns/{campaign_id}/ingest-status 또는 MCP campaign_ingest_status)",
    "max_file_bytes": 536870912,
    "max_bytes": 536870912,
-   "source": "DynaForge system_capabilities.intake(코드 c37bd03 — modules/system/routes.py) · reports/intake 라우트",
-   "declared_by": "DynaForge(kooremapper-4a) · 2026-11-17 결정 D4 공식 답"
+   "source": "DynaForge system_capabilities.intake(코드 c37bd03 · 캠페인 묶음 batch · campaign 칸 6c179266 — modules/system/routes.py) · reports/intake 라우트",
+   "declared_by": "DynaForge(kooremapper-4a) · 2026-11-17 결정 D4 공식 답 · 11-20 DF-01 캠페인 묶음 적재"
   }
  }
 }

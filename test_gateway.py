@@ -15258,6 +15258,10 @@ def test_GW01_추적_선언은_주소가_없고_앱의_공식_답이_오기_전�
         body = src.read_text(encoding="utf-8")
         assert '"path": "/api/v1/reports/intake"' in body and dyn["path"].endswith("/api/v1/reports/intake"), "DynaForge 의 선언과 경로가 다르다"
         assert '"portal_auth_required": False' in body and dyn["portal_gate"] is False and dyn["token"] == "app_token"
+        # 11-20 DF-01 — 앱이 캠페인 묶음 적재를 밝히면(batch · form_fields) 카탈로그가 '묶음 없음' 이라 말하지 않고 두 칸을 싣는다(12-02 낡은 안내 고침)
+        if '"batch": True' in body:
+            assert "묶음 적재 없음" not in dyn["label"] and "campaign_id" in dyn["fields"] and "run_key" in dyn["fields"], "DynaForge 묶음 적재 선언과 다르다"
+            assert '"status": "/api/v1/campaigns/{campaign_id}/ingest-status"' in body and "/ingest-status" in dyn["fields"]
     (tid, tpl), = data["_template"].items()
     assert "check_base" not in tpl, "점검 주소는 박스 덧씌우기에만"
     got, why = gw._ingest_route_parse("x-intake", {**tpl, "site": "app-x", "app": "heax-x"})

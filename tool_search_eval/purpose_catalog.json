@@ -842,6 +842,12 @@
   "verify_answer"
  ],
  "expected_missing": {
+  "heax-step_forge": {
+   "why": "StepForge main de5a9ce1(12-02, D-714)의 새 읽기 도구 — 이 이름표는 11-27 판이라 없다(dev 게이트웨이는 12-02 재배포 뒤 이미 본다)",
+   "tools": [
+    "section_compare"
+   ]
+  },
   "reportarchive": {
    "why": "RA v0.190 의 지식 연계 도구(R2 ⑤) — dev 의 RA 판이 그보다 낡았다(origin/main b2f57911 에 있다)",
    "tools": [

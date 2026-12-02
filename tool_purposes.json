@@ -427,6 +427,8 @@
         {"backend": "heax-step_forge", "tool": "section_atlas", "why": "파싱 뒤 미리 그려 둔 단면 지도를 찾는다"},
         {"backend": "heax-step_forge", "tool": "section_view", "why": "한 평면 단면 그림을 낸다"},
         {"backend": "heax-step_forge", "tool": "section_pair_view", "why": "두 개정을 같은 자리에서 자른 짝 단면 한 장(그림 · 측정 파일을 남긴다)"},
+        {"backend": "heax-step_forge", "tool": "find_parts", "why": "견줄 부품을 이름 · 역할로 찾는다(q — 뜻으로 찾기) — 줄의 path 를 section_compare 의 part 로 그대로 넘긴다"},
+        {"backend": "heax-step_forge", "tool": "section_compare", "why": "두 과제(B 를 비우면 하나)를 같은 평면으로 잘라 재료 · 파트별 단면 넓이 차를 수로 낸다 — 그림은 내지 않고 패널이 그린다(part 를 주면 그 부품 둘레)"},
         {"backend": "heax-step_forge", "tool": "section_batch", "why": "여러 자리의 짝 단면을 한 잡으로 낸다"},
         {"backend": "heax-step_forge", "tool": "section_batch_result", "why": "묶음 잡의 결과를 받는다"},
         {"backend": "heax-step_forge", "tool": "stackup_profile", "why": "적층 단면의 층 두께를 읽는다"},
@@ -436,7 +438,7 @@
       "confirm_writes": [["heax-step_forge", "section_batch"], ["_gateway", "figure_to_report"]],
       "samples": ["두 개정 같은 자리 단면 비교 그림 만들어줘", "이 판 적층 두께 비교해서 그림으로 보여줘"],
       "apps": ["heax-step_forge"],
-      "source": "HWAXPortal docs/report-figures(F1 · F3 · F6 · a79 단면 지도)"
+      "source": "HWAXPortal docs/report-figures(F1 · F3 · F6 · a79 단면 지도) · StepForge D-714 section_compare · D-715 find_parts(q)(12-02)"
     },
     "cad-revision-compare": {
       "title": "CAD 개정 비교",

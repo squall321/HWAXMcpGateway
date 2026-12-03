@@ -18652,12 +18652,13 @@ def test_M3_실제_목적_표는_꼴이_맞고_dev_카탈로그의_이름만_쓴
     known = set(cat["tools"]) | {"_gateway"}
     bad = [(k, bk, t) for k, p in d["purposes"].items() for bk, t, _w in p["steps"] if bk in known and (bk, t) not in have | later]
     assert bad == [], bad
-    assert [(bk, t) for bk, (t, _w) in d["apps"].items() if bk in known and (bk, t) not in have] == []
+    # 앱 입구도 앱 새 판의 도구일 수 있다(12-03 DynaForge R3 get_guide) — 단계와 같은 규칙으로 expected_missing 에 까닭과 함께 적는다
+    assert [(bk, t) for bk, (t, _w) in d["apps"].items() if bk in known and (bk, t) not in have | later] == []
     assert len(d["purposes"]) >= 60 and sum(p["kind"] == "multi" for p in d["purposes"].values()) >= 10
     for k, p in d["purposes"].items():
         assert gw._VIEW_AREA_RE.fullmatch(k) and len(f"hwax-{k}") <= 64, k     # 보기 글 · skill 이름에 그대로 쓴다
         assert p["samples"] and p["triggers"], k
-    used = {(b, n) for p in d["purposes"].values() for b, n, _w in p["steps"]}
+    used = {(b, n) for p in d["purposes"].values() for b, n, _w in p["steps"]} | {(b, t) for b, (t, _w) in d["apps"].items()}
     assert later <= used, "expected_missing 은 표가 쓰는 도구만 적는다"
 
 

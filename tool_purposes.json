@@ -6,7 +6,7 @@
       "도구는 노출 이름이 아니라 (백엔드 키, 원래 이름)으로 적는다 — 겹침 접두 · 허브 가족 접두는 박스마다 다르고 게이트웨이가 경로표로 푼다. 게이트웨이 자체 도구는 백엔드 '_gateway'.",
       "이 박스에 없는 앱(cae00 전용 — 정본 허브 · ECAD 허브 · ARP · 클러스터 앱)의 단계는 그 앱이 붙은 박스에서만 산다 — 없으면 그 단계를 빼고 /health purposes.missing 에 센다. 단계가 하나도 없는 목적은 그 박스에서 보이지 않는다.",
       "박스 덧씌우기 — 같은 자리의 tool_purposes.local.json(gitignore)에 바꿀 칸만 적는다(JSON merge patch — 목적 키로 묶은 객체는 합치고 목록은 통째로 바뀌며 null 은 지운다). 깨지면 통째로 버리고 기본 표로 돈다(까닭은 /health purposes.overlay.error). 바뀐 시각을 보고 재기동 없이 다시 읽는다.",
-      "씨앗 — HWAXPortal infra/personas/he-team.json 운영자 19명의 workflow · key_tools · samples · writes · confirm, 앱 세션의 R2 길 안내(ReportArchive · WebDesignAgents · LaminateAnalyzer · MX 백서 · DocForge · ste mcp-contract 6장 · DynaForge skill/kooremapper SKILL.md), 다앱 흉내 다섯(HWAXPortal docs/mcp-modernize/audit/discovery.md 2.2). 고칠 때는 앱의 입구 · 길 안내가 정본이다 — 어긋나면 앱 쪽이 맞다."
+      "씨앗 — HWAXPortal infra/personas/he-team.json 운영자 19명의 workflow · key_tools · samples · writes · confirm, 앱 세션의 R2 길 안내(ReportArchive · WebDesignAgents · LaminateAnalyzer · MX 백서 · DocForge · ste mcp-contract 6장 · DynaForge skill/kooremapper SKILL.md · 12-03 guide.json), 다앱 흉내 다섯(HWAXPortal docs/mcp-modernize/audit/discovery.md 2.2). 고칠 때는 앱의 입구 · 길 안내가 정본이다 — 어긋나면 앱 쪽이 맞다."
     ],
   "version": 1,
   "apps": {
@@ -15,7 +15,7 @@
     "heax-laminate_analyzer_mcp": {"entry": "analyze_laminate", "why": "적층안을 처음 볼 때(처음이면 get_reference_cases 의 예시 꼴을 따른다, R2)"},
     "mx-white-paper": {"entry": "search_documents", "why": "주제로 문서를 찾는 1차 진입점(위키 질문은 wiki_ask)"},
     "heax-doc_forge": {"entry": "docforge_list_inputs", "why": "입력 상자에서 시작한다(R2)"},
-    "heax-kooremapper_mcp": {"entry": "list_operations", "why": "오퍼레이션 이름 · 인자를 추측하지 않는다 — 여기서 고른다(리포트는 report_facets)"},
+    "heax-kooremapper_mcp": {"entry": "get_guide", "why": "앱이 정한 입구(공통 계약 R3 · 인자 없음) — 나 · 내 세션 · 켜진 기능 · 대표 업무 다섯 · 다음 한 걸음. 오퍼레이션은 list_operations, 리포트는 report_facets 에서 고른다"},
     "heax-step_forge": {"entry": "what_next", "why": "판을 받아 놓고 어디서 시작할지 모를 때 · 도구가 거절하거나 빈 응답일 때"},
     "smart-twin-mcp": {"entry": "smarttwin_capabilities", "why": "어떤 도구를 쓸지 모를 때 먼저 — 전처리 · 후처리 기능과 도구 이름"},
     "ai-data-hub": {"entry": "discover", "why": "처음이면 허브 규모부터(compact)"},
@@ -531,13 +531,14 @@
         {"backend": "heax-kooremapper_mcp", "tool": "campaign_ingest_status", "why": "listed = pending + received + skipped + rejected 를 맞춘다"},
         {"backend": "heax-kooremapper_mcp", "tool": "campaign_provenance", "why": "설정 세대 · 대체된 런 · 출처가 빈 런을 본다"},
         {"backend": "heax-kooremapper_mcp", "tool": "campaign_health_table", "why": "유효 n / 전체 N 과 판정을 본다"},
+        {"backend": "heax-kooremapper_mcp", "tool": "set_campaign_settings", "why": "문턱 · 필수 추출 · 무리 · 기준값 · 자리 · 쌍 규칙 · 이동값을 한 번에 둔다(쓰기 — 다 검사한 뒤 한 커밋, null 은 그대로 · 빈 목록은 지움). 하나만이면 옛 set_campaign_* 도 된다"},
         {"backend": "heax-kooremapper_mcp", "tool": "campaign_angle_table", "why": "방향별 표를 본다"},
         {"backend": "heax-kooremapper_mcp", "tool": "campaign_angle_stats", "why": "방향 · 무리별 분포를 본다"},
         {"backend": "heax-kooremapper_mcp", "tool": "campaign_part_margin", "why": "기준값(set_campaign_criteria)으로 파트 여유를 본다"},
         {"backend": "heax-kooremapper_mcp", "tool": "campaign_sphere_map", "why": "구면 컨투어 그림을 본다"},
         {"backend": "heax-kooremapper_mcp", "tool": "compare_campaigns", "why": "리비전 캠페인을 공통 각도로 견준다"}
       ],
-      "confirm_writes": [["heax-kooremapper_mcp", "create_campaign"], ["heax-kooremapper_mcp", "ingest_campaign_manifest"]],
+      "confirm_writes": [["heax-kooremapper_mcp", "create_campaign"], ["heax-kooremapper_mcp", "ingest_campaign_manifest"], ["heax-kooremapper_mcp", "set_campaign_settings"]],
       "samples": ["전각도 낙하 런 500개 캠페인으로 올려줘", "이 캠페인 유효 런 몇 개고 방향별 피크 어때?"],
       "apps": ["heax-kooremapper_mcp"],
       "source": "KooRemapper SKILL.md(캠페인)"
@@ -589,10 +590,44 @@
         {"backend": "heax-kooremapper_mcp", "tool": "mesh_section_figure", "why": "단면 격자 그림"},
         {"backend": "heax-kooremapper_mcp", "tool": "mesh_stack_diagram", "why": "적층 다이어그램과 층 숫자"}
       ],
-      "confirm_writes": [],
+      "confirm_writes": [["heax-kooremapper_mcp", "mesh_surface_figure"], ["heax-kooremapper_mcp", "mesh_section_figure"], ["heax-kooremapper_mcp", "mesh_stack_diagram"]],
       "samples": ["이 K파일 격자 단면 그림으로 보여줘"],
       "apps": ["heax-kooremapper_mcp"],
-      "source": "KooRemapper SKILL.md 「격자를 보는 법」"
+      "source": "KooRemapper SKILL.md 「격자를 보는 법」 · guide.json deck_view(R2 — 그림 도구는 세션에 잡 · 산출 파일을 남겨 쓰기로 적는다, 12-03)"
+    },
+    "dyna-section-compare": {
+      "title": "덱 단면 비교 — 다른 과제 두 덱",
+      "summary": "두 과제의 K파일 덱을 한 평면으로 잘라 층 · 두께 · 재질 차를 본다. 그림 도구는 같은 세션의 덱만 받으니 다른 세션(같은 그룹 공유) 덱은 먼저 가져온다. CAD(STEP) 단면 비교는 StepForge 묶음(cad-section)이다.",
+      "triggers": ["덱 단면 비교", "두 덱 단면", "K파일 단면 비교", "메시 단면 비교"],
+      "entry": ["heax-kooremapper_mcp", "list_sessions"],
+      "steps": [
+        {"backend": "heax-kooremapper_mcp", "tool": "list_sessions", "why": "견줄 두 덱의 세션을 찾는다(같은 그룹이 공유한 세션도 보인다)"},
+        {"backend": "heax-kooremapper_mcp", "tool": "get_session", "why": "세션의 덱 파일 · 판을 확인한다"},
+        {"backend": "heax-kooremapper_mcp", "tool": "import_session_files", "why": "다른 세션의 덱을 이 세션으로 가져온다(쓰기)"},
+        {"backend": "heax-kooremapper_mcp", "tool": "mesh_section_figure", "why": "compare_file_id 로 두 덱을 한 평면에서 자른 그림(쓰기 — 세션에 잡 · 산출 파일)"}
+      ],
+      "confirm_writes": [["heax-kooremapper_mcp", "import_session_files"], ["heax-kooremapper_mcp", "mesh_section_figure"]],
+      "samples": ["두 과제 K파일 덱을 같은 자리에서 잘라 층 두께 비교해줘"],
+      "apps": ["heax-kooremapper_mcp"],
+      "source": "DynaForge guide.json section_compare(공통 계약 R2 · main 6fbe98f, 12-03)"
+    },
+    "dyna-auto-pipeline": {
+      "title": "덱 자동 파이프라인",
+      "summary": "허브 과제 · 개발 단계가 붙은 세션의 바뀐 덱을 정해진 프로파일로 검사하고 해석을 낸 뒤 결과를 받는다. 과제(task_key) · 단계(dev_rev)가 없으면 막힘으로 서고, 운영 스위치가 꺼져 있으면 제출은 거절된다.",
+      "triggers": ["덱 자동 파이프라인", "자동 파이프라인 덱", "바뀐 덱 자동 해석", "자동 파이프라인 낙하"],
+      "entry": ["heax-kooremapper_mcp", "auto_changes"],
+      "steps": [
+        {"backend": "heax-kooremapper_mcp", "tool": "auto_profiles", "why": "이 앱이 아는 해석 프로파일을 본다"},
+        {"backend": "heax-kooremapper_mcp", "tool": "auto_changes", "why": "과제 · 단계가 붙은 세션의 바뀐 덱을 찾는다"},
+        {"backend": "heax-kooremapper_mcp", "tool": "auto_check", "why": "그 덱이 프로파일을 돌릴 수 있는지 검사한다(막힘이면 까닭)"},
+        {"backend": "heax-kooremapper_mcp", "tool": "auto_submit", "why": "해석을 낸다(잡 — 같은 열쇠면 다시 내지 않는다)"},
+        {"backend": "heax-kooremapper_mcp", "tool": "auto_status", "why": "낸 실행의 상태를 본다"},
+        {"backend": "heax-kooremapper_mcp", "tool": "auto_result", "why": "끝난 실행의 결과 봉투를 받는다"}
+      ],
+      "confirm_writes": [["heax-kooremapper_mcp", "auto_submit"]],
+      "samples": ["이 과제 바뀐 덱 자동 파이프라인으로 검사해줘"],
+      "apps": ["heax-kooremapper_mcp"],
+      "source": "DynaForge guide.json auto_pipeline(공통 계약 R2 · main 6fbe98f, 12-03) · HWAXPortal docs/auto-pipeline 계약 다섯"
     },
     "smarttwin-drop-run": {
       "title": "SmartTwin 낙하 해석 내기",

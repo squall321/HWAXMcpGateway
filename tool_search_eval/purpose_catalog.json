@@ -842,6 +842,20 @@
   "verify_answer"
  ],
  "expected_missing": {
+  "heax-kooremapper_mcp": {
+   "why": "DynaForge main 6fbe98f(12-03 — 공통 계약 R2 · R3 앱 입구 get_guide · 캠페인 설정 한 번에 · 자동 파이프라인 계약 · 다른 세션 덱 가져오기)의 도구 — 이 이름표는 11-27 판이라 없다(dev 게이트웨이는 이미 본다)",
+   "tools": [
+    "auto_changes",
+    "auto_check",
+    "auto_profiles",
+    "auto_result",
+    "auto_status",
+    "auto_submit",
+    "get_guide",
+    "import_session_files",
+    "set_campaign_settings"
+   ]
+  },
   "heax-step_forge": {
    "why": "StepForge main de5a9ce1(12-02, D-714)의 새 읽기 도구 — 이 이름표는 11-27 판이라 없다(dev 게이트웨이는 12-02 재배포 뒤 이미 본다)",
    "tools": [

@@ -879,6 +879,12 @@
     "save_knowledge_skill",
     "start_knowledge_trial"
    ]
+  },
+  "smart-twin-mcp": {
+   "why": "KooSlurm main b9afc047(12-03)의 결과 질의 도구(후처리 이미지 v57 의 brief_query 를 감싼다) — 이 이름표는 11-27 판이라 없다(dev 게이트웨이는 smarttwin-mcp 재시작 뒤 이미 본다)",
+   "tools": [
+    "result_brief"
+   ]
   }
  }
 }

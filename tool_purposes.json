@@ -69,6 +69,7 @@
       "entry": ["heax-kooremapper_mcp", "report_facets"],
       "steps": [
         {"backend": "smart-twin-mcp", "tool": "get_job_details", "why": "끝난 SmartTwin 잡의 출력 폴더 · 리포트 파일이 있는지 본다"},
+        {"backend": "smart-twin-mcp", "tool": "result_brief", "why": "들이기 전에 그 잡의 deep 브리프로 최악 런 순위(σ_vm · 안전율) · 브리프 없는 런을 바로 본다 — run 을 주면 파트까지(읽기, 후처리 이미지 v57 이상에서만 — 낡으면 postprocessor_outdated)"},
         {"backend": "heax-kooremapper_mcp", "tool": "report_upload_instructions", "why": "큰 리포트(수백 MB)는 MCP 가 아니라 REST intake 로 올린다 — 그 명령을 받는다"},
         {"backend": "heax-kooremapper_mcp", "tool": "ingest_report", "why": "작은 리포트 HTML 을 들인다(쓰기 — 확인 뒤)"},
         {"backend": "heax-kooremapper_mcp", "tool": "report_facets", "why": "어떤 과제 · 방향 컨셉 · 심각도 · 높이의 리포트가 있는지 먼저 훑는다"},
@@ -89,7 +90,7 @@
       "confirm_writes": [["heax-kooremapper_mcp", "ingest_report"], ["heax-kooremapper_mcp", "publish_report_to_datahub"]],
       "samples": ["최근 전각도 낙하 리포트에서 최악 방향 5개 알려줘", "배터리 파트가 가장 위험한 낙하 각도는?", "DV1 과 DV2 리포트 파트별 최악 응력 비교해줘"],
       "apps": ["smart-twin-mcp", "heax-kooremapper_mcp"],
-      "source": "KooRemapper skill/kooremapper SKILL.md 「낙하/충격 리포트 분석」 · HE he-sim-dynaforge"
+      "source": "KooRemapper skill/kooremapper SKILL.md 「낙하/충격 리포트 분석」 · HE he-sim-dynaforge · SmartTwinMCP result_brief(KooSlurm b9afc047, 12-03)"
     },
     "design-risk-review": {
       "title": "설계 리스크 심사",

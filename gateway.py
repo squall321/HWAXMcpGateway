@@ -3639,6 +3639,40 @@ def _area_meta() -> list[dict]:
             for a in (_tool_areas().get("areas") or []) if a.get("key")]
 
 
+# 역할 묶음(HWAXPortal docs/token-saving TS-21 · TS-22 — 사용자 결정 12-04) — 영역(무슨 일) 위에 '누가 쓰나' 를 얹은 이름 붙은 영역 묶음이다. 정본은
+# tool_areas.json 의 roles(키 · 라벨 · 설명 · 영역 · default). 보기 글은 여전히 bundle:<영역>,… 이다 — 역할은 포털 보기 화면이 영역을 한 번에 고르는 단추이고,
+# default 역할의 영역이 기본 묶음이다: 포털 등록 배치로 붙었는데(머리 portal) 포털에서 보기를 고르지 않은 사람에게 간다. 머리 없는 연결(사람 토큰으로 도는
+# 서버 앱 · 스크립트)은 그대로 전체다(10-31). 손잡이 GATEWAY_PORTAL_DEFAULT_VIEW — role(기본 — default 역할) · full(종전) · 그 밖의 보기 글(light · bundle:… 등,
+# 틀린 꼴이면 전체).
+PORTAL_DEFAULT_VIEW = _env_knob("GATEWAY_PORTAL_DEFAULT_VIEW", "role").lower()
+
+
+def _area_roles() -> list[dict]:
+    """역할 묶음 — 키 꼴(_VIEW_AREA_RE)이 맞고 이 표에 있는 영역이 하나라도 남는 역할만. 모르는 영역은 그 역할에서 뺀다(오타가 빈 역할이 되면 그 역할을 버린다)."""
+    tx = _tool_areas()
+    known = {a.get("key") for a in (tx.get("areas") or []) if isinstance(a, dict) and a.get("key")}
+    out, seen = [], set()
+    for r in tx.get("roles") or []:
+        if not isinstance(r, dict):
+            continue
+        key = str(r.get("key") or "")
+        areas = list(dict.fromkeys(str(a) for a in (r.get("areas") or []) if str(a) in known))
+        if not _VIEW_AREA_RE.fullmatch(key) or key in seen or not areas:
+            continue
+        seen.add(key)
+        out.append({"key": key, "label": str(r.get("label") or key), "description": str(r.get("description") or ""),
+                    "areas": areas, "default": r.get("default") is True})
+    return out
+
+
+def _portal_default_view() -> tuple[str, tuple[str, ...]]:
+    """포털 연결인데 보기를 고르지 않은 사람의 보기 — 손잡이가 role 이면 default 역할들의 영역 묶음(없으면 전체), 아니면 손잡이의 보기 글."""
+    if PORTAL_DEFAULT_VIEW != "role":
+        return _parse_view(PORTAL_DEFAULT_VIEW) or ("full", ())
+    areas = tuple(dict.fromkeys(a for r in _area_roles() if r["default"] for a in r["areas"]))[:_VIEW_AREAS_MAX]
+    return ("bundle", areas) if areas else ("full", ())
+
+
 # ── 목적 묶음 정본 — tool_purposes.json(추적) + 박스 덧씌우기(HWAXPortal docs/mcp-modernize M3) ─────────────────────────────────────────
 # 영역(tool_areas.json)은 도구 하나에 하나뿐인 '무슨 종류의 일' 이고 사실상 앱과 1:1 이다. 목적은 '어떤 업무를 끝내는 길' — 여러 앱을 가로지르는 차례 ·
 # 입구 도구 · 확인할 쓰기다. 도구 하나가 여러 목적에 든다. cae00 은 도구가 2,000개 가까이라 낱말 순위만으로는 첫 걸음을 못 맞힌다(11-27 조사 — 낙하 해석
@@ -11879,8 +11913,8 @@ def _listed_tools(groups: list[str]) -> list[types.Tool]:
       · 가벼운 — search_tools · invoke_tool 둘(GATEWAY_VIEW_PANELS 를 켠 박스는 list_tool_apps · verify_answer · 패널 도구를 더한다 — G-1).
       · 목적 — 고른 목적의 단계 + 로컬 도구(켠 박스는 그 목적 앱의 패널 도구를 더한다 — G-1).
       · 묶음 — 고른 영역(tool_areas.json)의 백엔드 도구 + 정본 읽기 도구(어휘표 검색 칸의 도구 — (정본 키, 원래 이름)으로 고른다) + 로컬 도구
-        전부. 형제 사본은 싣지 않는다(X-B — 정본이 대표하고, 형제는 search_tools 에서 앱 이름을 부르면 나온다). 미분류 도구는 어느 묶음에도
-        들지 않는다(찾기로 닿는다).
+        전부. 형제 사본은 읽기(knowledge 영역)만 — 지식 영역을 고른 묶음에 싣는다(TS-22 — X-B 를 읽기에 한해 뒤집음, 형제 데이터는 정본과 다르다).
+        형제의 관리 도구는 싣지 않는다(search_tools 로 닿는다). 미분류 도구는 어느 묶음에도 들지 않는다(찾기로 닿는다).
     끈 앱 · 시험 앱은 _visible_tools 가 이미 뺐다 — 어느 보기에서도 빠진다(끄기가 더 세다)."""
     vis = _visible_tools(groups)
     mode, areas, _src = _request_view()
@@ -11899,20 +11933,23 @@ def _listed_tools(groups: list[str]) -> list[types.Tool]:
         local = {id(t) for t in _local_tools()} | {id(READONLY_ALLOWLIST_TOOL)}
         apps = {a for p, _lv in live for a in p["apps"]} if VIEW_PANELS_ON else set()      # G-1 — 그 목적 앱의 패널 도구
         return [t for t in vis if id(t) in local or t.name in names or (route.get(t.name, ("",))[0] in apps and _ui_uri(t))]
+    want, local = set(areas), {id(t) for t in _local_tools()} | {id(READONLY_ALLOWLIST_TOOL)}
+    keep = _bundle_rule()
+    return [t for t in vis if id(t) in local or keep(t.name, *route.get(t.name, ("", "")), want)]
+
+
+def _bundle_rule():
+    """묶음 보기가 백엔드 도구 하나를 싣나 — (노출 이름, 백엔드, 원래 이름, 고른 영역들) → bool. 어휘표를 한 번 읽어 닫는다(목록 · /tools-map 역할 수가 같은
+    규칙을 쓴다). 정본 읽기는 어느 묶음에나, 형제 사본은 지식 영역 도구만(TS-22), 그 밖은 고른 영역의 도구만."""
     d = _CORE_VOCAB["data"] or {}
     canon, sib, reads = d.get("canonical"), d.get("siblings") or frozenset(), d.get("core_reads") or frozenset()
-    want, local = set(areas), {id(t) for t in _local_tools()} | {id(READONLY_ALLOWLIST_TOOL)}
-    out = []
-    for t in vis:
-        if id(t) in local:
-            out.append(t)
-            continue
-        key, orig = route.get(t.name, ("", ""))
-        if key in sib:
-            continue
-        if (key == canon and orig in reads) or _area_of(t.name, key) in want:
-            out.append(t)
-    return out
+
+    def keep(name: str, key: str, orig: str, want: set) -> bool:
+        area = _area_of(name, key)
+        if key in sib and area != "knowledge":
+            return False
+        return (key == canon and orig in reads) or area in want
+    return keep
 
 
 def _view_info(groups: list[str]) -> dict:
@@ -11927,6 +11964,8 @@ def _view_info(groups: list[str]) -> dict:
         unknown = [a for a in areas if a not in known]
         if unknown:
             out["unknown_areas"] = unknown
+        # 이 묶음이 다 담은 역할(TS-22) — 개인 Claude 가 '무슨 일 묶음인가' 를 이름으로 읽는다
+        out["roles"] = [r["key"] for r in _area_roles() if set(r["areas"]) <= set(areas)]
     elif mode == "purpose":
         live = {p["key"] for p, _lv in _purposes_for({t.name for t in vis})}
         out["purposes"] = [a for a in areas if a in live]
@@ -11942,6 +11981,8 @@ def _view_info(groups: list[str]) -> dict:
     if mode != "full":
         # 바꾸는 자리는 출처를 따른다 — 포털 설정에서 온 보기는 포털에서, 연결 머리가 정한 보기는 그 클라이언트 설정에서(머리가 포털 설정을 덮는다)
         where = ("포털 '개인 토큰 › 허브에 보일 앱'(/tokens?tab=apps)에서 바꾸고" if out.get("source") == "portal" else
+                 "포털에서 보기를 고르지 않아 기본 묶음이다 — 포털 '개인 토큰 › 허브에 보일 앱'(/tokens?tab=apps)에서 역할 · 영역을 더 고르거나 "
+                 "전체로 바꾸고" if out.get("source") == "portal-default" else
                  "이 연결의 머리 X-HWAX-View 가 정했다 — 클라이언트 설정에서 바꾸고")
         out["note"] = ("보기는 tools/list 만 줄인다 — 목록 밖 도구도 search_tools 로 찾아 invoke_tool 로 부른다(권한 · 이름은 그대로). "
                        f"보기는 {where}, 열린 세션은 재연결해야 목록이 바뀐다.")
@@ -15628,6 +15669,11 @@ def _bearer_gate(app, pat_verifier=None):
                 # 목적 묶음(MCP 현대화 M3) — 목적마다 단계의 (백엔드, 원래 이름) · 노출 이름 · 까닭 · 확인 · 쓰기 판정과 앱 입구. 웹 챗 · 좌석 · PC 킷이 이 표를 읽는다.
                 # 끈 박스(GATEWAY_PURPOSES=0)에는 칸이 없다. 위 칸들은 그대로다.
                 **({"purposes": _purposes_map()} if PURPOSES_ON else {}),
+                # 역할 묶음(TS-22) — 키 · 라벨 · 설명 · 영역 · default · 묶음 보기가 싣는 백엔드 도구 수(권한 · 끄기 거르기 전, 게이트웨이 자체 도구 빼고 —
+                # 형제 사본은 읽기만). 포털 보기 화면이 역할 단추로 쓰고, default_view 는 포털 연결인데 보기를 안 고른 사람의 보기 글이다. 위 칸들은 그대로다.
+                "roles": [{**_r, "tool_count": sum(1 for _n, (_bk, _orig) in route.items() if _keep(_n, _bk, _orig, set(_r["areas"])))}
+                          for _keep in (_bundle_rule(),) for _r in _area_roles()],
+                "default_view": _view_text(*_portal_default_view()),
             }, ensure_ascii=False).encode()
             await send({"type": "http.response.start", "status": 200,
                         "headers": [(b"content-type", b"application/json")]})
@@ -15956,8 +16002,10 @@ def _bearer_gate(app, pat_verifier=None):
             if _is_chat or str(claims.get("purpose") or "") == PROCEDURE_PURPOSE:
                 _view, _vsrc = ("full", ()), "exempt"
             elif _cv.lower() == VIEW_PORTAL:
+                # 포털에서 보기를 고르지 않았으면(또는 저장 값이 틀린 꼴이면) 기본 묶음 — default 역할(TS-22, 손잡이 GATEWAY_PORTAL_DEFAULT_VIEW=full 이면 종전 전체)
                 _pv = _parse_view((_ent or {}).get("view"))
-                _view, _vsrc = (_pv, "portal") if _pv else (("full", ()), "default")
+                _dv = None if _pv else _portal_default_view()
+                _view, _vsrc = (_pv, "portal") if _pv else (_dv, "default") if _dv[0] == "full" else (_dv, "portal-default")
             else:
                 _hv = _parse_view(_cv) if _cv else None
                 _view, _vsrc = (_hv, "header") if _hv else (("full", ()), "default;bad-header" if _cv else "default")

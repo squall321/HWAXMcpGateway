@@ -87,6 +87,8 @@ def _no_prod_audit(monkeypatch, tmp_path):
     # 도구 영역 표의 박스 덧씌우기도 같다(HWAXPortal docs/request-1125 CT-02) — 박스에 tool_areas.local.json 이 있으면 '추적 파일 그대로' 시험이 그 값으로 돈다
     monkeypatch.setattr(gw, "_AREAS_LOCAL_PATH", tmp_path / "tool_areas.local.json")
     monkeypatch.setattr(gw, "_AREAS_CACHE", {"mtime": None, "data": {}})
+    # 포털 연결의 기본 보기 손잡이(TS-22) — 박스 provision.env · 셸에 무엇이 있든 코드 기본값(role)으로 돈다
+    monkeypatch.setattr(gw, "PORTAL_DEFAULT_VIEW", "role")
     # 원격 앱의 판 · 인스턴스(PT-2) — 앞 시험이 채운 칸이 목록 시험에 새지 않게
     monkeypatch.setattr(gw, "_APP_STATUS", {})
 
@@ -615,19 +617,23 @@ def test_CT02_영역_박스_덧씌우기는_apps_tools_만_받고_추적_표의_
     tool_areas.local.json 에 적는다(dev 는 짐작 값을 넣지 않는다). 틀린 줄만 버리고, 깨진 파일은 통째로 버린다. 재기동 없이 먹는다."""
     import logging
     local = gw._AREAS_LOCAL_PATH                                 # autouse 가 tmp 로 건 자리
-    assert gw._area_of("ts_list_tests", "testscope") == "", "덧씌우기가 없으면 추적 표 그대로(미분류)"
-    local.write_text(json.dumps({"_doc": "운영 박스", "apps": {"testscope": "quality", "mountsoldatahub": "data", "ncdevdatahub": "없는영역"},
+    # 앱 키는 추적 표에 없는 이름으로 본다 — 12-04 에 TestScope · SP 허브 셋은 사용자 결정으로 추적 표에 들어갔다(docs/token-saving TS-22)
+    assert gw._area_of("ts_list_tests", "inhouse-x") == "", "덧씌우기가 없으면 추적 표 그대로(미분류)"
+    local.write_text(json.dumps({"_doc": "운영 박스", "apps": {"inhouse-x": "quality", "inhouse-y": "data", "inhouse-z": "없는영역",
+                                                                "testscope": "quality"},
                                  "tools": {"ts_special": "report"}, "patterns": [["x", "cad"]]}), encoding="utf-8")
     with caplog.at_level(logging.WARNING, logger="hwax-mcp-gateway"):
-        assert gw._area_of("ts_list_tests", "testscope") == "quality" and gw._area_of("mount_a", "mountsoldatahub") == "data"
-    assert gw._area_of("nc_a", "ncdevdatahub") == "", "추적 표 areas 에 없는 영역 키는 버린다"
-    assert gw._area_of("ts_special", "testscope") == "report", "도구 지정이 앱 기본값을 이긴다(덧씌우기 안에서도)"
+        assert gw._area_of("ts_list_tests", "inhouse-x") == "quality" and gw._area_of("mount_a", "inhouse-y") == "data"
+    assert gw._area_of("nc_a", "inhouse-z") == "", "추적 표 areas 에 없는 영역 키는 버린다"
+    assert gw._area_of("ts_special", "inhouse-x") == "report", "도구 지정이 앱 기본값을 이긴다(덧씌우기 안에서도)"
+    assert gw._area_of("list_test_items", "testscope") == "quality", "덧씌우기가 추적 표의 앱 기본값(test)을 이긴다"
     assert gw._area_of("find_parts", "heax-step_forge") == "cad", "추적 표의 다른 줄은 그대로"
     said = " ".join(r.getMessage() for r in caplog.records)
-    assert "apps.ncdevdatahub" in said and "patterns" in said, "버린 줄을 경고한다(조용히 안 먹지 않게)"
+    assert "apps.inhouse-z" in said and "patterns" in said, "버린 줄을 경고한다(조용히 안 먹지 않게)"
     local.write_text("{ 깨진", encoding="utf-8")
     gw.os.utime(local, ns=(local.stat().st_atime_ns, local.stat().st_mtime_ns + 1_000_000_000))
-    assert gw._area_of("ts_list_tests", "testscope") == "" and gw._area_of("find_parts", "heax-step_forge") == "cad", "깨지면 통째로 버리고 추적 표로"
+    assert gw._area_of("ts_list_tests", "inhouse-x") == "" and gw._area_of("find_parts", "heax-step_forge") == "cad", "깨지면 통째로 버리고 추적 표로"
+    assert gw._area_of("list_test_items", "testscope") == "test"
 
 
 @pytest.mark.parametrize("app, tool, want", [
@@ -638,7 +644,7 @@ def test_CT02_영역_박스_덧씌우기는_apps_tools_만_받고_추적_표의_
     ("rootdesigndatahub", "rootdesigndatahub_objects_upsert", "data"),     # 허브의 나머지는 앱 기본값
     # 미분류 996/1612(61.8%) — 앱 기본값이 없던 것들(외부 연결 선언 플랫폼 포함)
     ("componentcore", "find_component", "cad"), ("matnexus", "matnexus_search", "material"), ("fmea", "fmea_defect_cases", "quality"),
-    ("odb-hub", "odb_open", "cad"), ("arp", "arp_list", "result"), ("simflow", "open_workflow_panel", "sim"),
+    ("odb-hub", "odb_open", "ecad"), ("arp", "arp_list", "result"), ("simflow", "open_workflow_panel", "sim"),
     ("simengbay", "list_engines", "sim"), ("ste", "ste_submit_job", "sim"), ("dynaforge-prod", "dynaforgeprod_whoami", "system"),
     ("dynaforge-prod", "report_summary", "result"), ("stepforge-prod", "list_parts", "cad"),
     ("matnexus", "voc_breakdown", "voc"),                                  # voc_* 는 어느 앱이든 VOC
@@ -6743,9 +6749,9 @@ def test_tools_map_은_점수판을_덧붙이고_있던_칸은_그대로다(monk
     assert list(body) == ["map", "backends", "apps", "areas", "area_meta", "unclassified", "arg_scores", "write", "routine_read", "views",
                           "panel_read", "orig"] + (["tool_class", "gateway_annotated"] if gw.TOOL_CLASS_UNIFIED else []) + (
                           ["would_close"] if gw.TOOL_CLASS_MODE == "shadow" else []) + (
-                          ["gateway_filled"] if gw.ARG_DOC_FILL is not False else []) + (["purposes"] if gw.PURPOSES_ON else []), \
+                          ["gateway_filled"] if gw.ARG_DOC_FILL is not False else []) + (["purposes"] if gw.PURPOSES_ON else []) + ["roles", "default_view"], \
         "있던 칸은 이름 · 순서 그대로이고 쓰기 목록(R3-D6) · 루틴 읽기 목록(R3 리뷰 #0) · 아는 보기(E-4) · 패널 확인용 읽기 목록(HA-20 B-2) · 원래 이름" \
-        "(ontology-first F0) · 목적 묶음(mcp-modernize M3)은 맨 뒤에 덧붙는다"
+        "(ontology-first F0) · 목적 묶음(mcp-modernize M3) · 역할 묶음과 기본 보기(token-saving TS-22)는 맨 뒤에 덧붙는다"
     assert body["map"]["ra_find"] == "reportarchive" and body["map"]["save_conversation"] == "_gateway"
     assert body["backends"] == ["_gateway", "reportarchive"]
     # 로컬 8 + 분석 루틴 6 + 과제 인사이트 2 + 그림 4 + PC 키트 1 + 온톨로지 조회 1 + 관리자 읽기 목록 보기 1(GW-02 — tools/list 는 관리자에게만)
@@ -8389,7 +8395,7 @@ def test_E4_보기는_선호다_목록_밖_도구도_invoke_tool_로_닿고_권�
     assert r.is_error and r.content[0].text.startswith("forbidden") and fmea.session.calls == [], "보기가 전체여도 같다 — 권한은 보기와 무관하다"
 
 
-def test_E4_묶음_보기는_고른_영역과_정본_읽기_다섯만_싣고_형제_사본은_뺀다(monkeypatch):
+def test_E4_묶음_보기는_고른_영역과_정본_읽기_다섯만_싣고_형제는_지식_영역을_고를_때_읽기만_싣는다(monkeypatch):
     _view_kit(monkeypatch, "full")
     full = set(_listed())
     assert {n for n in full if n.startswith(("failuretrace_", "caegroupdatahub_"))}, "전체 보기는 형제 사본도 싣는다(결정 Q-4)"
@@ -8403,7 +8409,13 @@ def test_E4_묶음_보기는_고른_영역과_정본_읽기_다섯만_싣고_형
     assert {t.name for t in gw._local_tools()} <= set(got), "로컬 도구는 늘 싣는다"
     _view_kit(monkeypatch, "bundle:data,knowledge")
     got = set(_listed())
-    assert "rootdesigndatahub_objects_upsert" in got and not [n for n in got if n.startswith(("failuretrace_", "caegroupdatahub_"))]
+    assert "rootdesigndatahub_objects_upsert" in got
+    reads = ("object_resolve", "objects_list", "objects_summary", "object_get", "graph_neighbors")
+    assert {n for n in got if n.startswith(("failuretrace_", "caegroupdatahub_"))} == {
+        f"{h}_{r}" for h in ("failuretrace", "caegroupdatahub") for r in reads}, \
+        "형제는 읽기(지식 영역)만 — 관리 도구(objects_upsert)는 데이터 영역을 골라도 빠진다(TS-22 — X-B 를 읽기에 한해 뒤집음)"
+    _view_kit(monkeypatch, "bundle:data")
+    assert not [n for n in _listed() if n.startswith(("failuretrace_", "caegroupdatahub_"))], "지식 영역을 안 고르면 형제는 없다"
 
 
 def test_E4_끈_앱은_어느_보기에서도_빠진다(monkeypatch):
@@ -8518,8 +8530,13 @@ def test_E4_보기는_연결이_청할_때만_포털_설정이고_머리가_없�
     assert run(b"Bearer chat", chat, "portal") == ("full", "exempt"), "웹 챗 PAT 는 늘 전체(에이전트 서버가 이름으로 찾아 코드로 부르는 도구가 있다)"
     assert run(b"Bearer proc", {**me, "purpose": gw.PROCEDURE_PURPOSE}, "portal") == ("full", "exempt"), "절차는 tools/list 로 카탈로그를 만든다"
     assert run(b"Bearer gw-secret", None, "portal") == (None, None), "GW_TOKEN(에이전트 서버 · 심의)은 두 머리를 버린다 — 늘 전체"
-    assert _view_gate(monkeypatch, None)(b"Bearer me", me, "portal") == ("full", "default"), "포털이 보기를 모르면(옛 포털) 전체"
-    assert _view_gate(monkeypatch, "bundle:")(b"Bearer me", me, "portal") == ("full", "default"), "포털 값이 틀린 꼴이면 전체"
+    dflt = gw._view_text(*gw._portal_default_view())
+    assert dflt == "bundle:knowledge,research,expert,report", "기본 묶음은 default 역할(보고서 · 지식 — TS-22)"
+    assert _view_gate(monkeypatch, None)(b"Bearer me", me, "portal") == (dflt, "portal-default"), "포털에서 보기를 안 골랐으면 기본 묶음(TS-22)"
+    assert _view_gate(monkeypatch, "bundle:")(b"Bearer me", me, "portal") == (dflt, "portal-default"), "포털 값이 틀린 꼴이면 안 고른 것과 같다"
+    assert _view_gate(monkeypatch, None)(b"Bearer me", me) == ("full", "default"), "머리 없는 연결은 보기를 안 골라도 전체 그대로(10-31)"
+    assert _view_gate(monkeypatch, "")(b"Bearer me", me, "portal") == (dflt, "portal-default"), "포털은 '안 골랐다' 를 빈 글로 싣는다(TS-22)"
+    assert _view_gate(monkeypatch, "full")(b"Bearer me", me, "portal") == ("full", "portal"), "전체를 고른 사람은 전체 — 기본과 갈린다"
 
 
 def test_E4_사람의_토큰으로_도는_서버_앱은_그_사람이_가벼운을_골라도_목록_전체를_받는다(monkeypatch):
@@ -8636,6 +8653,77 @@ def test_E4_리포_mcp_json_은_보기_머리로_늘_전체를_청한다():
         pytest.skip("형제 포털이 보기 이전 판이다(.mcp.json 에 보기 머리가 없다)")
     assert hdrs[gw.VIEW_HEADER] == "${HWAX_GATEWAY_VIEW:-full}"
     assert gw._parse_view("full") == ("full", ())
+
+
+# ── 역할 묶음(HWAXPortal docs/token-saving TS-21 · TS-22 — 사용자 결정 12-04) ─────────────────────────────────────────────────────────────────────
+# 영역 위의 이름 붙은 묶음(tool_areas.json roles). 보기 글은 여전히 bundle:<영역> — 역할은 포털 화면의 단추이고 default 역할이 포털 연결의 기본 묶음이다.
+def test_TS22_추적_역할_표는_system_밖_영역을_빠짐없이_한_역할씩_덮고_기본은_보고서_지식_하나다():
+    raw = json.loads(gw._AREAS_PATH.read_text(encoding="utf-8"))
+    roles = gw._area_roles()
+    assert [r["key"] for r in roles] == [r["key"] for r in raw["roles"]], "추적 표의 역할이 하나도 버려지지 않는다(키 꼴 · 영역 오타)"
+    keys = [a["key"] for a in raw["areas"]]
+    covered = [a for r in roles for a in r["areas"]]
+    assert sorted(covered) == sorted(k for k in keys if k != "system"), "system 밖 영역은 정확히 한 역할에 든다(겹침 · 빠짐 없음)"
+    assert [r["key"] for r in roles if r["default"]] == ["report-knowledge"]
+    assert {"ecad", "test"} <= set(keys)
+    apps = raw["apps"]
+    assert (apps["odb-hub"], apps["devlab-checklist"], apps["testscope"], apps["circuittrace"]) == ("ecad", "ecad", "test", "quality"), \
+        "회로는 새 영역, CircuitTrace 는 주인이 정한 품질 그대로(CT-01)"
+    assert all(apps[k] == "data" for k in ("mountsoldatahub", "ncdevdatahub", "mfgdatahub", "datarelay"))
+    assert {r["key"]: r["areas"] for r in roles}["worker"] == ["cad", "mesh", "sim", "calc", "result"], "재료 · 회로는 워커에서 뗐다"
+
+
+def test_TS22_역할_표의_오타는_그_역할만_버리고_모르는_영역은_뺀다(monkeypatch, tmp_path):
+    f = tmp_path / "tool_areas.json"
+    f.write_text(json.dumps({"areas": [{"key": "cad"}, {"key": "report"}], "apps": {}, "patterns": [], "tools": {},
+                             "roles": [{"key": "a", "areas": ["cad", "nosuch"], "default": True},
+                                       {"key": "Bad Key", "areas": ["cad"]}, {"key": "b", "areas": ["nosuch"]},
+                                       {"key": "a", "areas": ["report"]}, "틀린 줄", {"key": "c", "areas": ["report"], "default": "yes"}]}),
+                 encoding="utf-8")
+    monkeypatch.setattr(gw, "_AREAS_PATH", f)
+    assert [(r["key"], r["areas"], r["default"]) for r in gw._area_roles()] == [("a", ["cad"], True), ("c", ["report"], False)]
+    assert gw._portal_default_view() == ("bundle", ("cad",))
+    f.write_text(json.dumps({"areas": [{"key": "cad"}], "roles": [{"key": "a", "areas": ["cad"]}]}), encoding="utf-8")
+    monkeypatch.setattr(gw, "_AREAS_CACHE", {"mtime": None, "data": {}})        # 같은 순간에 고쳐 쓰면 바뀐 시각 캐시가 못 알아본다(시험만의 일)
+    assert gw._portal_default_view() == ("full", ()), "default 역할이 없으면 종전 전체"
+
+
+@pytest.mark.parametrize("knob,want", [("full", (("full", ()), "default")), ("light", (("light", ()), "portal-default")),
+                                       ("bundle:cad", (("bundle", ("cad",)), "portal-default")), ("틀린 꼴", (("full", ()), "default"))])
+def test_TS22_기본_보기_손잡이로_종전_전체나_다른_보기로_바꾼다(monkeypatch, knob, want):
+    monkeypatch.setattr(gw, "PORTAL_DEFAULT_VIEW", knob)
+    view, src = _view_gate(monkeypatch, None)(b"Bearer me", {"email": "u@x.io", "groups": []}, "portal")
+    assert (view, src) == (gw._view_text(*want[0]), want[1])
+    assert _view_gate(monkeypatch, "light")(b"Bearer me", {"email": "u@x.io", "groups": []}, "portal") == ("light", "portal"), \
+        "고른 사람은 손잡이와 상관없다"
+
+
+def test_TS22_기본_묶음의_view_는_출처와_포털에서_바꾸는_자리_담은_역할을_말한다(monkeypatch):
+    dflt = gw._view_text(*gw._portal_default_view())
+    _view_kit(monkeypatch, dflt, src="portal-default")
+    v = json.loads(asyncio.run(gw._list_tool_apps({})).content[0].text)["view"]
+    assert v["source"] == "portal-default" and v["roles"] == ["report-knowledge"]
+    assert "고르지 않아 기본 묶음" in v["note"] and "/tokens?tab=apps" in v["note"]
+    _view_kit(monkeypatch, "bundle:cad,mesh,sim,calc,result,material", src="portal")
+    v = json.loads(asyncio.run(gw._list_tool_apps({})).content[0].text)["view"]
+    assert v["roles"] == ["worker", "material"] and "고르지 않아" not in v["note"]
+
+
+def test_TS22_도구_지도는_역할과_묶음이_싣는_수_기본_보기_글을_준다(monkeypatch):
+    _view_kit(monkeypatch, "full")
+    sent = []
+
+    async def send(m): sent.append(m)
+    asyncio.run(gw._bearer_gate(None, None)({"type": "http", "path": "/tools-map", "headers": []}, None, send))
+    body = json.loads(sent[1]["body"])
+    assert body["default_view"] == "bundle:knowledge,research,expert,report"
+    roles = {r["key"]: r for r in body["roles"]}
+    assert list(roles) == [r["key"] for r in gw._area_roles()]
+    # 합성 카탈로그 — 허브 셋(정본 · 형제 둘, 도구 여섯씩: 읽기 다섯 + objects_upsert) · fmea 셋 · arp 둘 · odb-hub 둘 · matnexus 하나 · 심의 하나 · 낙하 둘
+    assert roles["report-knowledge"]["tool_count"] == 5 * 3 + 1, "정본 읽기 다섯 + 형제 읽기 다섯씩 + 심의 시작(게이트웨이 자체 도구는 세지 않는다)"
+    assert roles["data-admin"]["tool_count"] == 5 + 1, "정본 읽기는 어느 역할에나 든다 · 형제의 관리 도구는 빠진다"
+    assert roles["ecad"]["tool_count"] == 5 + 2 and roles["worker"]["tool_count"] == 5 + 2 + 2, "회로 둘 / 낙하 둘 + ARP 결과 둘"
+    assert roles["report-knowledge"]["default"] is True and roles["worker"]["areas"] == ["cad", "mesh", "sim", "calc", "result"]
 
 
 def test_search_tools_의미_순위를_끄면_답이_master_와_바이트까지_같다(monkeypatch):

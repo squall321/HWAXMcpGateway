@@ -237,6 +237,37 @@ koorm_token_alive() {  # kr_ PAT 가 아직 유효한가 — 읽기 전용 엔�
       -H "Authorization: Bearer $tok" "$base/api/v1/operations" 2>/dev/null)" || return 1
   [ "$code" = "200" ]
 }
+# kr_ PAT 의 남은 날 — 살아 있는지만 보면 만료 날을 넘겨 조용히 401 이 된다. DynaForge 서비스 PAT 는 기본 90일이라, dev 에서 08-17 에 받은
+# 토큰이 11-15 에 끝나 11-29 부터 서비스 호출이 전량 401 이었다(재발급은 '죽었을 때만' 이었다). 그 토큰으로 자기 토큰 목록
+# (GET /api/v1/me/tokens)을 읽어 앞 12자(token_prefix)가 같은 살아 있는 줄의 expires_at 으로 센다 → 정수(남은 날, 내림) · none(만료 없음) ·
+# 빈 값(못 읽음 — 목록 창구가 없는 판 등이면 종전대로 둔다). KOORM_RENEW_DAYS 안쪽이면 미리 다시 받는다 — 포털 update-all §5 의 kr_ PAT
+# 점검이 같은 날수로 재프로비저닝을 건다(HWAXPortal 시험이 두 값을 맞댄다). 다시 받으면 같은 이름의 앞 것이 곧바로 회수되므로 게이트웨이를
+# 다시 띄워야 새 것을 쥔다(update-all 의 재프로비저닝은 재기동까지가 한 벌이다).
+KOORM_RENEW_DAYS=30
+koorm_token_days_left() {
+  local tok="$1" base="${KOORM_BASE:-http://127.0.0.1:8700}"
+  [ -n "$tok" ] || return 0
+  curl -s -m 8 -H "Authorization: Bearer $tok" "$base/api/v1/me/tokens" 2>/dev/null | python3 -c '
+import datetime as dt, json, sys
+try:
+    rows = json.load(sys.stdin).get("data")
+except Exception:
+    raise SystemExit(0)
+for r in rows if isinstance(rows, list) else []:
+    if isinstance(r, dict) and r.get("token_prefix") == sys.argv[1] and not r.get("revoked_at"):
+        e = r.get("expires_at")
+        if not e:
+            print("none")
+            raise SystemExit(0)
+        try:
+            t = dt.datetime.fromisoformat(str(e).replace("Z", "+00:00"))
+        except ValueError:
+            raise SystemExit(0)
+        t = t if t.tzinfo else t.replace(tzinfo=dt.timezone.utc)
+        print(int((t - dt.datetime.now(dt.timezone.utc)).total_seconds() // 86400))
+        raise SystemExit(0)
+' "${tok:0:12}" 2>/dev/null || true
+}
 
 prev_mxwp_token() {  # $1=mcp|rest → 직전 config 의 mxwp 서비스 토큰(없으면 빈 문자열)
   [ -f "$CFG" ] || return 0
@@ -344,10 +375,22 @@ if [ -n "${HEAX_MCP_TOKEN:-}" ]; then
   if [ -d "$PARENT/KooRemapper/platform" ]; then
     [ -n "${KOORM_MCP_TOKEN:-}" ] || KOORM_MCP_TOKEN="$(prev_koorm_token)"
     _koorm_up=0   # DynaForge 가 실제로 응답했는가 — 아래 위임 메시지가 이 값을 봐야 한다.
+    _koorm_keep=0
     if koorm_token_alive "${KOORM_MCP_TOKEN:-}"; then
-      echo "  ✓ 기존 kr_ PAT 유효 — 재발급 생략"; _koorm_up=1
-    else
-      [ -n "${KOORM_MCP_TOKEN:-}" ] && echo "  · 기존 kr_ PAT 가 만료·취소됨(또는 검증 불가) — 재발급한다"
+      _koorm_up=1
+      _koorm_left="$(koorm_token_days_left "$KOORM_MCP_TOKEN")"
+      case "$_koorm_left" in
+        '')   echo "  ✓ 기존 kr_ PAT 유효(만료 시각은 못 읽음 — 이 DynaForge 판에 /api/v1/me/tokens 가 없으면 죽을 때 다시 받는다) — 재발급 생략"; _koorm_keep=1 ;;
+        none) echo "  ✓ 기존 kr_ PAT 유효(만료 없음) — 재발급 생략"; _koorm_keep=1 ;;
+        *) if [ "$_koorm_left" -lt "$KOORM_RENEW_DAYS" ]; then
+             echo "  · 기존 kr_ PAT 가 ${_koorm_left}일 뒤 만료 — 미리 다시 받는다(${KOORM_RENEW_DAYS}일 안쪽)"
+           else
+             echo "  ✓ 기존 kr_ PAT 유효(남은 ${_koorm_left}일) — 재발급 생략"; _koorm_keep=1
+           fi ;;
+      esac
+    fi
+    if [ "$_koorm_keep" = 0 ]; then
+      [ -n "${KOORM_MCP_TOKEN:-}" ] && [ "$_koorm_up" = 0 ] && echo "  · 기존 kr_ PAT 가 만료·취소됨(또는 검증 불가) — 재발급한다"
       echo "▶ DynaForge MCP 토큰 자동 발급(kr_ PAT)"
       _koorm_new="$(mint_koorm 2>/tmp/koormint.$$.err || true)"
       case "${_koorm_new:-}" in
@@ -355,7 +398,11 @@ if [ -n "${HEAX_MCP_TOKEN:-}" ]; then
               echo "  ✓ kr_ PAT 발급 → heax_registry.app_tokens.kooremapper_mcp" ;;
         # 발급 실패 시 기존 값을 지우지는 않는다(멀쩡한 토큰을 날리는 사고 방지).
         # 다만 그 토큰은 방금 검증에 실패했으므로 호출은 계속 401 이다 — 그 사실을 말해 둔다.
-        *) echo "  ⚠ kr_ PAT 발급 실패 — DynaForge MCP 도구는 호출 시 인증 실패한다(목록에는 뜬다)"
+        *) if [ "$_koorm_up" = 1 ]; then
+             echo "  ⚠ kr_ PAT 미리 다시 받기 실패 — 기존 것을 그대로 둔다(${_koorm_left}일 뒤 만료, 그때까지는 호출된다 · 다음 실행이 다시 해 본다)"
+           else
+             echo "  ⚠ kr_ PAT 발급 실패 — DynaForge MCP 도구는 호출 시 인증 실패한다(목록에는 뜬다)"
+           fi
            [ -s /tmp/koormint.$$.err ] && sed 's/^/    /' /tmp/koormint.$$.err >&2 ;;
       esac
       unset _koorm_new

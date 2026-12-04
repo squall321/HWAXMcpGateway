@@ -6772,7 +6772,7 @@ def test_tools_map_은_점수판을_덧붙이고_있던_칸은_그대로다(monk
     assert list(body) == ["map", "backends", "apps", "areas", "area_meta", "unclassified", "arg_scores", "write", "routine_read", "views",
                           "panel_read", "orig"] + (["tool_class", "gateway_annotated"] if gw.TOOL_CLASS_UNIFIED else []) + (
                           ["would_close"] if gw.TOOL_CLASS_MODE == "shadow" else []) + (
-                          ["gateway_filled"] if gw.ARG_DOC_FILL is not False else []) + (["purposes"] if gw.PURPOSES_ON else []) + ["roles", "default_view"], \
+                          ["gateway_filled"] if gw.ARG_DOC_FILL is not False else []) + (["purposes"] if gw.PURPOSES_ON else []) + ["roles", "default_view", "bundle_base"], \
         "있던 칸은 이름 · 순서 그대로이고 쓰기 목록(R3-D6) · 루틴 읽기 목록(R3 리뷰 #0) · 아는 보기(E-4) · 패널 확인용 읽기 목록(HA-20 B-2) · 원래 이름" \
         "(ontology-first F0) · 목적 묶음(mcp-modernize M3) · 역할 묶음과 기본 보기(token-saving TS-22)는 맨 뒤에 덧붙는다"
     assert body["map"]["ra_find"] == "reportarchive" and body["map"]["save_conversation"] == "_gateway"
@@ -8789,6 +8789,15 @@ def test_TS22_묶음에는_패널_도구와_배치가_부르는_맡기기_도구
     monkeypatch.setattr(gw, "VIEW_PANELS_ON", False)
     monkeypatch.setattr(gw, "_request_view", lambda: ("bundle", ("cad",), "portal"))
     assert "open_workflow_panel" not in {t.name for t in gw._listed_tools([])}, "패널 손잡이를 끈 박스는 종전대로"
+
+
+def test_TS22_도구_지도의_bundle_base_는_영역과_상관없이_묶음에_드는_도구다(monkeypatch):
+    """포털 역할 단추의 수가 지식 영역 없는 역할마다 정본 읽기 수만큼 적었다(12-04 반대 검토) — 게이트웨이가 늘 드는 도구 이름을 함께 준다."""
+    monkeypatch.setattr(gw, "route", {"delegate_start": ("hwax-deliberation", "delegate_start"), "cad_cut": ("heax-step_forge", "cad_cut"),
+                                      "search_cards": ("ai-data-hub", "search_cards")})
+    monkeypatch.setattr(gw, "_area_of", lambda name, app: {"cad_cut": "cad", "search_cards": "knowledge"}.get(name, "system"))
+    keep = gw._bundle_rule()
+    assert sorted(n for n, (bk, o) in gw.route.items() if keep(n, bk, o, set())) == ["delegate_start"]
 
 
 def test_TS22_기본_묶음은_채택_셈에서_고른_묶음과_따로_센다():

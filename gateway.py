@@ -15711,6 +15711,9 @@ def _bearer_gate(app, pat_verifier=None):
                 "roles": [{**_r, "tool_count": sum(1 for _n, (_bk, _orig) in route.items() if _keep(_n, _bk, _orig, set(_r["areas"])))}
                           for _keep in (_bundle_rule(),) for _r in _area_roles()],
                 "default_view": _view_text(*_portal_default_view()),
+                # 어느 묶음에나 드는 백엔드 도구(정본 허브 핵심 읽기 · bundle_always — 고른 영역과 상관없이) — 포털 역할 단추의 수가 이 셈 · 실제 목록과
+                # 맞게 더한다(12-04 반대 검토). 패널 도구는 목록에 늘 실리지만 역할 수에 넣지 않는다(영역 칸과 같다).
+                "bundle_base": sorted(_n for _keep in (_bundle_rule(),) for _n, (_bk, _orig) in route.items() if _keep(_n, _bk, _orig, set())),
             }, ensure_ascii=False).encode()
             await send({"type": "http.response.start", "status": 200,
                         "headers": [(b"content-type", b"application/json")]})

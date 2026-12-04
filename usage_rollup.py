@@ -2,7 +2,8 @@
 """포털 관리자 '이용 통계' 가 날마다 접어 가는 원천이다 — 포털 컨테이너는 이 원장을 열 수 없어 공유 비밀 창구(/usage-rollup)로 묻는다.
 
   · 감사 원장은 덧붙이기만 하고 돌리지 않는다(무기한). 물을 때마다 훑지 않게 **읽은 자리**(바이트)를 적어 두고 그 뒤의 줄만 접는다. 원장이
-    줄었거나 머리가 달라졌으면(잘림 · 바꿔치기) 접은 표를 비우고 처음부터 다시 접는다. 줄바꿈이 아직 없는 끝 줄은 다음에 읽는다.
+    줄었거나 머리가 달라졌으면(잘림 · 바꿔치기) 새 원장의 첫 날부터 지우고 처음부터 다시 접는다 — 그 앞 날의 셈은 남긴다(다시 셀 원장이 없다).
+    줄바꿈이 아직 없는 끝 줄은 다음에 읽는다. 같은 표를 쓰는 다른 프로세스가 먼저 더했으면 그 묶음은 적지 않고 새 자리에서 잇는다.
   · 접은 표는 sqlite 하나다 — 셈과 읽은 자리를 한 트랜잭션으로 적는다(중간에 죽어도 두 번 세지 않는다). 파일은 0600 이다(사람별 줄이 든다).
   · 한 번에 접는 시간에 기한이 있다(BUDGET_S). 넘기면 접은 데까지만 내고 complete=false 와 scanned_through(파일 차례로 마지막에 접은 줄의
     시각)로 말한다 — 다음 물음이 잇는다. 덜 접은 답의 수는 모자랄 수 있다(포털은 complete 인 답만 접어 둔다).
@@ -60,6 +61,9 @@ _SCHEMA = (
     " caller TEXT NOT NULL, for_user TEXT NOT NULL, le INTEGER NOT NULL, n INTEGER NOT NULL,"
     " PRIMARY KEY (day, backend, tool, via, caller, for_user, le)) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS auth (day TEXT NOT NULL, reason TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (day, reason)) WITHOUT ROWID",
+    # 경로표가 알려 준 원래 이름(감사 줄의 백엔드 · 노출 이름 → 원래 이름) — 백엔드가 내려갔거나 재집계가 경로표를 다시 채우는 사이에 접어도 같은 이름으로
+    # 접는다(12-04 반대 검토 — 경로표가 비면 접두 규칙으로 떨어져 한 도구가 두 칸으로 갈렸다). 표가 늘어도 SCHEMA_VERSION 은 그대로다(없으면 만든다).
+    "CREATE TABLE IF NOT EXISTS names (backend TEXT NOT NULL, name TEXT NOT NULL, orig TEXT NOT NULL, PRIMARY KEY (backend, name)) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) WITHOUT ROWID",
 )
 _HEAD_BYTES = 256               # 원장 머리의 지문 — 덧붙이기만 하는 파일이라 머리는 바뀌지 않는다
@@ -72,6 +76,12 @@ _REASON_OK = re.compile(r"[a-z-]{1,40}")
 _AUTH_TOOL = re.compile(r"[A-Z]{3,7} /mcp/?")
 _DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
 _FOR_OK = re.compile(r"[^@\s,;]{1,100}@[^@\s,;]{1,100}")      # 게이트웨이가 audit_for 에 적는 꼴(gateway._AUDIT_FOR_RE)
+# 경로표가 모르는 이름의 거절 — 게이트웨이 · 패널 PAT · 서비스 PAT 가 백엔드 없이 적는다. 이름은 요청이 정한 글자라 '(unknown)' 한 칸으로 접는다.
+UNKNOWN_TOOL_ERRORS = frozenset(("unknown tool", "panel-denied:unknown-tool", "service-denied:unknown-tool"))
+
+
+class _Stale(Exception):
+    """다른 프로세스가 같은 접은 표를 먼저 더했다 — 읽은 자리가 바뀌었다(다시 읽고 그 자리에서 잇는다)."""
 
 
 def kst_day(ts) -> str | None:
@@ -155,13 +165,28 @@ def quantile(counts: list, q: float):
 class _Fold:
     """접는 동안의 셈(한 묶음) — 끝에 한 트랜잭션으로 표에 더한다."""
 
-    def __init__(self) -> None:
+    def __init__(self, remembered: dict | None = None) -> None:
+        self.remembered = remembered if remembered is not None else {}     # (백엔드, 노출 이름) → 원래 이름 — 표의 names 와 이번에 배운 것
+        self.names: dict[tuple, str] = {}                                   # 이번 묶음에 경로표에서 새로 배운 것(끝에 표에 적는다)
         self.calls: dict[tuple, list] = {}
         self.lat: dict[tuple, int] = {}
         self.auth: dict[tuple, int] = {}
         self.fields: dict[str, str] = {}
         self.lines = self.bad = 0
         self.first = self.last = self.tail_ts = None
+
+    def _resolver(self, resolve, bk: str):
+        """경로표가 아는 이름은 그 답을 쓰고 배워 둔다. 모르면(백엔드가 내려감 · 재집계 사이 · 없어진 앱) 앞서 배운 답을 쓴다 — 둘 다 없을 때만 접두 규칙이다."""
+        def res(name: str):
+            hit = resolve(name) if resolve is not None else None
+            orig = str(hit[1] or "") if hit else ""
+            if orig:
+                if self.remembered.get((bk, name)) != orig:
+                    self.remembered[(bk, name)] = self.names[(bk, name)] = orig
+                return hit
+            known = self.remembered.get((bk, name))
+            return (bk, known) if known else None
+        return res
 
     def add(self, raw: bytes, resolve) -> None:
         if not raw.strip():
@@ -187,12 +212,12 @@ class _Fold:
             key = (day, reason if _REASON_OK.fullmatch(reason) else "other")
             self.auth[key] = self.auth.get(key, 0) + 1
             return
-        if backend is None and err == "unknown tool":
+        if backend is None and err in UNKNOWN_TOOL_ERRORS:
             bk, tool = "", "(unknown)"
         else:
             bk = str(backend or "")
             bk = bk if _NAME_OK.fullmatch(bk) or not bk else "(other)"
-            tool = fold_tool(rec.get("tool"), backend, resolve)
+            tool = fold_tool(rec.get("tool"), backend, self._resolver(resolve, bk))
         via = str(rec.get("via") or "")
         via = via if _VIA_OK.fullmatch(via) else ""
         caller = str(rec.get("caller") or "").strip().lower()[:200]
@@ -249,15 +274,29 @@ def _head_of(f, n: int) -> str:
     return hashlib.sha1(f.read(n)).hexdigest()
 
 
-def _commit(conn: sqlite3.Connection, fold: _Fold, meta: dict, *, wipe: bool, offset: int, head_n: int, head: str) -> dict:
-    """한 묶음의 셈과 읽은 자리를 한 트랜잭션으로 — 도중에 죽으면 둘 다 없던 일이 된다."""
+def _commit(conn: sqlite3.Connection, fold: _Fold, meta: dict, *, wipe: bool, offset: int, head_n: int, head: str,
+            keep_before: str | None = None) -> dict:
+    """한 묶음의 셈과 읽은 자리를 한 트랜잭션으로 — 도중에 죽으면 둘 다 없던 일이 된다.
+
+    읽기 시작한 뒤 다른 프로세스가 같은 표에 먼저 더했으면(읽은 자리 · 머리가 달라짐) 아무것도 적지 않고 _Stale 을 낸다 — _LOCK 은 한 프로세스
+    안의 잠금이라, 같은 원장 · 표를 쓰는 둘째 게이트웨이(GATEWAY_PORT 시험 실행)와 같은 줄을 두 번 더했다(12-04 반대 검토).
+
+    wipe(원장이 줄었거나 머리가 바뀜)는 새 원장의 첫 날(keep_before)부터만 지우고 다시 접는다 — 그 앞 날은 새 원장에 없어 다시 셀 수 없고, 이 표가
+    그 셈의 하나뿐인 사본이다(12-04 반대 검토 — 통째로 비우면 잘린 원장의 과거가 0 이 되고, 포털이 뺄 계정이 바뀌어 다시 물으면 닫힌 날까지 0 으로
+    덮였다). 새 원장에 읽을 줄이 없으면(keep_before 없음) 아무것도 지우지 않는다."""
     conn.execute("BEGIN IMMEDIATE")
     try:
+        cur = dict(conn.execute("SELECT k, v FROM meta WHERE k IN ('offset', 'head')").fetchall())
+        if (cur.get("offset"), cur.get("head")) != (meta.get("offset"), meta.get("head")):
+            raise _Stale
         if wipe:
+            cut = keep_before or "9999-12-31"
             for t in ("calls", "lat", "auth"):
-                conn.execute(f"DELETE FROM {t}")  # noqa: S608 — 표 이름은 이 파일의 고정 글자
+                conn.execute(f"DELETE FROM {t} WHERE day >= ?", (cut,))  # noqa: S608 — 표 이름은 이 파일의 고정 글자
+            kept = {k: v for k, v in meta.items() if (k == "first_day" or k.startswith("field:")) and v < cut}
+            last = conn.execute("SELECT MAX(d) FROM (SELECT MAX(day) d FROM calls UNION ALL SELECT MAX(day) FROM auth)").fetchone()[0]
             conn.execute("DELETE FROM meta WHERE k != 'schema'")
-            meta = {"schema": SCHEMA_VERSION}
+            meta = {"schema": SCHEMA_VERSION, **kept, **({"last_day": last} if last else {})}
         conn.executemany(
             "INSERT INTO calls VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (day, backend, tool, via, outcome, caller, for_user) DO UPDATE SET"
             " n = n + excluded.n, chars = chars + excluded.chars, chars_max = MAX(chars_max, excluded.chars_max),"
@@ -266,6 +305,7 @@ def _commit(conn: sqlite3.Connection, fold: _Fold, meta: dict, *, wipe: bool, of
                          " n = n + excluded.n", [(*k, v) for k, v in fold.lat.items()])
         conn.executemany("INSERT INTO auth VALUES (?, ?, ?) ON CONFLICT (day, reason) DO UPDATE SET n = n + excluded.n",
                          [(*k, v) for k, v in fold.auth.items()])
+        conn.executemany("INSERT OR REPLACE INTO names VALUES (?, ?, ?)", [(*k, v) for k, v in fold.names.items()])
         new = dict(meta)
         new.update(offset=str(offset), head_n=str(head_n), head=head,
                    lines=str(int(meta.get("lines") or 0) + fold.lines), bad=str(int(meta.get("bad") or 0) + fold.bad))
@@ -286,6 +326,56 @@ def _commit(conn: sqlite3.Connection, fold: _Fold, meta: dict, *, wipe: bool, of
     return new
 
 
+def _first_day_of(f, limit: int = 2000) -> str | None:
+    """바뀐 원장을 어느 날부터 다시 접을지 — 앞 limit 줄 가운데 가장 이른 KST 날(첫 줄만 보지 않는다 — 앞날로 적힌 줄이 실제로 있다). 없으면 None."""
+    f.seek(0)
+    first = None
+    for i, raw in enumerate(f):
+        if i >= limit or not raw.endswith(b"\n"):
+            break
+        try:
+            rec = json.loads(raw)
+        except ValueError:
+            continue
+        day = kst_day(rec.get("ts")) if isinstance(rec, dict) else None
+        if day and (first is None or day < first):
+            first = day
+    return first
+
+
+def _catch_up_from(conn: sqlite3.Connection, f, resolve, deadline: float) -> bool:
+    """지금 표의 읽은 자리에서 잇는다 — 다른 프로세스가 먼저 더했으면 _Stale(부르는 쪽이 다시 읽고 잇는다)."""
+    meta = _meta(conn)
+    remembered = {(b, n): o for b, n, o in conn.execute("SELECT backend, name, orig FROM names")}
+    size = os.fstat(f.fileno()).st_size
+    offset, head_n = int(meta.get("offset") or 0), int(meta.get("head_n") or 0)
+    wipe = bool(meta) and (size < offset or _head_of(f, head_n) != meta.get("head"))
+    keep_before = _first_day_of(f) if wipe else None
+    if wipe:
+        offset = 0
+    f.seek(offset)
+    while True:
+        fold, n = _Fold(remembered), 0
+        for raw in f:
+            if not raw.endswith(b"\n"):
+                break                       # 덜 쓰인 끝 줄 — 줄바꿈이 온 뒤에 읽는다
+            offset += len(raw)
+            fold.add(raw, resolve)
+            n += 1
+            if n >= CHUNK_LINES:
+                break
+        if n or wipe or not meta:
+            hn = min(_HEAD_BYTES, offset)
+            head = _head_of(f, hn)
+            f.seek(offset)
+            meta = _commit(conn, fold, meta, wipe=wipe, offset=offset, head_n=hn, head=head, keep_before=keep_before)
+            wipe = False
+        if n < CHUNK_LINES:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+
+
 def catch_up(db_path, audit_path, *, resolve=None, budget_s: float = BUDGET_S) -> bool:
     """읽은 자리 뒤의 감사 줄을 접는다 → 원장 끝까지 접었나. 원장이 없으면 접을 것이 없다(참 — 만들지 않는다)."""
     with _LOCK, closing(_open(db_path)) as conn:
@@ -294,34 +384,14 @@ def catch_up(db_path, audit_path, *, resolve=None, budget_s: float = BUDGET_S) -
         except FileNotFoundError:
             return True
         with f:
-            meta = _meta(conn)
-            size = os.fstat(f.fileno()).st_size
-            offset, head_n = int(meta.get("offset") or 0), int(meta.get("head_n") or 0)
-            wipe = bool(meta) and (size < offset or _head_of(f, head_n) != meta.get("head"))
-            if wipe:
-                offset = 0
             deadline = time.monotonic() + budget_s
-            f.seek(offset)
             while True:
-                fold, n = _Fold(), 0
-                for raw in f:
-                    if not raw.endswith(b"\n"):
-                        break                       # 덜 쓰인 끝 줄 — 줄바꿈이 온 뒤에 읽는다
-                    offset += len(raw)
-                    fold.add(raw, resolve)
-                    n += 1
-                    if n >= CHUNK_LINES:
-                        break
-                if n or wipe or not meta:
-                    hn = min(_HEAD_BYTES, offset)
-                    head = _head_of(f, hn)
-                    f.seek(offset)
-                    meta = _commit(conn, fold, meta, wipe=wipe, offset=offset, head_n=hn, head=head)
-                    wipe = False
-                if n < CHUNK_LINES:
-                    return True
-                if time.monotonic() >= deadline:
-                    return False
+                try:
+                    return _catch_up_from(conn, f, resolve, deadline)
+                except _Stale:
+                    # 다른 프로세스가 같은 표에 먼저 더했다 — 이번 묶음은 적지 않았다. 표의 새 읽은 자리에서 다시 잇는다.
+                    if time.monotonic() >= deadline:
+                        return False
 
 
 def _day_of(v, what: str) -> date:
@@ -452,6 +522,12 @@ def _adopt_open(path) -> sqlite3.Connection:
     if not p.exists():
         os.close(os.open(p, os.O_WRONLY | os.O_CREAT, 0o600))
     conn = sqlite3.connect(str(p), timeout=2.0, isolation_level=None)
+    # 셈 하나마다 커밋하는데, 이 셈은 tools/list 마다 이벤트 루프 위에서 돈다 — 되돌림 일지(기본)는 커밋마다 디스크를 두 번 맞추고(fsync), 운영 데이터
+    # 디스크(회전식)에서는 그 동안 게이트웨이 요청 전부가 선다(12-04 반대 검토). WAL + NORMAL 은 커밋마다 맞추지 않는다 — 전원이 나가면 마지막 몇
+    # 셈을 잃을 수 있지만 파일은 깨지지 않는다(셈이라 받아들인다). WAL 은 파일에 남는 설정이라 처음 한 번만 바뀐다. 곁 파일(-wal · -shm)은 sqlite 가
+    # 이 파일과 같은 권한(0600)으로 만든다.
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute(_ADOPT_SCHEMA)
     return conn
 

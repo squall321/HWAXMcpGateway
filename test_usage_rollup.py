@@ -78,16 +78,41 @@ def test_덜_쓰인_끝_줄은_줄바꿈이_올_때까지_세지_않는다(tmp_p
     assert _only(v["calls"])["calls"] == 2 and v["audit"]["bad"] == 0, "잘린 앞 절반을 깨진 줄로 세고 넘어가면 안 된다"
 
 
-def test_원장이_바뀌면_처음부터_다시_접는다(tmp_path):
-    """줄어든 파일(잘림) · 다른 파일(옮김 · 바꿔치기) — 옛 셈 위에 더하면 두 번 센다."""
+def test_원장이_바뀌면_새_원장의_첫_날부터_다시_접고_그_앞_날의_셈은_남긴다(tmp_path):
+    """줄어든 파일(잘림) · 다른 파일(옮김 · 바꿔치기) — 옛 셈 위에 더하면 두 번 센다. 새 원장에 없는 앞 날은 다시 셀 수 없어 접은 표가 하나뿐인
+    사본이다(12-04 반대 검토 — 통째로 비우면 그 과거가 0 이 되고, 포털이 다시 물으면 닫힌 날까지 0 으로 덮였다)."""
     box = Box(tmp_path)
     box.write(*[_line(f"2026-11-03T0{i}:00:00+00:00", "t", "app") for i in range(5)])
     assert _only(box.view()["calls"])["calls"] == 5
     box.write(_line("2026-11-04T01:00:00+00:00", "u", "app"), mode="w")           # 잘리고 새 줄 하나
-    assert {k[2]: v["calls"] for k, v in box.calls().items()} == {"u": 1}
+    assert {(k[0], k[2]): v["calls"] for k, v in box.calls().items()} == {("2026-11-03", "t"): 5, ("2026-11-04", "u"): 1}
     box.audit.unlink()
     box.write(*[_line(f"2026-11-05T0{i}:00:00+00:00", "w", "app") for i in range(8)])     # 다른 파일(더 길다 — 크기로는 못 가른다)
-    assert {k[2]: v["calls"] for k, v in box.calls().items()} == {"w": 8}
+    v = box.view()
+    assert {(r["day"], r["tool"]): r["calls"] for r in v["calls"]} == {("2026-11-03", "t"): 5, ("2026-11-04", "u"): 1, ("2026-11-05", "w"): 8}
+    assert (v["audit"]["first_day"], v["audit"]["last_day"], v["audit"]["lines"]) == ("2026-11-03", "2026-11-05", 8)
+    # 같은 날을 덮는 원장으로 바뀌면(백업에서 되살림) 그 날부터는 새 원장으로만 센다 — 두 번 세지 않는다
+    box.audit.unlink()
+    box.write(*[_line(f"2026-11-04T0{i}:00:00+00:00", "u", "app") for i in range(3)])
+    assert {(r["day"], r["tool"]): r["calls"] for r in box.view()["calls"]} == {("2026-11-03", "t"): 5, ("2026-11-04", "u"): 3}
+
+
+def test_새_원장의_다시_접을_날은_첫_줄이_아니라_앞_줄들_가운데_가장_이른_날이다(tmp_path):
+    box = Box(tmp_path)
+    box.write(*[_line(f"2026-11-03T0{i}:00:00+00:00", "t", "app") for i in range(4)])
+    box.view()
+    box.audit.unlink()
+    box.write(_line("2026-11-06T01:00:00+00:00", "late", "app"), _line("2026-11-03T05:00:00+00:00", "t", "app"))   # 앞날로 적힌 첫 줄
+    assert {(r["day"], r["tool"]): r["calls"] for r in box.view()["calls"]} == {("2026-11-03", "t"): 1, ("2026-11-06", "late"): 1}
+
+
+def test_새_원장에_읽을_줄이_없으면_아무것도_지우지_않는다(tmp_path):
+    box = Box(tmp_path)
+    box.write(*[_line(f"2026-11-03T0{i}:00:00+00:00", "t", "app") for i in range(4)])
+    box.view()
+    box.write("", mode="w")
+    v = box.view()
+    assert _only(v["calls"])["calls"] == 4 and v["audit"]["first_day"] == "2026-11-03"
 
 
 def test_원장이_없으면_빈_답이고_만들지_않는다(tmp_path):
@@ -122,6 +147,81 @@ def test_접두가_붙은_이름은_원래_이름으로_접는다(tmp_path):
     v = ur.view(box.db, box.audit, {"since": "2026-11-01", "until": "2026-11-30"}, resolve=routes.get)
     got = {r["tool"]: r["calls"] for r in v["calls"]}
     assert got == {"cancel_job": 3, "heaxstep_forge_info": 1}, "경로표가 원래 이름이라고 한 것은 접두를 떼지 않는다"
+
+
+def test_경로표가_한_번_알려_준_원래_이름은_경로표가_비어도_같은_이름으로_접는다(tmp_path):
+    """백엔드가 내려갔거나 재집계가 경로표를 다시 채우는 사이에 접으면 접두 규칙으로 떨어져 한 도구가 두 칸으로 갈렸다(12-04 반대 검토 —
+    원래 이름이 백엔드 키로 시작하는 ste_job_summary 가 job_summary 로)."""
+    box = Box(tmp_path)
+    box.write(_line("2026-11-03T01:00:00+00:00", "ste_job_summary", "ste"))
+    ur.view(box.db, box.audit, {"since": "2026-11-01", "until": "2026-11-30"}, resolve={"ste_job_summary": ("ste", "ste_job_summary")}.get)
+    box.write(_line("2026-11-03T02:00:00+00:00", "ste_job_summary", "ste"))
+    v = ur.view(box.db, box.audit, {"since": "2026-11-01", "until": "2026-11-30"}, resolve={}.get)
+    assert {r["tool"]: r["calls"] for r in v["calls"]} == {"ste_job_summary": 2}
+    box.write(_line("2026-11-03T03:00:00+00:00", "ste_other", "ste"))     # 한 번도 경로표가 알려 주지 않은 이름은 종전대로 접두 규칙
+    v = ur.view(box.db, box.audit, {"since": "2026-11-01", "until": "2026-11-30"}, resolve=None)
+    assert {r["tool"]: r["calls"] for r in v["calls"]} == {"ste_job_summary": 2, "other": 1}
+
+
+def test_패널_서비스_PAT_가_모르는_이름으로_거절된_줄도_한_칸으로_접는다(tmp_path):
+    box = Box(tmp_path)
+    box.write(_line("2026-11-03T01:00:00+00:00", "panel made up name", None, ok=False, ms=0, error="panel-denied:unknown-tool"),
+              _line("2026-11-03T01:00:01+00:00", "svc_made_up_name", None, ok=False, ms=0, error="service-denied:unknown-tool"),
+              _line("2026-11-03T01:00:02+00:00", "svc_listed_but_refused", "app", ok=False, ms=0, error="service-denied:not-listed"))
+    got = {(r["backend"], r["tool"]): r["calls"] for r in box.view()["calls"]}
+    assert got == {("", "(unknown)"): 2, ("app", "svc_listed_but_refused"): 1}
+    assert "made up" not in json.dumps(box.view(), ensure_ascii=False) and "svc_made_up_name" not in json.dumps(box.view())
+
+
+def _fold_in_child(db, audit, q, gate):
+    ur.CHUNK_LINES = 20                 # 묶음을 잘게 — 프로세스들의 묶음이 엇갈리게
+    gate.wait(30)                       # 함께 출발한다
+    q.put(ur.catch_up(db, audit, budget_s=120))
+
+
+def test_다른_프로세스가_같은_표를_함께_접어도_줄마다_한_번만_센다(tmp_path):
+    """_LOCK 은 한 프로세스 안의 잠금이다 — 같은 원장 · 표를 쓰는 둘째 게이트웨이(GATEWAY_PORT 시험 실행)와 같은 줄을 두 번 더했다(12-04 반대 검토)."""
+    import multiprocessing
+    box = Box(tmp_path)
+    n = 2000
+    lines = [_line(f"2026-11-03T{i // 3600:02d}:{i // 60 % 60:02d}:{i % 60:02d}+00:00", "t", "app") for i in range(n)]
+    box.write(*lines[:10])
+    ur.catch_up(box.db, box.audit)      # 표와 읽은 자리를 먼저 지어 둔다 — 첫 접기('바뀐 원장')가 겹침을 가리지 않고 곧바로 접기에서 엇갈린다
+    box.write(*lines[10:])
+    ctx = multiprocessing.get_context("fork")
+    q, gate = ctx.Queue(), ctx.Barrier(5)
+    procs = [ctx.Process(target=_fold_in_child, args=(box.db, box.audit, q, gate)) for _ in range(5)]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(120)
+    assert [q.get(timeout=5) for _ in procs] == [True] * 5
+    v = box.view()
+    assert (_only(v["calls"])["calls"], v["audit"]["lines"]) == (n, n)
+
+
+def test_읽은_뒤_다른_쪽이_먼저_더했으면_그_묶음은_적지_않고_새_자리에서_잇는다(tmp_path, monkeypatch):
+    """위 시험의 결정적 판 — 첫 묶음을 적기 바로 앞에 다른 프로세스가 같은 표에 원장 전부를 더한 것으로 만든다."""
+    import time
+    box = Box(tmp_path)
+    n = 120
+    lines = [_line(f"2026-11-03T01:{i // 60:02d}:{i % 60:02d}+00:00", "t", "app") for i in range(n)]
+    box.write(*lines[:10])
+    ur.catch_up(box.db, box.audit)          # 표에 읽은 자리가 이미 있다(첫 접기는 빈 표라 '바뀐 원장' 으로 다시 접어 겹침이 가려진다)
+    box.write(*lines[10:])
+    monkeypatch.setattr(ur, "CHUNK_LINES", 50)
+    real, raced = ur._commit, []
+
+    def commit(conn, fold, meta, **kw):
+        if not raced:
+            raced.append(1)
+            with closing(ur._open(box.db)) as other, open(box.audit, "rb") as f:       # 다른 프로세스 — 제 연결 · 제 파일로 끝까지 접는다
+                ur._catch_up_from(other, f, None, time.monotonic() + 30)
+        return real(conn, fold, meta, **kw)
+    monkeypatch.setattr(ur, "_commit", commit)
+    assert ur.catch_up(box.db, box.audit) is True and raced
+    v = box.view()
+    assert (_only(v["calls"])["calls"], v["audit"]["lines"]) == (n, n)
 
 
 def test_주소가_든_이름은_주소를_떼고_모르는_도구는_한_칸으로_접는다(tmp_path):
@@ -354,6 +454,19 @@ def test_채택_셈은_날_갈래_열쇠마다_올리고_기간으로_낸다(tmp
         ur.adopt_note(p, "nope", "x")
     ur.adopt_note(p, "prompt", "질의 글은 싣지 않는다 <script>", day="2026-11-27")
     assert {r["key"] for r in ur.adopt_query(p, "2026-11-27", "2026-11-27") if r["kind"] == "prompt"} == {"purpose-drop-prep", "(other)"}
+
+
+def test_채택_셈은_커밋마다_디스크를_맞추지_않는_WAL_로_적고_곁_파일도_주인만_읽는다(tmp_path):
+    """tools/list 마다 이벤트 루프 위에서 도는 셈이다 — 되돌림 일지는 커밋마다 fsync 해 회전식 디스크에서 요청 전부를 세웠다(12-04 반대 검토)."""
+    import os
+    p = tmp_path / "usage-adoption.sqlite"
+    ur.adopt_note(p, "tools_list", "light", day="2026-11-27")
+    with closing(sqlite3.connect(p)) as c:
+        assert c.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    for f in (p, p.with_name(p.name + "-wal")):
+        if f.exists():
+            assert oct(os.stat(f).st_mode & 0o777) == "0o600", f
+    assert ur.adopt_query(p, "2026-11-01", "2026-11-30") == [{"day": "2026-11-27", "kind": "tools_list", "key": "light", "n": 1}]
 
 
 def test_이용_통계_창구는_채택_셈을_주면_같은_기간의_adoption_을_덧붙인다(tmp_path):

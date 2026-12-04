@@ -5029,6 +5029,29 @@ def test_감사_원장에_잘린_글은_원문_길이를_단다(tmp_path, monkey
     assert (short["error"], short["note"], short["corr"]) == ("짧은 실패", "cache-hit", "conv-9"), "짧은 글은 그대로다"
 
 
+def test_감사_원장은_주인만_읽고_옛_파일은_기동_때_좁힌다(tmp_path, monkeypatch, caplog):
+    """호출자 · IP · audit_for 가 든다 — 기본 umask 로 0644 로 생겼다(12-04 반대 검토). 독자(백업 · 이용 보고 · 동기화)는 같은 사용자다."""
+    import os
+    import stat
+    f = tmp_path / "a.jsonl"
+    monkeypatch.setattr(gw, "AUDIT_PATH", str(f))
+    old = os.umask(0o022)
+    try:
+        gw._audit("t", "b", True, "", 1)
+    finally:
+        os.umask(old)
+    assert stat.S_IMODE(f.stat().st_mode) == 0o600, "새 원장은 처음부터 주인만"
+    f.chmod(0o644)                                  # 옛 판이 만든 원장
+    with caplog.at_level("INFO", logger=gw.log.name):
+        gw._audit_tighten()
+    assert stat.S_IMODE(f.stat().st_mode) == 0o600 and "644" in caplog.text
+    gw._audit("t", "b", True, "", 1)
+    assert len(f.read_text(encoding="utf-8").splitlines()) == 2, "좁힌 뒤에도 덧붙인다"
+    monkeypatch.setattr(gw, "AUDIT_PATH", str(tmp_path / "없음.jsonl"))
+    gw._audit_tighten()                             # 원장이 없으면 아무것도 안 한다(만들지 않는다)
+    assert not (tmp_path / "없음.jsonl").exists()
+
+
 # ── 오류 봉투는 isError 가 아니어도 감사에 ok=false(HWAXPortal docs/request-1027 HG-06) ─────────────────────────────
 # 점검기 · 사용 통계가 감사 원장의 ok 로 실패를 센다. 호출부가 `ok=not isError` 만 적어서 200 + {"error": …} 가 성공으로 세였다.
 _ENVELOPE_CASES = [

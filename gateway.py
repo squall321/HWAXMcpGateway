@@ -1251,11 +1251,26 @@ def _audit(tool, backend, ok, err, ms, caller=None, mode=None, note=None, corr=N
             _pnl = None
         if _pnl is not None:
             rec["uri"] = _clip(_pnl.get("uri") or "", 200)
-        with open(AUDIT_PATH, "a") as f:
+        # 주인만(0600) — 호출자 · IP · audit_for 가 든다. 기본 umask 로 열면 0644 로 생겼다(12-04 반대 검토). 옛 파일은 기동 때 _audit_tighten 이 좁힌다.
+        with os.fdopen(os.open(AUDIT_PATH, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600), "a") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except Exception:  # noqa: BLE001
         pass
-    _note_search_outcome(caller, tool, backend, bool(ok))      # 찾기 → 부르기 → 성공(E-9 ①) — 이 감사 줄이 그 찾기의 결과인가
+    _note_search_outcome(caller, tool, backend, bool(ok))
+
+
+def _audit_tighten() -> None:
+    """기동 때 한 번 — 감사 원장이 주인 밖에 열려 있으면(옛 판이 기본 umask 로 만든 0644) 0600 으로 좁힌다. 이 박스의 원장 독자(백업 · 이용 보고 ·
+    Drive 동기화 · 게이트웨이 보고서 스크립트)는 모두 같은 사용자로 돈다. 남의 파일이거나 못 바꾸면 한 줄만 남기고 그대로 뜬다. 되돌리기는 chmod 644."""
+    try:
+        st = os.stat(AUDIT_PATH)
+        if st.st_mode & 0o077 and st.st_uid == os.getuid():
+            os.chmod(AUDIT_PATH, 0o600)
+            log.info("감사 원장을 주인만 읽게 좁혔다(%o → 600): %s", st.st_mode & 0o777, AUDIT_PATH)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        log.warning("감사 원장 권한을 좁히지 못했다 — 그대로 뜬다: %r", exc)      # 찾기 → 부르기 → 성공(E-9 ①) — 이 감사 줄이 그 찾기의 결과인가
 
 
 class _HttpStatusSeen(Exception):
@@ -2399,6 +2414,7 @@ async def _revive_loop(tg):
 @asynccontextmanager
 async def _backends_lifespan():
     """백엔드 영속 세션 + 도구 집계. streamable_http_app 의 세션매니저 lifespan 과 함께 돈다."""
+    _audit_tighten()
     async with anyio.create_task_group() as tg:
         _task_group_holder["tg"] = tg
         for key, spec in BACKENDS.items():

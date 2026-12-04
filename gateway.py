@@ -3605,7 +3605,9 @@ def _areas_overlay(raw: dict) -> dict:
         if not isinstance(add, dict):
             dropped.append(part)
             continue
-        good = {k: v for k, v in add.items() if isinstance(k, str) and k and v in keys}
+        # 값이 글이 아니면(목록 · 객체 — 「"odb-hub": ["ecad"]」 꼴의 실수) 그 줄만 버린다 — `v in keys` 가 TypeError 로 표 전체를 깨고, 기본 묶음을 고르는
+        # 인증 관문까지 500 으로 만들었다(12-04 반대 검토)
+        good = {k: v for k, v in add.items() if isinstance(k, str) and k and isinstance(v, str) and v in keys}
         dropped += [f"{part}.{k}" for k in add if k not in good]
         out[part] = {**(raw.get(part) or {}), **good}
     dropped += [k for k in over if k not in ("apps", "tools", "_doc")]
@@ -3682,11 +3684,16 @@ def _area_roles() -> list[dict]:
 
 
 def _portal_default_view() -> tuple[str, tuple[str, ...]]:
-    """포털 연결인데 보기를 고르지 않은 사람의 보기 — 손잡이가 role 이면 default 역할들의 영역 묶음(없으면 전체), 아니면 손잡이의 보기 글."""
-    if PORTAL_DEFAULT_VIEW != "role":
-        return _parse_view(PORTAL_DEFAULT_VIEW) or ("full", ())
-    areas = tuple(dict.fromkeys(a for r in _area_roles() if r["default"] for a in r["areas"]))[:_VIEW_AREAS_MAX]
-    return ("bundle", areas) if areas else ("full", ())
+    """포털 연결인데 보기를 고르지 않은 사람의 보기 — 손잡이가 role 이면 default 역할들의 영역 묶음(없으면 전체), 아니면 손잡이의 보기 글. 인증 관문이
+    부르므로 무엇이 틀려도(표 · 덧씌우기) 예외를 내지 않고 전체로 간다 — 표 하나의 실수가 기본 사용자 전원의 요청을 500 으로 만들지 않게(12-04 반대 검토)."""
+    try:
+        if PORTAL_DEFAULT_VIEW != "role":
+            return _parse_view(PORTAL_DEFAULT_VIEW) or ("full", ())
+        areas = tuple(dict.fromkeys(a for r in _area_roles() if r["default"] for a in r["areas"]))[:_VIEW_AREAS_MAX]
+        return ("bundle", areas) if areas else ("full", ())
+    except Exception as exc:  # noqa: BLE001
+        log.warning("기본 묶음을 정하지 못해 전체 목록으로 간다: %r", exc)
+        return ("full", ())
 
 
 # ── 목적 묶음 정본 — tool_purposes.json(추적) + 박스 덧씌우기(HWAXPortal docs/mcp-modernize M3) ─────────────────────────────────────────
@@ -7668,7 +7675,8 @@ ONTO_LOOKUP_TOOL = types.Tool(
     description=(
         "온톨로지 조회 — 이름 · 코드 · 별칭을 사내 코어 정본 개체(PLM 과제 · 개발모델 · 프로젝트 · 고장모드 · 시험항목 · 가상검증 · 관리 기준 · 물성)로 "
         "풀고, 그 개체로 각 앱에서 부를 도구와 인자를 준다 — ontology 검색 · 정본 조회의 입구. 판정은 정본 허브의 것을 그대로 준다: exact 면 object"
-        "(type_slug · key · name · object_id)와 next(앱마다 key 를 채운 다음 호출 — 그대로 부른다), candidates 면 후보를 사람에게 보이고 어느 것인지 "
+        "(type_slug · key · name · object_id)와 next(앱마다 key 를 채운 다음 호출 — 그대로 부른다. 그 도구가 목록에 없으면 invoke_tool(name, "
+        "arguments) 로 부른다), candidates 면 후보를 사람에게 보이고 어느 것인지 "
         "묻는다(ask_user — 고르지 않는다), none 이면 없다(tried 의 타입 — 짐작하지 않는다), refused 면 정본에 닿지 못했거나 권한이 없다('없다' 가 아니다). "
         "query 에는 이름 · 코드만, 타입은 type 으로 따로 준다."
     ),
@@ -11951,7 +11959,9 @@ def _listed_tools(groups: list[str]) -> list[types.Tool]:
         return [t for t in vis if id(t) in local or t.name in names or (route.get(t.name, ("",))[0] in apps and _ui_uri(t))]
     want, local = set(areas), {id(t) for t in _local_tools()} | {id(READONLY_ALLOWLIST_TOOL)}
     keep = _bundle_rule()
-    return [t for t in vis if id(t) in local or keep(t.name, *route.get(t.name, ("", "")), want)]
+    # 패널 도구는 영역과 상관없이 싣는다(G-1 — 가벼운 · 목적 보기와 같다). invoke_tool 로 감싸 부르면 패널이 열리지 않아, 기본 묶음 사용자에게 SimFlow · ARP ·
+    # StepForge 패널이 사라졌다(12-04 반대 검토)
+    return [t for t in vis if id(t) in local or (VIEW_PANELS_ON and _ui_uri(t)) or keep(t.name, *route.get(t.name, ("", "")), want)]
 
 
 def _bundle_rule():
@@ -11959,8 +11969,13 @@ def _bundle_rule():
     규칙을 쓴다). 정본 읽기는 어느 묶음에나, 형제 사본은 지식 영역 도구만(TS-22), 그 밖은 고른 영역의 도구만."""
     d = _CORE_VOCAB["data"] or {}
     canon, sib, reads = d.get("canonical"), d.get("siblings") or frozenset(), d.get("core_reads") or frozenset()
+    # 어느 묶음에나 싣는 백엔드 도구(원래 이름 — tool_areas.json bundle_always) — 등록 배치가 까는 명령 · 규칙(위임 · 절 초안 · 변환)이 그 이름을 부르고
+    # 「없으면 꺼져 있다고 말하고 멈춘다」 — system · report 영역이라 기본 · 역할 묶음에서 빠져 켠 박스에서도 멈췄다(12-04 반대 검토)
+    always = frozenset(x for x in (_tool_areas().get("bundle_always") or []) if isinstance(x, str))
 
     def keep(name: str, key: str, orig: str, want: set) -> bool:
+        if orig in always:
+            return True
         area = _area_of(name, key)
         if key in sib and area != "knowledge":
             return False
@@ -11991,6 +12006,10 @@ def _view_info(groups: list[str]) -> dict:
     out.update(listed=len(listed), hidden_by_view=len(vis) - len(listed))
     if src:
         out["source"] = src.split(";", 1)[0]
+    if "no-portal" in src:
+        out["error"] = "포털에서 보기 설정을 받지 못해 종전대로 전체 목록을 냈다 — 포털이 돌아오면 재연결 때 그 사람의 보기를 따른다"
+    if "unusable" in src:
+        out["error"] = "포털에 저장한 보기를 이 박스가 쓰지 못해(꺼진 보기 · 모르는 꼴) 전체 목록을 냈다 — 포털 '개인 토큰 › 허브에 보일 앱' 에서 다시 고른다"
     if "bad-header" in src:
         out["error"] = ("연결 머리 X-HWAX-View 의 꼴이 틀려 전체 목록을 냈다 — full · light · bundle:<영역>,<영역> · "
                         + ("purpose:<목적 키>,<목적 키> · " if PURPOSE_VIEW_ON else "") + "portal(포털에서 고른 보기를 따른다) 가운데 하나다")
@@ -14853,8 +14872,10 @@ async def _list_tools(req: types.ListToolsRequest):
     if req is None:
         return _visible_tools(_request_groups())
     _vmode, _vareas, _vsrc = _request_view()
-    _VIEW_LISTS[_vmode] = _VIEW_LISTS.get(_vmode, 0) + 1
-    _adopt("tools_list", _vmode)                      # 보기 채택을 날마다 디스크에(재기동에도 남는다 — M0)
+    # 기본 묶음(포털에서 고르지 않은 사람)은 따로 센다 — 고른 묶음과 섞이면 보기 채택이 부풀었다(12-04 반대 검토)
+    _vkey = "bundle-default" if _vsrc.startswith("portal-default") else _vmode
+    _VIEW_LISTS[_vkey] = _VIEW_LISTS.get(_vkey, 0) + 1
+    _adopt("tools_list", _vkey)                       # 보기 채택을 날마다 디스크에(재기동에도 남는다 — M0)
     if _vmode == "purpose":
         for _k in _vareas:
             _adopt("view_purpose", _k)                # 어느 목적 보기로 붙었나(M3)
@@ -16019,9 +16040,20 @@ def _bearer_gate(app, pat_verifier=None):
                 _view, _vsrc = ("full", ()), "exempt"
             elif _cv.lower() == VIEW_PORTAL:
                 # 포털에서 보기를 고르지 않았으면(또는 저장 값이 틀린 꼴이면) 기본 묶음 — default 역할(TS-22, 손잡이 GATEWAY_PORTAL_DEFAULT_VIEW=full 이면 종전 전체)
-                _pv = _parse_view((_ent or {}).get("view"))
-                _dv = None if _pv else _portal_default_view()
-                _view, _vsrc = (_pv, "portal") if _pv else (_dv, "default") if _dv[0] == "full" else (_dv, "portal-default")
+                # 기본 묶음은 포털이 '고르지 않았다(빈 글)' 고 답한 사람에게만 — 포털 답을 모르면(불통 · 직전 값 없음) 저장한 사람도 있으니 종전대로 전체,
+                # 저장한 보기를 이 박스가 못 쓰면(목적 보기를 끈 박스 등) 종전대로 전체(12-04 반대 검토 — 둘 다 기본 묶음으로 줄었고 안내는 '고르지 않았다' 였다)
+                _saved = (_ent or {}).get("view") if isinstance(_ent, dict) else None
+                _pv = _parse_view(_saved)
+                if _pv:
+                    _view, _vsrc = _pv, "portal"
+                elif not isinstance(_ent, dict) or "view" not in _ent:
+                    # 포털 답을 모르거나(불통 · 직전 값 없음) 보기 칸이 없는 옛 포털 — 지금 포털은 고르지 않은 사람에게도 빈 글을 싣는다
+                    _view, _vsrc = ("full", ()), "default;no-portal"
+                elif str(_saved or "").strip():
+                    _view, _vsrc = ("full", ()), "portal;unusable"
+                else:
+                    _dv = _portal_default_view()
+                    _view, _vsrc = (_dv, "default") if _dv[0] == "full" else (_dv, "portal-default")
             else:
                 _hv = _parse_view(_cv) if _cv else None
                 _view, _vsrc = (_hv, "header") if _hv else (("full", ()), "default;bad-header" if _cv else "default")

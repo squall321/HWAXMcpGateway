@@ -8555,8 +8555,10 @@ def test_E4_보기는_연결이_청할_때만_포털_설정이고_머리가_없�
     assert run(b"Bearer gw-secret", None, "portal") == (None, None), "GW_TOKEN(에이전트 서버 · 심의)은 두 머리를 버린다 — 늘 전체"
     dflt = gw._view_text(*gw._portal_default_view())
     assert dflt == "bundle:knowledge,research,expert,report", "기본 묶음은 default 역할(보고서 · 지식 — TS-22)"
-    assert _view_gate(monkeypatch, None)(b"Bearer me", me, "portal") == (dflt, "portal-default"), "포털에서 보기를 안 골랐으면 기본 묶음(TS-22)"
-    assert _view_gate(monkeypatch, "bundle:")(b"Bearer me", me, "portal") == (dflt, "portal-default"), "포털 값이 틀린 꼴이면 안 고른 것과 같다"
+    assert _view_gate(monkeypatch, None)(b"Bearer me", me, "portal") == ("full", "default;no-portal"), \
+        "보기 칸이 없는 옛 포털은 종전대로 전체 — 지금 포털은 안 고른 사람에게 빈 글을 싣는다(12-04 반대 검토)"
+    assert _view_gate(monkeypatch, "bundle:")(b"Bearer me", me, "portal") == ("full", "portal;unusable"), \
+        "저장한 값을 이 박스가 못 쓰면 종전대로 전체(12-04 반대 검토 — 안 고른 것과 같게 보아 기본 묶음으로 줄었다)"
     assert _view_gate(monkeypatch, None)(b"Bearer me", me) == ("full", "default"), "머리 없는 연결은 보기를 안 골라도 전체 그대로(10-31)"
     assert _view_gate(monkeypatch, "")(b"Bearer me", me, "portal") == (dflt, "portal-default"), "포털은 '안 골랐다' 를 빈 글로 싣는다(TS-22)"
     assert _view_gate(monkeypatch, "full")(b"Bearer me", me, "portal") == ("full", "portal"), "전체를 고른 사람은 전체 — 기본과 갈린다"
@@ -8715,7 +8717,7 @@ def test_TS22_역할_표의_오타는_그_역할만_버리고_모르는_영역�
                                        ("bundle:cad", (("bundle", ("cad",)), "portal-default")), ("틀린 꼴", (("full", ()), "default"))])
 def test_TS22_기본_보기_손잡이로_종전_전체나_다른_보기로_바꾼다(monkeypatch, knob, want):
     monkeypatch.setattr(gw, "PORTAL_DEFAULT_VIEW", knob)
-    view, src = _view_gate(monkeypatch, None)(b"Bearer me", {"email": "u@x.io", "groups": []}, "portal")
+    view, src = _view_gate(monkeypatch, "")(b"Bearer me", {"email": "u@x.io", "groups": []}, "portal")
     assert (view, src) == (gw._view_text(*want[0]), want[1])
     assert _view_gate(monkeypatch, "light")(b"Bearer me", {"email": "u@x.io", "groups": []}, "portal") == ("light", "portal"), \
         "고른 사람은 손잡이와 상관없다"
@@ -8730,6 +8732,69 @@ def test_TS22_기본_묶음의_view_는_출처와_포털에서_바꾸는_자리_
     _view_kit(monkeypatch, "bundle:cad,mesh,sim,calc,result,material", src="portal")
     v = json.loads(asyncio.run(gw._list_tool_apps({})).content[0].text)["view"]
     assert v["roles"] == ["worker", "material"] and "고르지 않아" not in v["note"]
+
+
+def test_TS22_포털_답을_모르면_종전대로_전체이고_저장한_목적_보기를_못_쓰면_전체다(monkeypatch):
+    """12-04 반대 검토 — 포털 불통 · 직전 값 없음이면 전체를 저장한 사람도 기본 묶음이 됐고, 목적 보기를 끈 박스에서 저장한 목적 보기가 기본 묶음이 됐다
+    (둘 다 안내는 '고르지 않았다'). 기본 묶음은 포털이 빈 글로 '안 골랐다' 고 답한 사람에게만."""
+    me = {"email": "u@x.io", "groups": []}
+    run = _view_gate(monkeypatch, "purpose:drop-result")
+    monkeypatch.setattr(gw, "PURPOSE_VIEW_ON", False)
+    assert run(b"Bearer me", me, "portal") == ("full", "portal;unusable")
+
+    async def down(email, base, **_kw):
+        return None
+    monkeypatch.setattr(gw, "_portal_access", down)
+    monkeypatch.setattr(gw, "_ENT_LAST", {})
+    monkeypatch.setattr(gw, "_ENT_CACHE", {})
+    view, src = run(b"Bearer me", me, "portal")
+    assert (view, src) == ("full", "default;no-portal"), (view, src)
+
+
+def test_TS22_덧씌우기의_글_아닌_값은_그_줄만_버리고_기본_묶음_관문은_예외를_내지_않는다(monkeypatch, tmp_path):
+    """「"odb-hub": ["ecad"]」 꼴 실수가 `v in keys` 의 TypeError 로 표 전체를 깨고, 보기를 안 고른 포털 연결 전원의 요청을 관문에서 500 으로 만들었다
+    (12-04 반대 검토)."""
+    over = tmp_path / "tool_areas.local.json"
+    over.write_text(json.dumps({"apps": {"odb-hub": ["ecad"], "testscope": {"x": 1}, "heax-step_forge": "cad"}}), encoding="utf-8")
+    monkeypatch.setattr(gw, "_AREAS_LOCAL_PATH", over)
+    monkeypatch.setattr(gw, "_AREAS_CACHE", {"mtime": None, "data": None})
+    tx = gw._tool_areas()
+    assert tx["apps"]["heax-step_forge"] == "cad" and tx["apps"]["odb-hub"] == "ecad", "글 아닌 값은 그 줄만 버리고 추적 표 값이 남는다"
+    me = {"email": "u@x.io", "groups": []}
+    assert _view_gate(monkeypatch, "")(b"Bearer me", me, "portal")[1] == "portal-default"
+    monkeypatch.setattr(gw, "_area_roles", lambda: (_ for _ in ()).throw(TypeError("boom")))
+    assert gw._portal_default_view() == ("full", ()), "무엇이 틀려도 관문은 예외 없이 전체"
+    assert _view_gate(monkeypatch, "")(b"Bearer me", me, "portal") == ("full", "default")
+
+
+def test_TS22_묶음에는_패널_도구와_배치가_부르는_맡기기_도구가_늘_든다(monkeypatch):
+    """위임 · 절 초안 · 변환(delegate_* · draft_section · llm_transform)은 system · report 영역이라 기본 · 역할 묶음에서 빠져, 켠 박스에서도 등록 배치의
+    명령이 「꺼져 있다」 며 멈췄다. 패널 도구(_meta.ui)는 invoke_tool 로 감싸면 패널이 안 열린다 — 가벼운 · 목적 보기처럼 늘 싣는다(12-04 반대 검토)."""
+    tools = [types.Tool(name=n, description="d", inputSchema={"type": "object"}) for n in
+             ("delegate_start", "delegate_status", "draft_section", "llm_transform", "cad_cut", "search_cards")]
+    panel = types.Tool(name="open_workflow_panel", description="p", inputSchema={"type": "object"}).model_copy(
+        update={"meta": {"ui": {"resourceUri": "ui://simflow/workflow"}}})
+    vis = [*tools, panel]
+    monkeypatch.setattr(gw, "_visible_tools", lambda groups: list(vis))
+    monkeypatch.setattr(gw, "route", {"delegate_start": ("hwax-deliberation", "delegate_start"), "delegate_status": ("hwax-deliberation", "delegate_status"),
+                                      "draft_section": ("hwax-deliberation", "draft_section"), "llm_transform": ("hwax-deliberation", "llm_transform"),
+                                      "cad_cut": ("heax-step_forge", "cad_cut"), "search_cards": ("ai-data-hub", "search_cards"),
+                                      "open_workflow_panel": ("heax-simflow", "open_workflow_panel")})
+    monkeypatch.setattr(gw, "_area_of", lambda name, app: {"cad_cut": "cad", "search_cards": "knowledge", "open_workflow_panel": "sim",
+                                                           "draft_section": "report", "llm_transform": "report"}.get(name, "system"))
+    for view in (("bundle", ("cad",)), ("bundle", ("knowledge", "research", "expert", "report"))):
+        monkeypatch.setattr(gw, "_request_view", lambda v=view: (v[0], v[1], "portal-default"))
+        names = {t.name for t in gw._listed_tools([])}
+        assert {"delegate_start", "delegate_status", "draft_section", "llm_transform", "open_workflow_panel"} <= names, (view, names)
+    monkeypatch.setattr(gw, "VIEW_PANELS_ON", False)
+    monkeypatch.setattr(gw, "_request_view", lambda: ("bundle", ("cad",), "portal"))
+    assert "open_workflow_panel" not in {t.name for t in gw._listed_tools([])}, "패널 손잡이를 끈 박스는 종전대로"
+
+
+def test_TS22_기본_묶음은_채택_셈에서_고른_묶음과_따로_센다():
+    src = open(gw.__file__, encoding="utf-8").read()
+    assert '_vkey = "bundle-default" if _vsrc.startswith("portal-default") else _vmode' in src
+    assert '_adopt("tools_list", _vkey)' in src
 
 
 def test_TS22_도구_지도는_역할과_묶음이_싣는_수_기본_보기_글을_준다(monkeypatch):

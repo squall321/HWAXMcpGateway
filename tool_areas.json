@@ -11,7 +11,8 @@
     "박스 덧씌우기 tool_areas.local.json(gitignore) — apps · tools 두 칸만 받고 값은 이 파일 areas 의 키여야 한다(틀린 줄만 버린다 · 깨지면 통째로 버린다). dev 에 없는 사내 앱의 영역은 그 앱 주인이 정하고 운영 박스가 거기 적는다 — dev 는 짐작 값을 넣지 않는다(HWAXPortal docs/request-1125 CT-02).",
     "역할(roles) — 영역 위에 '누가 쓰나' 를 얹은 이름 붙은 묶음이다(HWAXPortal docs/token-saving TS-21 · TS-22, 사용자 결정 12-04). 보기 글은 여전히 bundle:<영역>,… 이고 역할은 포털 보기 화면이 영역을 한 번에 고르는 단추다.",
     "default 가 켜진 역할의 영역이 기본 묶음이다 — 포털 등록 배치로 붙었는데(X-HWAX-View: portal) 포털에서 보기를 고르지 않은 사람에게 간다(게이트웨이 손잡이 GATEWAY_PORTAL_DEFAULT_VIEW=full 이면 종전대로 전체). system 영역은 어느 역할에도 없다(게이트웨이 자체 도구는 어느 묶음에나 실린다).",
-    "12-04 — cae00 실제 목록을 보고 사용자가 정한 값(TS-22): SP 허브 셋(mountsoldatahub · ncdevdatahub · mfgdatahub)과 datarelay → data, testscope → test(새 영역), odb-hub · devlab-checklist → ecad(새 영역). 박스 덧씌우기는 그대로 이긴다."
+    "12-04 — cae00 실제 목록을 보고 사용자가 정한 값(TS-22): SP 허브 셋(mountsoldatahub · ncdevdatahub · mfgdatahub)과 datarelay → data, testscope → test(새 영역), odb-hub · devlab-checklist → ecad(새 영역). 박스 덧씌우기는 그대로 이긴다.",
+    "bundle_always — 어느 묶음(기본 · 역할 · 손으로 고른 영역)에나 싣는 백엔드 도구의 원래 이름. 등록 배치가 까는 명령 · 규칙(위임 · 절 초안 · 변환)이 이 이름을 부르고 「없으면 꺼져 있다고 말하고 멈춘다」 — 영역(system · report)만으로는 기본 · 역할 묶음에서 빠졌다(12-04 반대 검토). 그 박스에서 꺼진 도구는 원래 목록에 없으니 싣지 않는다."
   ],
   "areas": [
     {"key": "cad", "label": "CAD·형상 제어", "description": "STEP 어셈블리를 직접 다룬다 — 반입·파트 찾기·이름·배치·치수·단면·질량·형상 점검·STEP 되쓰기."},
@@ -31,6 +32,7 @@
     {"key": "quality", "label": "품질·불량 이력", "description": "사내 PLM 문제점(불량) 조회 — 사례 상세·처리 이력·첨부, 과제/모델·담당자 검색, 증상으로 유사 사례 찾기, 부품 불량 · 대책 사례(SIREN)."},
     {"key": "test", "label": "시험 규격·장비", "description": "시험 항목 · 장비 · 신뢰성 시험 · 규격 문서 카탈로그의 조회와 등록 — TestScope."}
   ],
+  "bundle_always": ["delegate_start", "delegate_status", "delegate_result", "delegate_cancel", "draft_section", "llm_transform"],
   "roles": [
     {"key": "worker", "label": "디지털 워커", "description": "플랫폼을 직접 다룬다 — CAD 형상 · 메시 · 해석 실행 · 바로 답하는 계산 · 결과 분석.", "areas": ["cad", "mesh", "sim", "calc", "result"]},
     {"key": "report-knowledge", "label": "보고서 · 지식", "description": "근거를 찾고 판단해 문서로 — 사내 지식 · 웹/논문 조사 · 전문가 심의/리스크 심사 · 보고서/발표.", "areas": ["knowledge", "research", "expert", "report"], "default": true},

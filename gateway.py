@@ -9,6 +9,7 @@ import json
 import logging
 import mmap
 import os
+import posixpath
 import queue
 import re
 import secrets
@@ -8544,13 +8545,18 @@ async def _artifact_to_dynaforge(a: dict) -> types.CallToolResult:
 # StepForge 는 새 판이 앞 판을 대체하면 **앞 판에 등록된 덱**마다 이월을 스스로 건다(SF-RL2). 덱이 DynaForge 세션에 있으면 그 바이트를 StepForge 에 넣어야
 # 하는데 LLM 이 나르면 토큰이 가장 크게 샌다 — 게이트웨이가 서버끼리 옮긴다. 받기는 그 사람의 DynaForge 자격(rest.dyna-forge per_user — 세션 파일 목록 ·
 # 내려받기), 넣기는 StepForge 덱 등록 REST(SF-RL1 — multipart 한 요청 · 주체는 부르는 사람 명의 단언 X-Heax-Sso-Assertion).
-#  · ⚠ 받는 쪽 꼴(경로 · 칸 이름)은 StepForge 의 12-12 안이다 — 착지 때 확정되면 아래 SF_DECK_* 를 맞춘다(그쪽 답신이 정본).
-#  · 인클루드 닫힘 — 받은 바이트를 **끝까지** 훑어 *INCLUDE 를 찾고(규칙은 DynaForge kfile_inspect 와 같다 — _deck_include_scan) 깊이 먼저로 따라가 한 번씩.
-#    DynaForge 의 meta.includes 는 쓰지 않는다 — 앞 8,000,000 바이트만 보아(truncated_scan) 큰 덱 뒤쪽의 인클루드를 놓치고, 그러면 반쪽 모델이 조용히
-#    등록된다(그쪽 runner_loop 도 같은 까닭으로 안 쓴다). 경로는 주 덱 폴더 기준 상대 경로를 글자 그대로(`\` → `/` · `.` 마디만 걷음) 넘긴다 — DynaForge
-#    적용 op 이 relpath 글자 일치를 본다. `..` · 절대 경로는 거절한다(StepForge 도 거절하고, DynaForge 는 그 마디를 버리고 다른 이름으로 저장해 조용히
-#    어긋난다). 세션에 없는 인클루드나 변형 인클루드(*INCLUDE_TRANSFORM · *INCLUDE_PATH …)가 하나라도 있으면 하나도 넣지 않는다 — 양쪽 규칙 모두
-#    *INCLUDE 만 따라가므로 변형을 넘기면 그 파일이 빠진 덱이 된다.
+#  · 받는 쪽 꼴(경로 · 칸 이름 · 사람 · 서비스 단언)은 StepForge D-720(SF-RL1 계획 12-12 — 이 도구의 꼴 그대로 받기로 함)이다. 착지 값이 바뀌면 아래 SF_DECK_* 를 맞춘다.
+#  · 인클루드 닫힘 — 두 앱이 같다고 맞춘 규칙(DynaForge `include_closure::read` — src/parser/IncludeClosure.cpp · StepForge `core/kfile.include_closure` ·
+#    LS-DYNA R16 Vol I *INCLUDE)을 세션 파일 목록 위에서 그대로 걷는다(_deck_include_scan · _deck_names) — 키워드 줄은 1열 `*` + 글자(들여 쓴 `*` 줄은 자료) ·
+#    맨 *INCLUDE 는 이름 카드 여러 장(다음 키워드 줄이 끝낸다 · ` +` 로 세 줄까지 잇는다 · 빈 줄 · `$` 는 건너뜀) · 파일마다 첫 *END 에서 그 파일이 끝난다 ·
+#    찾기는 주 덱 폴더 먼저(중첩된 인클루드도 끌어온 파일의 폴더가 아니라 주 덱 폴더) · 못 찾고 이름에 경로가 없으면 *INCLUDE_PATH(· _RELATIVE) 폴더를 읽은
+#    차례로 · 깊이 먼저 · 같은 파일을 다시 끌어오면(순환 · 두 번 · 주 덱 자신) 불완전 · 깊이 16 위끝 · 맨 *INCLUDE 와 *INCLUDE_PATH 밖의 인클루드 카드
+#    (_TRANSFORM · _BINARY · _STAMPED …)는 따라가지 않아 불완전. 불완전하면 하나도 넣지 않는다(StepForge 는 받은 파일 집합이 제 닫힘과 같을 때만 받고,
+#    DynaForge 적용 op 은 계획의 includes 와 제 닫힘이 다르면 거절한다). 들여 쓴 *INCLUDE · *END 와 이름 자리의 들여 쓴 `*` 줄도 거절한다 — LS-DYNA ·
+#    DynaForge 는 자료로 읽고 StepForge(12-12 main)는 키워드로 읽어 두 앱의 닫힘이 갈린다(StepForge 에 알림 — 맞추면 걷는다).
+#    받은 바이트를 **끝까지** 훑는다 — DynaForge 의 meta.includes 는 앞 8,000,000 바이트만 본 값(truncated_scan · Python kfile_inspect)이라 쓰지 않는다.
+#    경로는 주 덱 폴더 기준 상대 경로(정규화)로 넘긴다. 절대 경로 · 주 덱 폴더 밖(`..`)은 거절한다 — StepForge 는 받은 덱을 주 덱 폴더를 뿌리로 다시
+#    걸어 그 밖을 거절한다.
 #  · 크기는 받기 전(DynaForge 가 적은 크기)과 받는 중(실제 바이트) 둘 다 본다(파일마다 512 MB · 합 2 GB — 계약 §5 단계 4). 받은 바이트는 DynaForge 가
 #    적은 sha256 과 맞댄다.
 #  · 서비스 신원은 받지 않는다(지금은 사람만 — 자동 사슬은 HB-RL2 가 서비스 단언 길로 짓는다).
@@ -8560,13 +8566,16 @@ SF_DECK_FIELDS = {"main": "main", "includes": "includes", "include_paths": "incl
 SF_DECK_FILE_MAX = 512 * 1024 * 1024
 SF_DECK_TOTAL_MAX = 2 * 1024 * 1024 * 1024
 SF_DECK_INCLUDES_MAX = 256
+SF_DECK_MAX_DEPTH = 16       # 중첩 깊이 위끝 — DynaForge include_closure::read 의 maxDepth · StepForge INCLUDE_MAX_DEPTH 와 같은 값(두 앱 규약)
+SF_DECK_NAME_LINES = 3       # 이름 한 장이 ` +` 로 잇는 줄 수 위끝(매뉴얼 *INCLUDE: 78 + 78 + 80 = 236자 — 두 앱과 같다)
 DF_DECK_TO_SF_TOOL = types.Tool(
     name="dynaforge_deck_to_step_forge",
     description=(
         "DynaForge 세션의 덱(주 덱 + *INCLUDE 닫힘)을 StepForge 과제(CAD 개정)의 덱으로 서버끼리 등록한다 — 파일 바이트가 모델을 지나지 않는다. 등록해 두면 그 "
         "개정을 다음 판이 대체할 때 StepForge 가 이 덱으로 이월(carryover)을 스스로 건다. 부르는 사람 명의로 그 사람이 볼 수 있는 세션에서 받고 그 사람 명의로 "
-        "StepForge 에 넣는다. 인클루드는 덱 바이트를 끝까지 훑어 찾고 주 덱 폴더 기준 상대 경로를 글자 그대로 옮긴다 — 폴더 밖(..) · 절대 경로 · 세션에 없는 인클루드 · "
-        "변형 인클루드(*INCLUDE_TRANSFORM 등)가 있으면 하나도 넣지 않고 거절한다. "
+        "StepForge 에 넣는다. 인클루드는 두 앱과 같은 닫힘 규칙(LS-DYNA *INCLUDE — 이름 여러 장 · *END · *INCLUDE_PATH)으로 덱 바이트를 끝까지 훑어 찾고 "
+        "주 덱 폴더 기준 상대 경로로 옮긴다 — 폴더 밖(..) · 절대 경로 · 세션에 없는 인클루드 · 따라가지 않는 인클루드 카드(*INCLUDE_TRANSFORM 등) · 같은 파일 "
+        "다시 끌어오기 · 들여 쓴 키워드 꼴이 있으면 하나도 넣지 않고 거절한다. "
         "같은 덱을 다시 넣으면 StepForge 가 앞 등록을 돌려준다(reused). 답 — deck_id · reused · 인클루드(앞 20개) · 다음 호출. StepForge 이월 산출물을 "
         "DynaForge 로 옮길 때는 artifact_to_dynaforge_session."
     ),
@@ -8594,41 +8603,101 @@ def _deck_relpath(raw: str) -> str | None:
     return "/".join(comps)
 
 
-def _deck_include_scan(f) -> tuple[list[str], list[str]]:
-    """받은 덱 파일을 **끝까지** 훑어 (*INCLUDE 경로 원문들, 변형 인클루드 키워드들)을 낸다. 끝나면 파일을 처음으로 되감는다.
+def _deck_kwline(mm, ls: int, size: int) -> bool:
+    """`ls` 에서 시작하는 줄이 키워드 줄인가 — **1열이 `*`** 이고 다음이 ASCII 글자(LS-DYNA 「키워드 앞 `*` 는 1열」 · DynaForge deckscan::isKeywordLine)."""
+    return ls + 1 < size and mm[ls] == 0x2A and (0x41 <= mm[ls + 1] <= 0x5A or 0x61 <= mm[ls + 1] <= 0x7A)
 
-    규칙은 DynaForge `kfile_inspect._scan_keywords` 와 같다 — 줄머리(공백만 지나온) `*` 줄의 첫 낱말이 `*INCLUDE` 면 그 뒤 첫 줄 중 주석(`$`) ·
-    빈 줄이 아닌 줄이 경로다. 다른 점은 하나 — 그쪽은 앞 8,000,000 바이트만 읽는다. `*INCLUDE_…`(TRANSFORM · PATH · BINARY …)는 따로 낸다.
-    줄머리가 아닌 `*`(주석 · 자료 안)는 그 줄 끝으로 건너뛴다 — 덱 대부분인 수치 줄에는 `*` 가 없어 큰 파일도 memchr 속도로 지나간다.
+
+def _deck_names(mm, p: int, size: int, odd: list[str]) -> tuple[list[bytes], int]:
+    """인클루드 카드의 이름 카드 — 키워드 줄 다음 `p` 부터(DynaForge include_closure::namesFrom · StepForge _include_names 와 같은 규칙).
+    다음 키워드 줄이 끝낸다 · 빈 줄 · `$` 주석은 건너뛴다 · ` +` 로 끝나면 다음 줄을 잇는다(SF_DECK_NAME_LINES 줄까지 · 이을 줄이 없으면 ` +` 째 이름).
+    이름 자리에 1열 키워드가 아닌 `*` 줄이 있으면 `odd` 에 적는다(DynaForge 는 이름으로 · StepForge 는 끝으로 읽어 갈린다).
+    돌려주는 것 — (이름들, 다음 키워드 줄 자리 — 없으면 size)."""
+    lines: list[bytes] = []
+    q = p
+    while q < size and not _deck_kwline(mm, q, size):
+        e = mm.find(b"\n", q)
+        e = size if e == -1 else e
+        lines.append(mm[q:e])
+        q = e + 1
+    names: list[bytes] = []
+    i = 0
+    while i < len(lines):
+        t = lines[i].strip(b" \t\r\n")
+        if not t or t.startswith(b"$"):
+            i += 1
+            continue
+        if t.startswith(b"*"):
+            odd.append("이름 자리의 `*` 줄 " + t[:40].decode("latin-1"))
+        part, name, k = t, b"", 1
+        while k < SF_DECK_NAME_LINES and part.endswith(b" +") and i + 1 < len(lines):
+            nxt = lines[i + 1].strip(b" \t\r\n")
+            if nxt.startswith(b"*"):
+                odd.append("이름 이음 자리의 `*` 줄 " + nxt[:40].decode("latin-1"))
+            name += part[:-2]
+            part = nxt
+            i += 1
+            k += 1
+        names.append(name + part)
+        i += 1
+    return names, min(q, size)
+
+
+def _deck_include_scan(f) -> tuple[list[tuple[str, str]], list[str]]:
+    """받은 덱 파일 하나를 첫 *END 까지 **바이트로 끝까지** 훑어 인클루드 카드를 읽는 차례대로 낸다. 끝나면 파일을 처음으로 되감는다.
+
+    규칙은 DynaForge `include_closure::read` · StepForge `kfile.include_closure` 와 같다(위 머리말) — 사건은 ("inc", 맨 *INCLUDE 의 이름) ·
+    ("path", *INCLUDE_PATH · _RELATIVE 의 폴더) · ("variant", 따라가지 않는 인클루드 키워드) · ("badname", UTF-8 이 아닌 이름). 둘째 값은 두 앱의
+    읽기가 갈리는 줄(들여 쓴 *INCLUDE · *END · 이름 자리의 `*` 줄)이다. 파일 맨 앞 UTF-8 BOM 은 뗀다(두 앱과 같다).
+    1열이 아닌 `*`(주석 · 자료 안)는 그 줄 끝으로 건너뛴다 — 덱 대부분인 수치 줄에는 `*` 가 없어 큰 파일도 memchr 속도로 지나간다.
     """
     f.flush()
     f.seek(0, 2)
     size = f.tell()
-    incs: list[str] = []
-    variants: list[str] = []
+    events: list[tuple[str, str]] = []
+    odd: list[str] = []
     if size:
         with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
-            pos = mm.find(b"*")
+            start = 3 if mm[:3] == b"\xef\xbb\xbf" else 0
+            pos = mm.find(b"*", start)
             while pos != -1:
                 end = mm.find(b"\n", pos)
                 end = size if end == -1 else end
-                if not mm[mm.rfind(b"\n", 0, pos) + 1:pos].decode("latin-1").strip():      # 줄머리 — 키워드 줄
-                    kw = mm[pos:end].decode("latin-1").split()[0].upper()
-                    if kw == "*INCLUDE":
-                        p = end + 1
-                        while p < size:
-                            e = mm.find(b"\n", p)
-                            e = size if e == -1 else e
-                            line = mm[p:e].decode("latin-1")
-                            if line.strip() and not line.lstrip().startswith("$"):
-                                incs.append(line.strip())
-                                break
-                            p = e + 1
-                    elif kw.startswith("*INCLUDE_"):
-                        variants.append(kw[:40])
+                nl = mm.rfind(b"\n", start, pos)
+                ls = start if nl == -1 else nl + 1
+                if ls == pos:
+                    if _deck_kwline(mm, ls, size):
+                        kw = mm[pos:end].split(None, 1)[0].decode("latin-1").upper()
+                        if kw == "*END":
+                            break                                   # 이 파일은 여기서 끝난다(주 덱이면 덱이 끝난다)
+                        if kw.startswith("*INCLUDE"):
+                            names, nxt = _deck_names(mm, end + 1, size, odd)
+                            if kw == "*INCLUDE" or kw.startswith("*INCLUDE_PATH"):
+                                for nm in names:
+                                    try:
+                                        events.append(("inc" if kw == "*INCLUDE" else "path", nm.decode("utf-8")))
+                                    except UnicodeDecodeError:
+                                        events.append(("badname", nm.decode("utf-8", "replace")[:120]))
+                            else:
+                                events.append(("variant", kw[:40]))
+                            pos = mm.find(b"*", nxt) if nxt < size else -1
+                            continue
+                elif not mm[ls:pos].strip(b" \t"):                  # 들여 쓴 `*` 줄 — LS-DYNA · DynaForge 는 자료, StepForge 는 키워드로 읽는다
+                    tok = mm[pos:end].split(None, 1)[0].decode("latin-1").upper()
+                    if tok == "*END" or tok.startswith("*INCLUDE"):
+                        odd.append(f"들여 쓴 {tok[:40]}")
                 pos = mm.find(b"*", end)
     f.seek(0)
-    return incs, variants
+    return events, odd
+
+
+def _deck_rel(name: str) -> str | None:
+    """인클루드 · *INCLUDE_PATH 이름 → 주 덱 폴더 기준 정규화 상대 경로(DynaForge joinPath 뒤 파일 시스템이 푸는 것과 같은 꼴 — `.` · `a/..` 걷음).
+    절대 경로(`/` · 드라이브 문자) · 주 덱 폴더 밖(`..`)이면 None. `\\` 는 바꾸지 않는다(리눅스의 두 앱도 글자로 본다)."""
+    if not name or name.startswith("/") or (len(name) > 1 and name[1] == ":"):
+        return None
+    r = posixpath.normpath(name)
+    return None if r == ".." or r.startswith("../") else r
 
 
 def _openapi_has(doc: dict, path: str, method: str) -> bool:
@@ -8709,18 +8778,43 @@ async def _dynaforge_deck_to_step_forge(a: dict) -> types.CallToolResult:
                 files = {str(x.get("filename")): x for x in rows if isinstance(x, dict)} if isinstance(rows, list) else {}
                 if deck not in files:
                     return done(False, error=f"세션에 그 덱이 없다({deck[:60]!r})", detail="get_session 의 files[].filename 그대로 준다")
-                base_dir = deck.rsplit("/", 1)[0] + "/" if "/" in deck else ""
-                # ② 받으며 닫힘을 찾는다 — 주 덱부터 깊이 먼저 · 한 번씩. 인클루드는 받은 바이트에서 찾는다(meta.includes 는 앞 8MB 만 — 위 머리말).
-                #    전부 받아 DynaForge 가 적은 sha256 과 맞추고 걸리는 것이 하나도 없을 때만 넣는다.
+                main_dir = deck.rsplit("/", 1)[0] if "/" in deck else ""
+
+                def in_session(rel: str) -> str:
+                    return f"{main_dir}/{rel}" if main_dir else rel
+
+                # ② 받으며 닫힘을 찾는다 — 주 덱부터 깊이 먼저(LS-DYNA 가 읽는 차례 · 두 앱의 닫힘 규칙 — 위 머리말). 인클루드는 받은 바이트에서 찾는다
+                #    (meta.includes 는 앞 8MB 만). 전부 받아 DynaForge 가 적은 sha256 과 맞추고 걸리는 것이 하나도 없을 때만 넣는다.
                 staged: list[tuple[str, object, int, str]] = []     # (주 덱 폴더 기준 상대 경로, 임시 파일, 바이트, sha256) — 첫 줄이 주 덱
-                seen: set[str] = {deck[len(base_dir):]}             # 주 덱을 스스로 인클루드해도 두 번 넣지 않는다
+                visited: set[str] = {deck}                          # 세션 경로 — 주 덱도 든다(주 덱을 다시 끌어오면 순환)
+                search: list[str] = []                              # *INCLUDE_PATH 폴더(주 덱 폴더 기준 · 읽은 차례로 쌓인다)
                 outside: list[str] = []
                 missing: list[str] = []
                 variants: list[str] = []
+                cycles: list[str] = []
+                odd: list[str] = []
+                depth_cut: list[str] = []
                 total = 0
                 too_big = "크기 상한을 넘는다 — 하나도 넣지 않았다(파일마다 512 MB · 합 2 GB)"
 
-                async def visit(rel: str, row: dict) -> types.CallToolResult | None:
+                def resolve(name: str) -> str | None:
+                    """이름 → 주 덱 폴더 기준 상대 경로(세션에 있을 때) — 주 덱 폴더 먼저, 못 찾고 이름에 경로가 없으면 *INCLUDE_PATH 폴더를 차례로
+                    (DynaForge include_closure::resolvePath). 폴더 밖 · 절대면 outside, 못 찾으면 missing 에 적고 None."""
+                    rel = _deck_rel(name)
+                    if rel is None:
+                        outside.append(name[:120])
+                        return None
+                    if in_session(rel) in files:
+                        return rel
+                    if "/" not in name and "\\" not in name:
+                        for d in search:
+                            cand = posixpath.normpath(f"{d}/{name}")
+                            if in_session(cand) in files:
+                                return cand
+                    missing.append(name[:120])
+                    return None
+
+                async def visit(rel: str, row: dict, depth: int) -> types.CallToolResult | None:
                     nonlocal total
                     if len(staged) > SF_DECK_INCLUDES_MAX:
                         return done(False, error=f"인클루드가 {SF_DECK_INCLUDES_MAX}개를 넘는다 — 하나도 넣지 않았다")
@@ -8745,34 +8839,51 @@ async def _dynaforge_deck_to_step_forge(a: dict) -> types.CallToolResult:
                         return done(False, error=f"받은 {rel} 의 sha256 이 DynaForge 가 적은 것과 다르다 — 하나도 넣지 않았다")
                     total += n
                     staged.append((rel, f, n, h.hexdigest()))
-                    incs, kws = await anyio.to_thread.run_sync(_deck_include_scan, f)
-                    variants.extend(f"{rel}: {k}" for k in kws)
-                    for raw in incs:
-                        sub = _deck_relpath(raw)
+                    events, strange = await anyio.to_thread.run_sync(_deck_include_scan, f)
+                    odd.extend(f"{rel}: {s}" for s in strange)
+                    for kind, val in events:
+                        if kind == "path":
+                            d = _deck_rel(val)
+                            if d is None:
+                                outside.append(f"*INCLUDE_PATH {val[:100]}")
+                            else:
+                                search.append(d)
+                            continue
+                        if kind == "variant":
+                            variants.append(f"{rel}: {val}")
+                            continue
+                        if kind == "badname":
+                            missing.append(f"{val} (이름이 UTF-8 이 아니다)")
+                            continue
+                        sub = resolve(val)
                         if sub is None:
-                            outside.append(str(raw)[:120])
                             continue
-                        if sub in seen:
+                        if depth + 1 > SF_DECK_MAX_DEPTH:
+                            depth_cut.append(f"{rel} → {sub}")
                             continue
-                        hit = files.get(base_dir + sub) or (files.get(sub) if base_dir else None)
-                        if hit is None:
-                            missing.append(sub)
+                        if in_session(sub) in visited:
+                            cycles.append(f"{rel} → {sub}")
                             continue
-                        seen.add(sub)
-                        err = await visit(sub, hit)
+                        visited.add(in_session(sub))
+                        err = await visit(sub, files[in_session(sub)], depth + 1)
                         if err is not None:
                             return err
                     return None
 
-                err = await visit(deck, files[deck])
+                err = await visit(deck, files[deck], 0)
                 if err is not None:
                     return err
-                why = [w for w, xs in (("인클루드가 주 덱 폴더 밖이나 절대 경로를 가리킨다", outside), ("세션에 없는 인클루드가 있다", missing),
-                                       ("변형 인클루드(*INCLUDE_TRANSFORM · *INCLUDE_PATH 등)가 있다", variants)) if xs]
+                found = (("outside", "인클루드가 주 덱 폴더 밖이나 절대 경로를 가리킨다", outside), ("missing", "세션에 없는 인클루드가 있다", missing),
+                         ("variants", "따라가지 않는 인클루드 카드(*INCLUDE_TRANSFORM 등)가 있다", variants),
+                         ("cycles", "같은 파일을 다시 끌어온다(순환 · 두 번)", cycles),
+                         ("depth_cut", f"인클루드 중첩이 {SF_DECK_MAX_DEPTH} 단을 넘는다", depth_cut),
+                         ("odd", "들여 쓴 키워드 꼴이 있다(LS-DYNA · DynaForge 와 StepForge 의 읽기가 갈린다)", odd))
+                why = [w for _k, w, xs in found if xs]
                 if why:
                     return done(False, error=" · ".join(why) + " — 하나도 넣지 않았다",
-                                **{k: xs[:DF_XFER_SHOW] for k, xs in (("outside", outside), ("missing", missing), ("variants", variants)) if xs},
-                                detail="StepForge 덱 등록은 주 덱 폴더 기준 상대 경로의 *INCLUDE 만 받는다 — 덱의 인클루드를 고치거나 빠진 파일을 세션에 올린 뒤 다시 부른다")
+                                **{k: xs[:DF_XFER_SHOW] for k, _w, xs in found if xs},
+                                detail="StepForge 덱 등록은 두 앱의 닫힘 규칙(LS-DYNA *INCLUDE — 계약 §5)이 완결로 보는 덱만 받는다 — 덱의 인클루드를 고치거나 "
+                                       "빠진 파일을 세션에 올린 뒤 다시 부른다")
                 # ③ 넣기 — StepForge 덱 등록 REST 한 요청(그 사람 명의 단언)
                 sbase = str(sconf["base"]).rstrip("/")
                 inj = sconf["inject"]

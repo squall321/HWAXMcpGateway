@@ -21355,29 +21355,119 @@ def test_HB_RL1b_세션에_없는_인클루드가_있으면_하나도_넣지_않
     assert err is True and out["missing"] == ["gone.k"] and rec["sf"] == [], out
 
 
-def test_HB_RL1b_변형_인클루드가_있으면_하나도_넣지_않는다(monkeypatch):
+def test_HB_RL1b_따라가지_않는_인클루드_카드가_있으면_하나도_넣지_않는다(monkeypatch):
     files = {"model.k": b"*KEYWORD\n*INCLUDE_TRANSFORM\nsub.k\n1,0,0\n*INCLUDE\nmat.k\n*END\n", "sub.k": b"x", "mat.k": b"m"}
     run, rec, _f = _d2s_kit(monkeypatch, files=files)
     out, err = run()
-    assert err is True and "변형 인클루드" in out["error"] and out["variants"] == ["model.k: *INCLUDE_TRANSFORM"] and rec["sf"] == [], out
+    assert err is True and "따라가지 않는 인클루드 카드" in out["error"] and out["variants"] == ["model.k: *INCLUDE_TRANSFORM"] and rec["sf"] == [], out
 
 
-def test_HB_RL1b_하위_폴더의_주_덱은_그_폴더_기준으로_찾고_돌거나_스스로를_인클루드해도_한_번씩(monkeypatch):
-    files = {"decks/main.k": b"*INCLUDE\nsub/x.k\n", "decks/sub/x.k": b"*INCLUDE\nsub/y.k\n", "decks/sub/y.k": b"*INCLUDE\nsub/x.k\n*INCLUDE\nmain.k\n"}
+def test_HB_RL1b_하위_폴더의_주_덱은_그_폴더_기준으로_찾고_중첩도_주_덱_폴더에서(monkeypatch):
+    # 두 앱 규칙 — 중첩된 인클루드도 끌어온 파일의 폴더가 아니라 주 덱 폴더에서 찾는다(sub/x.k 안의 'sub/y.k' 는 decks/sub/y.k)
+    files = {"decks/main.k": b"*INCLUDE\nsub/x.k\n", "decks/sub/x.k": b"*INCLUDE\nsub/y.k\n", "decks/sub/y.k": b"*NODE\n", "decks/sub/sub/y.k": b"wrong"}
     run, rec, _files = _d2s_kit(monkeypatch, files=files)
     out, err = run(deck="decks/main.k")
     assert err is False and out["includes"] == ["sub/x.k", "sub/y.k"] and out["main"] == "decks/main.k", out
-    assert [c.decode() for n, _f, c in rec["posted"][0] if n == "include_paths"] == ["sub/x.k", "sub/y.k"], "주 덱을 인클루드로 다시 넣지 않는다"
+    assert [c for n, _f, c in rec["posted"][0] if n == "includes"] == [files["decks/sub/x.k"], files["decks/sub/y.k"]], "끌어온 파일 폴더 기준(sub/sub/y.k)이 아니다"
 
 
-def test_HB_RL1b_인클루드_훑기는_DynaForge_규칙대로_줄머리_키워드와_다음_자료_줄만():
-    body = (b"*KEYWORD\r\n$*INCLUDE\r\n$ not.k\r\n  *include  \r\n\r\n$ path below\r\n  sub/a.k  \r\n*NODE\r\n1, 0.0, 0.0, 0.0 $ *INCLUDE in data\r\n"
-            b"*INCLUDE_PATH\r\n/lib\r\n*INCLUDEX\r\nno.k\r\n*INCLUDE\r\n")
+@pytest.mark.parametrize("files, where", [
+    ({"decks/main.k": b"*INCLUDE\nsub/x.k\n", "decks/sub/x.k": b"*INCLUDE\nsub/y.k\n", "decks/sub/y.k": b"*INCLUDE\nsub/x.k\n"}, ["sub/y.k → sub/x.k"]),
+    ({"decks/main.k": b"*INCLUDE\nsub/x.k\n", "decks/sub/x.k": b"*INCLUDE\nmain.k\n"}, ["sub/x.k → main.k"]),
+    ({"decks/main.k": b"*INCLUDE\nsub/x.k\n./sub/x.k\n", "decks/sub/x.k": b"*NODE\n"}, ["decks/main.k → sub/x.k"]),
+])
+def test_HB_RL1b_같은_파일을_다시_끌어오면_두_앱처럼_불완전이라_넣지_않는다(monkeypatch, files, where):
+    # DynaForge include_closure 의 cycles · StepForge 의 complete=false — LS-DYNA 는 두 번 읽어 번호가 겹치거나 끝나지 않는다(한 번만 읽는 규칙이 없다)
+    run, rec, _f = _d2s_kit(monkeypatch, files=files)
+    out, err = run(deck="decks/main.k")
+    assert err is True and "다시 끌어온다" in out["error"] and out["cycles"] == where and rec["sf"] == [], out
+
+
+def test_HB_RL1b_이름_카드_여러_장과_이음과_파일마다의_END(monkeypatch):
+    main = (b"*KEYWORD\n*INCLUDE\na.k\n$ comment\n\nlong/pa +\nth/b.k\nx +\ny +\nz.k\n*include\nc.k\n*END\n*INCLUDE\nafter_end.k\n")
+    files = {"model.k": main, "a.k": b"*INCLUDE\nd.k\n*END\n*INCLUDE\nnot_read.k\n", "long/path/b.k": b"b", "xyz.k": b"xyz", "c.k": b"c", "d.k": b"d"}
+    run, rec, _f = _d2s_kit(monkeypatch, files=files)
+    out, err = run()
+    assert err is False, out
+    assert [c.decode() for n, _f, c in rec["posted"][0] if n == "include_paths"] == ["a.k", "d.k", "long/path/b.k", "xyz.k", "c.k"], \
+        "이름 여러 장 · ` +` 세 줄 이음 · 소문자 키워드 · 주 덱 *END 뒤와 a.k 의 *END 뒤는 안 읽는다 · 깊이 먼저"
+
+
+def test_HB_RL1b_이음은_세_줄까지이고_이을_줄이_없으면_더하기째_이름(monkeypatch):
+    files = {"model.k": b"*INCLUDE\np +\nq +\nr +\ns.k\n*INCLUDE\ndangle +\n*END\n", "pqr +": b"never"}
+    run, rec, _f = _d2s_kit(monkeypatch, files=files)
+    out, err = run()
+    assert err is True and out["missing"] == ["s.k", "dangle +"], "넷째 줄은 새 이름 · 키워드 줄 앞의 ` +` 는 이름에 남는다(두 앱과 같다)"
+    assert rec["sf"] == []
+
+
+def test_HB_RL1b_INCLUDE_PATH_폴더는_이름에_경로가_없을_때만_읽은_차례로(monkeypatch):
+    main = (b"*INCLUDE\nw.k\n*INCLUDE_PATH\nlib\n*INCLUDE_PATH_RELATIVE\n./lib2\n*INCLUDE\nx.k\nv.k\nboth.k\n*INCLUDE\nsub/y.k\n*END\n")
+    files = {"model.k": main, "lib/w.k": b"late", "lib/x.k": b"x", "lib2/v.k": b"v", "both.k": b"local", "lib/both.k": b"lib", "sub/y.k": b"y",
+             "w.k": b"w"}
+    run, rec, _f = _d2s_kit(monkeypatch, files=files)
+    out, err = run()
+    assert err is False, out
+    posted = rec["posted"][0]
+    assert [c.decode() for n, _f, c in posted if n == "include_paths"] == ["w.k", "lib/x.k", "lib2/v.k", "both.k", "sub/y.k"], "주 덱 폴더 먼저 · 그다음 찾는 폴더"
+    assert [c for n, _f, c in posted if n == "includes"][3] == b"local"
+    files2 = {"model.k": b"*INCLUDE\nw.k\n*INCLUDE_PATH\nlib\n*INCLUDE\nq/z.k\n", "lib/w.k": b"w", "lib/q/z.k": b"z"}
+    run, rec, _f = _d2s_kit(monkeypatch, files=files2)
+    out, err = run()
+    assert err is True and out["missing"] == ["w.k", "q/z.k"] and rec["sf"] == [], "뒤에 온 찾는 폴더는 앞 이름에 안 쓰고 · 경로가 든 이름은 찾는 폴더를 안 본다"
+    run, rec, _f = _d2s_kit(monkeypatch, files={"model.k": b"*INCLUDE_PATH\n/opt/lib\n*INCLUDE_PATH\n../lib\n*END\n"})
+    out, err = run()
+    assert err is True and out["outside"] == ["*INCLUDE_PATH /opt/lib", "*INCLUDE_PATH ../lib"], out
+
+
+def test_HB_RL1b_깊이_위끝을_넘으면_불완전(monkeypatch):
+    assert gw.SF_DECK_MAX_DEPTH == 16 and gw.SF_DECK_NAME_LINES == 3, "두 앱의 규약 값(DynaForge maxDepth · StepForge INCLUDE_MAX_DEPTH · 이름 세 줄)"
+    files = {"model.k": b"*INCLUDE\nd1.k\n", "d1.k": b"*INCLUDE\nd2.k\n", "d2.k": b"*INCLUDE\nd3.k\n", "d3.k": b"x"}
+    monkeypatch.setattr(gw, "SF_DECK_MAX_DEPTH", 3)
+    run, rec, _f = _d2s_kit(monkeypatch, files=files)
+    out, err = run()
+    assert err is False and out["includes"] == ["d1.k", "d2.k", "d3.k"], out
+    monkeypatch.setattr(gw, "SF_DECK_MAX_DEPTH", 2)
+    run, rec, _f = _d2s_kit(monkeypatch, files=files)
+    out, err = run()
+    assert err is True and "2 단을 넘는다" in out["error"] and out["depth_cut"] == ["d2.k → d3.k"] and rec["sf"] == [], out
+
+
+@pytest.mark.parametrize("main, odd", [
+    (b"*KEYWORD\n*NODE\n1,0,0,0\n  *INCLUDE\nb.k\n*END\n", ["model.k: 들여 쓴 *INCLUDE"]),           # StepForge 는 b.k 를 따라간다
+    (b"*INCLUDE\na.k\n*NODE\n\t*end\n*INCLUDE\nb.k\n", ["model.k: 들여 쓴 *END"]),                 # StepForge 는 여기서 파일을 끝낸다
+    (b"*INCLUDE\na.k\n  *NODE\n*END\n", ["model.k: 이름 자리의 `*` 줄 *NODE"]),                    # DynaForge 는 이름 · StepForge 는 끝으로
+])
+def test_HB_RL1b_들여_쓴_키워드_꼴은_두_앱의_읽기가_갈려_넣지_않는다(monkeypatch, main, odd):
+    # LS-DYNA · DynaForge(deckscan 1열 규칙) 는 들여 쓴 `*` 줄을 자료로, StepForge(12-12 main) 는 키워드로 읽는다 — 어느 쪽으로 옮겨도 한쪽이 거절하거나 갈린다
+    run, rec, _f = _d2s_kit(monkeypatch, files={"model.k": main, "a.k": b"a", "b.k": b"b"})
+    out, err = run()
+    assert err is True and "들여 쓴 키워드 꼴" in out["error"] and out["odd"] == odd and rec["sf"] == [], out
+
+
+def test_HB_RL1b_BOM_UTF8_아닌_이름_역슬래시_세션_뿌리(monkeypatch):
+    run, rec, _f = _d2s_kit(monkeypatch, files={"model.k": b"\xef\xbb\xbf*INCLUDE\na.k\n*END\n", "a.k": b"a"})
+    out, err = run()
+    assert err is False and out["includes"] == ["a.k"], "파일 맨 앞 BOM 을 떼고 첫 줄 키워드를 읽는다"
+    run, rec, _f = _d2s_kit(monkeypatch, files={"model.k": b"*INCLUDE\n\xff\xfe.k\nparts\\a.k\n*END\n", "parts/a.k": b"a"})
+    out, err = run()
+    assert err is True and out["missing"] == ["��.k (이름이 UTF-8 이 아니다)", "parts\\a.k"] and rec["sf"] == [], \
+        "UTF-8 이 아닌 이름은 못 찾음 · 역슬래시는 바꾸지 않는다(리눅스의 두 앱도 글자로 본다)"
+    run, rec, _f = _d2s_kit(monkeypatch, files={"decks/main.k": b"*INCLUDE\na.k\nsub/../b.k\n*END\n", "a.k": b"root", "decks/b.k": b"b"})
+    out, err = run(deck="decks/main.k")
+    assert err is True and out["missing"] == ["a.k"], "세션 뿌리로 내려가 찾지 않는다(LS-DYNA 는 주 덱 폴더에서 돈다)"
+
+
+def test_HB_RL1b_인클루드_훑기는_두_앱_규칙대로_1열_키워드만():
+    body = (b"*KEYWORD\r\n$*INCLUDE\r\n$ not.k\r\n  *include  \r\n\r\n*NODE\r\n1, 0.0, 0.0, 0.0 $ *INCLUDE in data\r\n**INCLUDE\r\n"
+            b"*INCLUDE_PATH\r\n/lib\r\n*INCLUDEX\r\nno.k\r\n*INCLUDE\r\n$ c\r\n  sub/a.k  \r\nb.k\r\n*INCLUDE\r\n*INCLUDE\r\n*1.k\r\n*END\r\n*INCLUDE\r\ngone.k\r\n")
     with gw.tempfile.TemporaryFile() as f:
         f.write(body)
-        incs, kws = gw._deck_include_scan(f)
+        events, odd = gw._deck_include_scan(f)
         assert f.tell() == 0, "넣기 위해 처음으로 되감는다"
-    assert incs == ["sub/a.k"] and kws == ["*INCLUDE_PATH"], (incs, kws)
+    assert events == [("path", "/lib"), ("variant", "*INCLUDEX"), ("inc", "sub/a.k"), ("inc", "b.k"), ("inc", "*1.k")], events
+    assert odd == ["들여 쓴 *INCLUDE", "이름 자리의 `*` 줄 *1.k"], \
+        "들여 쓴 *include 는 키워드가 아니다(1열 규칙) · `**` · `*1` 처럼 `*` 뒤가 글자가 아닌 1열 줄도 키워드가 아니다(이름 자리면 두 앱이 갈린다) · 빈 카드는 이름 없음"
     with gw.tempfile.TemporaryFile() as f:
         assert gw._deck_include_scan(f) == ([], []), "빈 파일"
 

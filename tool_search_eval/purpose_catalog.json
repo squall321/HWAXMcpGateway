@@ -811,6 +811,7 @@
   "artifact_to_dynaforge_session",
   "artifact_to_ste_upload",
   "browse_experts",
+  "dynaforge_deck_to_step_forge",
   "figure_get",
   "figure_list",
   "figure_to_doc",

@@ -7,6 +7,7 @@ import inspect
 import ipaddress
 import json
 import logging
+import mmap
 import os
 import queue
 import re
@@ -5909,6 +5910,8 @@ async def _list_tool_apps(arguments: dict) -> types.CallToolResult:
         by_app["_gateway"].append(ARTIFACT_TO_STE_TOOL)
     if DF_XFER_SITE in REST:                   # _local_tools 와 같은 조건(HB-RL1a)
         by_app["_gateway"].append(ARTIFACT_TO_DF_TOOL)
+    if DF_XFER_SITE in REST and SF_REST_SITE in REST:      # _local_tools 와 같은 조건(HB-RL1b)
+        by_app["_gateway"].append(DF_DECK_TO_SF_TOOL)
     # 연결이 끊긴 백엔드는 도구가 집계되지 않아 목록에서 통째로 사라진다 — 접근성 점검이
     # 목적이므로 '앱은 있는데 지금 불통'을 보이게 빈 항목으로 채운다.
     for _k in backends:
@@ -8535,6 +8538,273 @@ async def _artifact_to_dynaforge(a: dict) -> types.CallToolResult:
     return done(True, session_id=session_id, folder=folder or None, uploaded=len(uploaded), skipped=len(skipped), bytes=total,
                 files=listed[:DF_XFER_SHOW], truncated=len(listed) > DF_XFER_SHOW,
                 **({"plan": f"{folder}/plan.json", "plan_key": plan_key} if key else {}), next=nxt)
+
+
+# ── DynaForge 세션 덱 → StepForge 덱 등록(HWAXPortal docs/cad-revision-loop HB-RL1b · 결정 RL-D2 · RL-D13) ──────────────────────────
+# StepForge 는 새 판이 앞 판을 대체하면 **앞 판에 등록된 덱**마다 이월을 스스로 건다(SF-RL2). 덱이 DynaForge 세션에 있으면 그 바이트를 StepForge 에 넣어야
+# 하는데 LLM 이 나르면 토큰이 가장 크게 샌다 — 게이트웨이가 서버끼리 옮긴다. 받기는 그 사람의 DynaForge 자격(rest.dyna-forge per_user — 세션 파일 목록 ·
+# 내려받기), 넣기는 StepForge 덱 등록 REST(SF-RL1 — multipart 한 요청 · 주체는 부르는 사람 명의 단언 X-Heax-Sso-Assertion).
+#  · ⚠ 받는 쪽 꼴(경로 · 칸 이름)은 StepForge 의 12-12 안이다 — 착지 때 확정되면 아래 SF_DECK_* 를 맞춘다(그쪽 답신이 정본).
+#  · 인클루드 닫힘 — 받은 바이트를 **끝까지** 훑어 *INCLUDE 를 찾고(규칙은 DynaForge kfile_inspect 와 같다 — _deck_include_scan) 깊이 먼저로 따라가 한 번씩.
+#    DynaForge 의 meta.includes 는 쓰지 않는다 — 앞 8,000,000 바이트만 보아(truncated_scan) 큰 덱 뒤쪽의 인클루드를 놓치고, 그러면 반쪽 모델이 조용히
+#    등록된다(그쪽 runner_loop 도 같은 까닭으로 안 쓴다). 경로는 주 덱 폴더 기준 상대 경로를 글자 그대로(`\` → `/` · `.` 마디만 걷음) 넘긴다 — DynaForge
+#    적용 op 이 relpath 글자 일치를 본다. `..` · 절대 경로는 거절한다(StepForge 도 거절하고, DynaForge 는 그 마디를 버리고 다른 이름으로 저장해 조용히
+#    어긋난다). 세션에 없는 인클루드나 변형 인클루드(*INCLUDE_TRANSFORM · *INCLUDE_PATH …)가 하나라도 있으면 하나도 넣지 않는다 — 양쪽 규칙 모두
+#    *INCLUDE 만 따라가므로 변형을 넘기면 그 파일이 빠진 덱이 된다.
+#  · 크기는 받기 전(DynaForge 가 적은 크기)과 받는 중(실제 바이트) 둘 다 본다(파일마다 512 MB · 합 2 GB — 계약 §5 단계 4). 받은 바이트는 DynaForge 가
+#    적은 sha256 과 맞댄다.
+#  · 서비스 신원은 받지 않는다(지금은 사람만 — 자동 사슬은 HB-RL2 가 서비스 단언 길로 짓는다).
+SF_REST_SITE = "step-forge"
+SF_DECK_PATH = "/api/projects/{project_id}/decks"
+SF_DECK_FIELDS = {"main": "main", "includes": "includes", "include_paths": "include_paths", "source_kind": "source_kind", "session_id": "session_id"}
+SF_DECK_FILE_MAX = 512 * 1024 * 1024
+SF_DECK_TOTAL_MAX = 2 * 1024 * 1024 * 1024
+SF_DECK_INCLUDES_MAX = 256
+DF_DECK_TO_SF_TOOL = types.Tool(
+    name="dynaforge_deck_to_step_forge",
+    description=(
+        "DynaForge 세션의 덱(주 덱 + *INCLUDE 닫힘)을 StepForge 과제(CAD 개정)의 덱으로 서버끼리 등록한다 — 파일 바이트가 모델을 지나지 않는다. 등록해 두면 그 "
+        "개정을 다음 판이 대체할 때 StepForge 가 이 덱으로 이월(carryover)을 스스로 건다. 부르는 사람 명의로 그 사람이 볼 수 있는 세션에서 받고 그 사람 명의로 "
+        "StepForge 에 넣는다. 인클루드는 덱 바이트를 끝까지 훑어 찾고 주 덱 폴더 기준 상대 경로를 글자 그대로 옮긴다 — 폴더 밖(..) · 절대 경로 · 세션에 없는 인클루드 · "
+        "변형 인클루드(*INCLUDE_TRANSFORM 등)가 있으면 하나도 넣지 않고 거절한다. "
+        "같은 덱을 다시 넣으면 StepForge 가 앞 등록을 돌려준다(reused). 답 — deck_id · reused · 인클루드(앞 20개) · 다음 호출. StepForge 이월 산출물을 "
+        "DynaForge 로 옮길 때는 artifact_to_dynaforge_session."
+    ),
+    inputSchema={
+        "type": "object",
+        "properties": {
+            "session_id": {"type": "string", "description": "DynaForge 세션 id(list_sessions · get_session 의 id)"},
+            "deck": {"type": "string", "description": "주 덱의 세션 파일 이름(get_session 의 files[].filename — 하위 폴더 포함 · 예 model.k)"},
+            "project_id": {"type": "string", "description": "덱을 등록할 StepForge 과제 id — 이 덱이 해석 모델인 CAD 개정(DynaForge 세션의 linked_cad 과제)"},
+        },
+        "required": ["session_id", "deck", "project_id"],
+    },
+    annotations=types.ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True),
+)
+
+
+def _deck_relpath(raw: str) -> str | None:
+    """*INCLUDE 원문 → 주 덱 폴더 기준 상대 경로(`\\` → `/` · 빈 · `.` 마디 걷음). 폴더 밖(`..`) · 절대 경로 · 드라이브 문자면 None."""
+    s = str(raw or "").strip().replace("\\", "/")
+    if not s or s.startswith("/"):
+        return None
+    comps = [c for c in s.split("/") if c not in ("", ".")]
+    if not comps or any(c == ".." for c in comps) or ":" in comps[0]:
+        return None
+    return "/".join(comps)
+
+
+def _deck_include_scan(f) -> tuple[list[str], list[str]]:
+    """받은 덱 파일을 **끝까지** 훑어 (*INCLUDE 경로 원문들, 변형 인클루드 키워드들)을 낸다. 끝나면 파일을 처음으로 되감는다.
+
+    규칙은 DynaForge `kfile_inspect._scan_keywords` 와 같다 — 줄머리(공백만 지나온) `*` 줄의 첫 낱말이 `*INCLUDE` 면 그 뒤 첫 줄 중 주석(`$`) ·
+    빈 줄이 아닌 줄이 경로다. 다른 점은 하나 — 그쪽은 앞 8,000,000 바이트만 읽는다. `*INCLUDE_…`(TRANSFORM · PATH · BINARY …)는 따로 낸다.
+    줄머리가 아닌 `*`(주석 · 자료 안)는 그 줄 끝으로 건너뛴다 — 덱 대부분인 수치 줄에는 `*` 가 없어 큰 파일도 memchr 속도로 지나간다.
+    """
+    f.flush()
+    f.seek(0, 2)
+    size = f.tell()
+    incs: list[str] = []
+    variants: list[str] = []
+    if size:
+        with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+            pos = mm.find(b"*")
+            while pos != -1:
+                end = mm.find(b"\n", pos)
+                end = size if end == -1 else end
+                if not mm[mm.rfind(b"\n", 0, pos) + 1:pos].decode("latin-1").strip():      # 줄머리 — 키워드 줄
+                    kw = mm[pos:end].decode("latin-1").split()[0].upper()
+                    if kw == "*INCLUDE":
+                        p = end + 1
+                        while p < size:
+                            e = mm.find(b"\n", p)
+                            e = size if e == -1 else e
+                            line = mm[p:e].decode("latin-1")
+                            if line.strip() and not line.lstrip().startswith("$"):
+                                incs.append(line.strip())
+                                break
+                            p = e + 1
+                    elif kw.startswith("*INCLUDE_"):
+                        variants.append(kw[:40])
+                pos = mm.find(b"*", end)
+    f.seek(0)
+    return incs, variants
+
+
+def _openapi_has(doc: dict, path: str, method: str) -> bool:
+    """OpenAPI 문서에 그 경로 · 방법이 있나 — 경로 변수 이름은 보지 않는다({project_id} 와 {pid} 는 같은 자리)."""
+    def norm(x) -> str:
+        return re.sub(r"\{[^}/]*\}", "{}", str(x)).rstrip("/")
+    want = norm(path)
+    return any(norm(k) == want and isinstance(v, dict) and method.lower() in v for k, v in (doc.get("paths") or {}).items())
+
+
+async def _dynaforge_deck_to_step_forge(a: dict) -> types.CallToolResult:
+    t0 = time.monotonic()
+    caller = _request_user()
+    groups = _request_groups()
+    session_id = str(a.get("session_id") or "").strip()
+    deck = str(a.get("deck") or "").strip().strip("/")
+    project_id = str(a.get("project_id") or "").strip()
+    src = {"session_id": session_id, "deck": deck, "project_id": project_id}
+
+    def done(ok: bool, **kw) -> types.CallToolResult:
+        out = {"ok": ok, **kw, "source": src}
+        note = f"{session_id}:{deck[:60]}→{project_id}:{kw.get('includes_count', 0)}:{kw.get('bytes', '?')}B"
+        _audit(DF_DECK_TO_SF_TOOL.name, "_gateway", ok, None if ok else str(kw.get("error") or "")[:200],
+               round((time.monotonic() - t0) * 1000), caller=caller or None, note=note)
+        return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps(out, ensure_ascii=False))], isError=not ok)
+
+    if _request_service() is not None:
+        return done(False, error="서비스 PAT 로는 부르지 않는다", detail="지금은 사람 명의만 — 자동 사슬은 서비스 단언 길(HB-RL2)로 따로 짓는다")
+    if not caller:
+        return done(False, error="신원이 없다", detail="포털 PAT(이메일이 든 것)로 게이트웨이에 붙어야 한다 — 그 사람 명의로 받고 넣는다")
+    if not _DF_ID.fullmatch(session_id) or not deck or not project_id or not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", project_id):
+        return done(False, error="session_id · deck · project_id 가 필요하다", detail="DynaForge 세션 id · 주 덱 파일 이름 · StepForge 과제 id 를 준다")
+    if _deck_relpath(deck) != deck:
+        return done(False, error=f"deck 꼴이 아니다({deck[:60]!r})", detail="세션 파일 이름 그대로(폴더 밖 · 절대 경로 불가)")
+    dconf = REST.get(DF_XFER_SITE)
+    if not dconf or credential_mode(dconf) != "per_user" or str(dconf.get("per_user")) not in PER_USER_SSO:
+        return done(False, error="DynaForge 사람별 REST 가 설정되지 않았다",
+                    detail=f"게이트웨이 rest.{DF_XFER_SITE}(per_user) · heax_registry.per_user_sso 가 있어야 그 사람 명의로 세션에서 받는다")
+    sconf = REST.get(SF_REST_SITE)
+    dlg = str((sconf or {}).get("delegate") or "")
+    if not sconf or credential_mode(sconf) != "inject" or not dlg or dlg not in REST_SSO:
+        return done(False, error="StepForge 단언 쓰기가 설정되지 않았다",
+                    detail=f"게이트웨이 rest.{SF_REST_SITE}(inject · delegate) · heax_registry.rest_sso 가 있어야 그 사람 명의로 넣는다(STEPFORGE_SSO_SECRET)")
+    for site in (DF_XFER_SITE, SF_REST_SITE):
+        if not _backend_allowed(site, groups):
+            return done(False, error=f"forbidden: {site}", detail=_deny_text(site, groups))
+    # 받기 전에 StepForge 에 덱 등록 창구가 있나 본다 — OpenAPI(5분 캐시). 못 받으면(None) 모름이라 그대로 간다. 넣을 때의 404 는 과제가 없을 때도 나서
+    # 창구가 없다는 뜻으로 읽지 못한다 — 그래서 여기서 가린다(창구 없이 2 GB 를 받고 나서 실패하지 않게).
+    sdoc = await _openapi_of(SF_REST_SITE)
+    if sdoc is not None and not _openapi_has(sdoc, SF_DECK_PATH, "post"):
+        return done(False, error="StepForge 에 덱 등록 창구가 없다 — 하나도 받지 않았다",
+                    detail=f"StepForge OpenAPI 에 POST {SF_DECK_PATH} 가 없다 — 덱 등록(SF-RL1) 판이 깔린 뒤 부른다(경로가 바뀌었으면 게이트웨이 SF_DECK_PATH 를 맞춘다)")
+    app_id = str(dconf["per_user"])
+    try:
+        tok, hdr = await _rest_mint(app_id, caller)
+    except Exception as e:  # noqa: BLE001 — 서비스 자격으로 조용히 내려가지 않는다
+        return done(False, error=f"{caller} 의 DynaForge 자격을 받지 못했다", detail=_clip(e, 300))
+
+    def auth(t: str) -> dict:
+        return {hdr: t} if hdr else {"Authorization": f"Bearer {t}"}
+    dh = {"accept": "application/json", "x-forwarded-user": caller, **auth(tok),
+          **await _proof_headers(app_id, caller, groups, [g for g in groups if not _is_synthetic(g) and g != ADMIN_GROUP])}
+    dbase = f"{str(dconf['base']).rstrip('/')}/api/v1/sessions/{quote(session_id, safe='')}/files"
+    tmps: list = []
+    try:
+        with anyio.fail_after(DF_XFER_TIMEOUT_S):
+            async with httpx.AsyncClient(timeout=httpx.Timeout(DF_XFER_TIMEOUT_S, connect=10.0), follow_redirects=False) as cli:
+                # ① 세션 파일 목록 — 주 덱과 인클루드 닫힘을 찾는다
+                r = await cli.get(dbase, headers=dh)
+                if r.status_code == 401:
+                    _forget_user_pat(app_id, caller, tok)
+                    tok = await _user_pat(app_id, caller, stale=tok)
+                    dh = {**dh, **auth(tok)}
+                    r = await cli.get(dbase, headers=dh)
+                if r.status_code != 200:
+                    return done(False, error="DynaForge 세션 파일 목록을 읽지 못했다", status=r.status_code, detail=_df_detail(r))
+                rows = (r.json() or {}).get("data")
+                files = {str(x.get("filename")): x for x in rows if isinstance(x, dict)} if isinstance(rows, list) else {}
+                if deck not in files:
+                    return done(False, error=f"세션에 그 덱이 없다({deck[:60]!r})", detail="get_session 의 files[].filename 그대로 준다")
+                base_dir = deck.rsplit("/", 1)[0] + "/" if "/" in deck else ""
+                # ② 받으며 닫힘을 찾는다 — 주 덱부터 깊이 먼저 · 한 번씩. 인클루드는 받은 바이트에서 찾는다(meta.includes 는 앞 8MB 만 — 위 머리말).
+                #    전부 받아 DynaForge 가 적은 sha256 과 맞추고 걸리는 것이 하나도 없을 때만 넣는다.
+                staged: list[tuple[str, object, int, str]] = []     # (주 덱 폴더 기준 상대 경로, 임시 파일, 바이트, sha256) — 첫 줄이 주 덱
+                seen: set[str] = {deck[len(base_dir):]}             # 주 덱을 스스로 인클루드해도 두 번 넣지 않는다
+                outside: list[str] = []
+                missing: list[str] = []
+                variants: list[str] = []
+                total = 0
+                too_big = "크기 상한을 넘는다 — 하나도 넣지 않았다(파일마다 512 MB · 합 2 GB)"
+
+                async def visit(rel: str, row: dict) -> types.CallToolResult | None:
+                    nonlocal total
+                    if len(staged) > SF_DECK_INCLUDES_MAX:
+                        return done(False, error=f"인클루드가 {SF_DECK_INCLUDES_MAX}개를 넘는다 — 하나도 넣지 않았다")
+                    told = int(row.get("size_bytes") or 0)
+                    if told > SF_DECK_FILE_MAX or total + told > SF_DECK_TOTAL_MAX:
+                        return done(False, error=too_big, status=413, too_big=[rel], bytes=total + told)
+                    f = tempfile.TemporaryFile()
+                    tmps.append(f)
+                    h = hashlib.sha256()
+                    n = 0
+                    async with cli.stream("GET", f"{dbase}/{int(row['id'])}/download", headers=dh) as resp:
+                        if resp.status_code != 200:
+                            return done(False, error=f"DynaForge 에서 {rel} 을 받지 못했다", status=resp.status_code)
+                        async for chunk in resp.aiter_bytes():
+                            n += len(chunk)
+                            if n > SF_DECK_FILE_MAX or total + n > SF_DECK_TOTAL_MAX:      # 적힌 크기가 틀려도 실제 바이트로 막는다
+                                return done(False, error=too_big, status=413, too_big=[rel], bytes=total + n)
+                            h.update(chunk)
+                            f.write(chunk)
+                    want = str(row.get("sha256") or "")
+                    if want and want.lower() != h.hexdigest():
+                        return done(False, error=f"받은 {rel} 의 sha256 이 DynaForge 가 적은 것과 다르다 — 하나도 넣지 않았다")
+                    total += n
+                    staged.append((rel, f, n, h.hexdigest()))
+                    incs, kws = await anyio.to_thread.run_sync(_deck_include_scan, f)
+                    variants.extend(f"{rel}: {k}" for k in kws)
+                    for raw in incs:
+                        sub = _deck_relpath(raw)
+                        if sub is None:
+                            outside.append(str(raw)[:120])
+                            continue
+                        if sub in seen:
+                            continue
+                        hit = files.get(base_dir + sub) or (files.get(sub) if base_dir else None)
+                        if hit is None:
+                            missing.append(sub)
+                            continue
+                        seen.add(sub)
+                        err = await visit(sub, hit)
+                        if err is not None:
+                            return err
+                    return None
+
+                err = await visit(deck, files[deck])
+                if err is not None:
+                    return err
+                why = [w for w, xs in (("인클루드가 주 덱 폴더 밖이나 절대 경로를 가리킨다", outside), ("세션에 없는 인클루드가 있다", missing),
+                                       ("변형 인클루드(*INCLUDE_TRANSFORM · *INCLUDE_PATH 등)가 있다", variants)) if xs]
+                if why:
+                    return done(False, error=" · ".join(why) + " — 하나도 넣지 않았다",
+                                **{k: xs[:DF_XFER_SHOW] for k, xs in (("outside", outside), ("missing", missing), ("variants", variants)) if xs},
+                                detail="StepForge 덱 등록은 주 덱 폴더 기준 상대 경로의 *INCLUDE 만 받는다 — 덱의 인클루드를 고치거나 빠진 파일을 세션에 올린 뒤 다시 부른다")
+                # ③ 넣기 — StepForge 덱 등록 REST 한 요청(그 사람 명의 단언)
+                sbase = str(sconf["base"]).rstrip("/")
+                inj = sconf["inject"]
+                sh = {"accept": "application/json", "x-forwarded-user": caller, inj["header"]: inj["value"],
+                      (REST_SSO[dlg].get("token_header") or "X-Heax-Sso-Assertion"): await _rest_assertion(dlg, "e", caller)}
+                main_rel, main_f, _n, _s = staged[0]
+                fl = [(SF_DECK_FIELDS["main"], (main_rel.rsplit("/", 1)[-1], main_f, "application/octet-stream"))]
+                fl += [(SF_DECK_FIELDS["includes"], (rel.rsplit("/", 1)[-1], f, "application/octet-stream")) for rel, f, _n, _s in staged[1:]]
+                form = {SF_DECK_FIELDS["include_paths"]: [rel for rel, _f, _n, _s in staged[1:]],
+                        SF_DECK_FIELDS["source_kind"]: "dynaforge_session", SF_DECK_FIELDS["session_id"]: session_id}
+                r = await cli.post(sbase + SF_DECK_PATH.format(project_id=quote(project_id, safe="")), headers=sh, files=fl, data=form)
+                if r.status_code not in (200, 201):
+                    return done(False, error="StepForge 가 덱을 받지 않았다", status=r.status_code, detail=_df_detail(r))
+                got = r.json()
+    except TimeoutError:
+        return done(False, error=f"{DF_XFER_TIMEOUT_S:g}초 안에 옮기지 못했다(GATEWAY_DF_XFER_TIMEOUT_S)")
+    except Exception as e:  # noqa: BLE001
+        return done(False, error="DynaForge · StepForge 에 닿지 않았다", detail=_clip(e, 300))
+    finally:
+        for f in tmps:
+            try:
+                f.close()
+            except Exception:  # noqa: BLE001 — 임시 파일 닫기 실패가 답을 바꾸지 않는다
+                pass
+    if not isinstance(got, dict) or not got.get("deck_id"):
+        return done(False, error="StepForge 답에 deck_id 가 없다 — 받는 쪽 꼴이 바뀌었을 수 있다", detail=str(got)[:200])
+    incs = [rel for rel, _f, _n, _s in staged[1:]]
+    sent = sum(n for _rel, _f, n, _s in staged)
+    return done(True, project_id=project_id, deck_id=got["deck_id"], reused=bool(got.get("reused")), sha256=str(got.get("sha256") or "")[:12] or None,
+                main=main_rel, includes=incs[:DF_XFER_SHOW], includes_count=len(incs), truncated=len(incs) > DF_XFER_SHOW, bytes=sent,
+                next=(f"StepForge 가 이 과제를 다음 판이 대체하면 이 덱으로 이월을 스스로 건다(SF-RL2). 지금 걸려면 run_job(project_id='{project_id}', "
+                      f"kind='carryover', params={{other_project_id: <새 CAD 과제>, deck: '{got['deck_id']}', build: true}})"))
 
 
 # ── 층 재료의 가스 투과 물성(HWAXPortal docs/ste-stepforge-1117 PT-R1) ───────────────────────────────────────────────────────────────
@@ -12223,6 +12493,8 @@ def _local_tools() -> list[types.Tool]:
         local.append(ARTIFACT_TO_STE_TOOL)
     if DF_XFER_SITE in REST:                   # DynaForge 사람별 REST 가 있을 때만 — 같은 까닭(HB-RL1a)
         local.append(ARTIFACT_TO_DF_TOOL)
+    if DF_XFER_SITE in REST and SF_REST_SITE in REST:      # 두 REST 다리가 다 있을 때만(HB-RL1b — 단언 설정은 부를 때 까닭과 함께 막는다)
+        local.append(DF_DECK_TO_SF_TOOL)
     return local
 
 
@@ -15460,6 +15732,8 @@ async def _call_tool_body(name: str, arguments: dict):
         return await _artifact_to_ste(arguments or {})
     if name == ARTIFACT_TO_DF_TOOL.name:
         return await _artifact_to_dynaforge(arguments or {})
+    if name == DF_DECK_TO_SF_TOOL.name:
+        return await _dynaforge_deck_to_step_forge(arguments or {})
     if name == GAS_TRANSPORT_TOOL.name:
         return await _gas_transport(arguments or {})
     if name == RELIAB_TOOL.name:
@@ -15926,7 +16200,8 @@ def _bearer_gate(app, pat_verifier=None):
                         VERIFY_TOOL, *ROUTINE_TOOLS, *INSIGHT_TOOLS, *_fig_tools(), KIT_GET_TOOL, ONTO_LOOKUP_TOOL, READONLY_ALLOWLIST_TOOL,
                         GAS_TRANSPORT_TOOL, RELIAB_TOOL, RA_REPORT_FORMAT_TOOL, *PROCEDURE_TOOLS, *_res_tools(), *_ix_tools(),
                         *([ARTIFACT_TO_STE_TOOL] if STE_UPLOAD_SITE in REST else []),
-                        *([ARTIFACT_TO_DF_TOOL] if DF_XFER_SITE in REST else [])):
+                        *([ARTIFACT_TO_DF_TOOL] if DF_XFER_SITE in REST else []),
+                        *([DF_DECK_TO_SF_TOOL] if DF_XFER_SITE in REST and SF_REST_SITE in REST else [])):
                 _map.setdefault(_lt.name, "_gateway")
             if ARG_SCORE_NESTED:
                 # 도구 수 맞추기(M0) — tools/list 가 내는 로컬 도구 전부(_local_tools — REST 다리 rest_catalog · rest_call 포함)를 싣는다. 손 목록에서

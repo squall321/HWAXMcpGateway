@@ -185,6 +185,7 @@ def test_visible_tools(monkeypatch):
                               gw.BROWSE_EXPERTS_TOOL, gw.USE_EXPERTS_TOOL, gw.VERIFY_TOOL,
                               gw.REST_CATALOG_TOOL, gw.REST_CALL_TOOL, *gw.ROUTINE_TOOLS, *gw.INSIGHT_TOOLS,
                               *gw.FIGURE_TOOLS, gw.KIT_GET_TOOL, gw.ONTO_LOOKUP_TOOL, gw.ARTIFACT_TO_STE_TOOL, gw.ARTIFACT_TO_DF_TOOL,
+                              gw.DF_DECK_TO_SF_TOOL,
                               gw.GAS_TRANSPORT_TOOL, gw.RELIAB_TOOL, gw.RA_REPORT_FORMAT_TOOL, *gw.PROCEDURE_TOOLS)}
 
     def seen(groups):
@@ -21201,3 +21202,262 @@ def test_HB_RL3_목적_표에_개정_이월_적용_사슬이_있다():
         < es.index(("_gateway", "artifact_to_dynaforge_session")), "주소를 보고 → 설계안 편집 → 이월 → 옮기기(StepForge 안내 사슬 차례)"
     assert ["heax-step_forge", "shape_op"] in e["confirm_writes"] and all(len(t.split()) >= 2 for t in e["triggers"] if t not in ("설계안 편집",)), \
         "편집은 확인 뒤 · 낱말은 두 마디 이상(필렛 · 구멍 한 낱말로 다른 목적을 가로채지 않는다)"
+
+
+# ── DynaForge 세션 덱 → StepForge 덱 등록 dynaforge_deck_to_step_forge(HWAXPortal docs/cad-revision-loop HB-RL1b) ─────────────────────────
+# 가짜 DynaForge 는 sessions/routes.py 꼴(파일 목록 봉투 · download), 가짜 StepForge 는 그쪽 12-12 안의 덱 등록 REST 꼴(multipart main · includes ·
+# include_paths · source_kind · session_id — 같은 내용이면 reused). 인클루드는 받은 바이트에서 찾는다 — meta.includes 는 DynaForge 가 앞 8MB 만 잰
+# 값이라 도구가 읽지 않는다. 그것을 시험이 지키도록 가짜의 meta.includes 는 일부러 세션에 없는 이름(ghost.k)으로 둔다.
+_D2S_DECK = b"*KEYWORD\n*INCLUDE\nparts/a.k\n$ comment\n*INCLUDE\n./mat.k\n*END\n"
+_D2S_A = b"*KEYWORD\n*INCLUDE\nparts/b.k\n*NODE\n1,0,0,0\n*END\n"
+_D2S_B = b"*KEYWORD\n*ELEMENT_SHELL\n1,1,1,1,1,1\n*END\n"
+_D2S_M = b"*KEYWORD\n*MAT_ELASTIC\n1,7.8e-9,210000,0.3\n*END\n"
+
+
+def _d2s_parse(request: httpx.Request, body: bytes) -> list[tuple[str, str | None, bytes]]:
+    boundary = request.headers["content-type"].split("boundary=", 1)[1].strip().strip('"').encode()
+    out = []
+    for part in body.split(b"--" + boundary):
+        if part.startswith(b"--"):
+            continue
+        part = part[2:] if part.startswith(b"\r\n") else part
+        part = part[:-2] if part.endswith(b"\r\n") else part
+        if not part:
+            continue
+        head, _, content = part.partition(b"\r\n\r\n")
+        disp = next((ln for ln in head.decode().split("\r\n") if ln.lower().startswith("content-disposition")), "")
+        name = disp.split(' name="', 1)[1].split('"', 1)[0] if ' name="' in disp else ""
+        fname = disp.split('filename="', 1)[1].split('"', 1)[0] if 'filename="' in disp else None
+        out.append((name, fname, content))
+    return out
+
+
+_D2S_OPENAPI = {"/api/projects/{pid}/decks": {"post": {}}, "/api/projects/{pid}/files": {"post": {}}}     # 경로 변수 이름이 달라도 같은 자리
+
+
+def _d2s_kit(monkeypatch, *, files=None, serve=None, sizes=None, user="a@x.com", service=None, allowed=lambda k: True, sf=None, sso=True,
+             openapi=_D2S_OPENAPI):
+    if files is None:
+        files = {"model.k": _D2S_DECK, "parts/a.k": _D2S_A, "parts/b.k": _D2S_B, "mat.k": _D2S_M}
+    serve, sizes = serve or {}, sizes or {}
+    rows = {n: {"id": i + 1, "session_id": "S1", "filename": n, "kind": "k", "size_bytes": sizes.get(n, len(c)),
+                "sha256": hashlib.sha256(c).hexdigest(), "meta": {"includes": ["ghost.k"], "truncated_scan": False}}
+            for i, (n, c) in enumerate(files.items())}
+    by_id = {r["id"]: serve.get(n, files[n]) for n, r in rows.items()}
+    rec = {"df": [], "sf": [], "posted": [], "seen": {}, "openapi": []}
+    monkeypatch.setattr(gw, "_openapi_cache", {})
+    monkeypatch.setitem(gw.REST, "dyna-forge", {"base": "http://df.test", "per_user": "kooremapper_mcp"})
+    monkeypatch.setitem(gw.PER_USER_SSO, "kooremapper_mcp", {})
+    monkeypatch.setitem(gw.REST, "step-forge", {"base": "http://hub.test/apps/step_forge", "inject": {"header": "authorization", "value": "Bearer HUB"},
+                                                 "delegate": "step_forge"})
+    if sso:
+        monkeypatch.setitem(gw.REST_SSO, "step_forge", {"token_header": "X-Heax-Sso-Assertion"})
+    else:
+        monkeypatch.delitem(gw.REST_SSO, "step_forge", raising=False)
+    monkeypatch.setattr(gw, "_request_user", lambda: user)
+    monkeypatch.setattr(gw, "_request_groups", lambda: [])
+    monkeypatch.setattr(gw, "_request_service", lambda: service)
+    monkeypatch.setattr(gw, "_backend_allowed", lambda k, g: allowed(k))
+
+    async def mint(app_id, email):
+        return "dtok-1", None
+    monkeypatch.setattr(gw, "_rest_mint", mint)
+
+    async def assertion(dlg, kind, subject):
+        return f"asr-{kind}-{subject}"
+    monkeypatch.setattr(gw, "_rest_assertion", assertion)
+
+    async def handler(request: httpx.Request):
+        path = request.url.path
+        if request.url.host == "df.test":
+            rec["df"].append((request.method, path))
+            if path == "/api/v1/sessions/S1/files" and request.method == "GET":
+                return httpx.Response(200, json={"success": True, "data": list(rows.values())})
+            mm = re.fullmatch(r"/api/v1/sessions/S1/files/(\d+)/download", path)
+            if mm and int(mm.group(1)) in by_id:
+                return httpx.Response(200, content=by_id[int(mm.group(1))])
+            return httpx.Response(404, json={"success": False, "message": "없다"})
+        if request.method == "GET" and path.endswith("/openapi.json"):
+            rec["openapi"].append((path, request.headers.get("authorization")))
+            return httpx.Response(404, json={"detail": "없다"}) if openapi is None else httpx.Response(200, json={"openapi": "3.1.0", "paths": openapi})
+        rec["sf"].append((request.method, path, dict(request.headers)))
+        if sf is not None:
+            got = sf(request)
+            if got is not None:
+                return got
+        if request.method == "POST" and path == "/apps/step_forge/api/projects/P1/decks":
+            parts = _d2s_parse(request, await request.aread())
+            rec["posted"].append(parts)
+            mains = [c for n, _f, c in parts if n == "main"]
+            incs = [c for n, _f, c in parts if n == "includes"]
+            paths = [c.decode() for n, _f, c in parts if n == "include_paths"]
+            key = hashlib.sha256(mains[0] + b"".join(p.encode() + c for p, c in zip(paths, incs))).hexdigest()
+            reused = key in rec["seen"]
+            rec["seen"][key] = True
+            return httpx.Response(200 if reused else 201, json={"deck_id": f"d-{key[:10]}", "sha256": key, "reused": reused,
+                                                                 "includes": [{"relpath": p, "sha256": hashlib.sha256(c).hexdigest()} for p, c in zip(paths, incs)],
+                                                                 "registered_at": "2026-12-12T00:00:00Z", "source": {"kind": "dynaforge_session"}})
+        return httpx.Response(404, json={"detail": "없다"})
+
+    class _H(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request):
+            return await handler(request)
+    monkeypatch.setattr(gw.httpx, "AsyncClient", lambda **kw: _REAL_ASYNC_CLIENT(transport=_H(), **kw))
+
+    def run(**kw):
+        args = {"session_id": "S1", "deck": "model.k", "project_id": "P1", **kw}
+        res = asyncio.run(gw._dynaforge_deck_to_step_forge(args))
+        return json.loads(res.content[0].text), res.is_error
+    return run, rec, files
+
+
+def test_HB_RL1b_덱과_인클루드_닫힘을_깊이_먼저로_그_사람_명의_단언과_함께_넣는다(monkeypatch):
+    run, rec, files = _d2s_kit(monkeypatch)
+    out, err = run()
+    assert err is False and out["ok"] is True and out["deck_id"].startswith("d-") and out["reused"] is False, out   # meta 의 ghost.k 는 안 읽었다
+    parts = rec["posted"][0]
+    assert [(n, f) for n, f, _c in parts if n == "main"] == [("main", "model.k")] and [c for n, _f, c in parts if n == "main"][0] == files["model.k"]
+    assert [c.decode() for n, _f, c in parts if n == "include_paths"] == ["parts/a.k", "parts/b.k", "mat.k"], "깊이 먼저 · `./` 마디는 걷고 글자 그대로"
+    assert [c for n, _f, c in parts if n == "includes"] == [files["parts/a.k"], files["parts/b.k"], files["mat.k"]], "인클루드 바이트가 같은 차례"
+    assert {n: c.decode() for n, _f, c in parts if n in ("source_kind", "session_id")} == {"source_kind": "dynaforge_session", "session_id": "S1"}
+    h = rec["sf"][0][2]
+    assert h["x-heax-sso-assertion"] == "asr-e-a@x.com" and h["authorization"] == "Bearer HUB" and h["x-forwarded-user"] == "a@x.com", "사람 명의 단언 + 허브 문 자격"
+    assert out["includes"] == ["parts/a.k", "parts/b.k", "mat.k"] and out["includes_count"] == 3 and out["bytes"] == sum(len(c) for c in files.values())
+    assert f"deck: '{out['deck_id']}'" in out["next"] and "kind='carryover'" in out["next"]
+    assert len(json.dumps(out, ensure_ascii=False)) < 1500 and "data_base64" not in json.dumps(out)
+
+
+def test_HB_RL1b_같은_덱을_다시_넣으면_StepForge_의_앞_등록을_돌려준다(monkeypatch):
+    run, rec, _files = _d2s_kit(monkeypatch)
+    first, _ = run()
+    again, err = run()
+    assert err is False and again["reused"] is True and again["deck_id"] == first["deck_id"], again
+
+
+def test_HB_RL1b_큰_덱_뒤쪽의_인클루드도_찾는다__DynaForge_meta_는_앞_8MB_만_본다(monkeypatch):
+    big = b"*KEYWORD\n*NODE\n" + b"       1             0.0             0.0             0.0\n" * 150_000 + b"*INCLUDE\ntail.k\n*END\n"
+    assert len(big) > 8_000_000
+    run, rec, _f = _d2s_kit(monkeypatch, files={"model.k": big, "tail.k": b"*KEYWORD\n*END\n"})
+    out, err = run()
+    assert err is False and out["includes"] == ["tail.k"], "앞 8MB 뒤의 *INCLUDE 를 놓치면 반쪽 모델이 조용히 등록된다"
+
+
+@pytest.mark.parametrize("bad", ["../common/x.k", "/abs/x.k", "C:/x.k"])
+def test_HB_RL1b_폴더_밖이나_절대_경로_인클루드는_하나도_넣지_않는다(monkeypatch, bad):
+    run, rec, _files = _d2s_kit(monkeypatch, files={"model.k": b"*KEYWORD\n*INCLUDE\n" + bad.encode() + b"\n*END\n"})
+    out, err = run()
+    assert err is True and "폴더 밖이나 절대 경로" in out["error"] and out["outside"] == [bad] and rec["sf"] == [], out
+
+
+def test_HB_RL1b_세션에_없는_인클루드가_있으면_하나도_넣지_않는다(monkeypatch):
+    run, rec, _files = _d2s_kit(monkeypatch, files={"model.k": b"*INCLUDE\nparts/a.k\n*INCLUDE\ngone.k\n", "parts/a.k": b"a"})
+    out, err = run()
+    assert err is True and out["missing"] == ["gone.k"] and rec["sf"] == [], out
+
+
+def test_HB_RL1b_변형_인클루드가_있으면_하나도_넣지_않는다(monkeypatch):
+    files = {"model.k": b"*KEYWORD\n*INCLUDE_TRANSFORM\nsub.k\n1,0,0\n*INCLUDE\nmat.k\n*END\n", "sub.k": b"x", "mat.k": b"m"}
+    run, rec, _f = _d2s_kit(monkeypatch, files=files)
+    out, err = run()
+    assert err is True and "변형 인클루드" in out["error"] and out["variants"] == ["model.k: *INCLUDE_TRANSFORM"] and rec["sf"] == [], out
+
+
+def test_HB_RL1b_하위_폴더의_주_덱은_그_폴더_기준으로_찾고_돌거나_스스로를_인클루드해도_한_번씩(monkeypatch):
+    files = {"decks/main.k": b"*INCLUDE\nsub/x.k\n", "decks/sub/x.k": b"*INCLUDE\nsub/y.k\n", "decks/sub/y.k": b"*INCLUDE\nsub/x.k\n*INCLUDE\nmain.k\n"}
+    run, rec, _files = _d2s_kit(monkeypatch, files=files)
+    out, err = run(deck="decks/main.k")
+    assert err is False and out["includes"] == ["sub/x.k", "sub/y.k"] and out["main"] == "decks/main.k", out
+    assert [c.decode() for n, _f, c in rec["posted"][0] if n == "include_paths"] == ["sub/x.k", "sub/y.k"], "주 덱을 인클루드로 다시 넣지 않는다"
+
+
+def test_HB_RL1b_인클루드_훑기는_DynaForge_규칙대로_줄머리_키워드와_다음_자료_줄만():
+    body = (b"*KEYWORD\r\n$*INCLUDE\r\n$ not.k\r\n  *include  \r\n\r\n$ path below\r\n  sub/a.k  \r\n*NODE\r\n1, 0.0, 0.0, 0.0 $ *INCLUDE in data\r\n"
+            b"*INCLUDE_PATH\r\n/lib\r\n*INCLUDEX\r\nno.k\r\n*INCLUDE\r\n")
+    with gw.tempfile.TemporaryFile() as f:
+        f.write(body)
+        incs, kws = gw._deck_include_scan(f)
+        assert f.tell() == 0, "넣기 위해 처음으로 되감는다"
+    assert incs == ["sub/a.k"] and kws == ["*INCLUDE_PATH"], (incs, kws)
+    with gw.tempfile.TemporaryFile() as f:
+        assert gw._deck_include_scan(f) == ([], []), "빈 파일"
+
+
+def test_HB_RL1b_크기_상한을_넘으면_받기_전에_413(monkeypatch):
+    run, rec, files = _d2s_kit(monkeypatch)
+    monkeypatch.setattr(gw, "SF_DECK_FILE_MAX", 30)
+    out, err = run()
+    assert err is True and out["status"] == 413 and out["too_big"] == ["model.k"] and not any("download" in p for _m, p in rec["df"]), out
+
+
+def test_HB_RL1b_적힌_크기가_작아도_받는_바이트로_상한을_본다(monkeypatch):
+    run, rec, files = _d2s_kit(monkeypatch, sizes={"model.k": 1})
+    monkeypatch.setattr(gw, "SF_DECK_FILE_MAX", 30)
+    out, err = run()
+    assert err is True and out["status"] == 413 and out["too_big"] == ["model.k"] and rec["posted"] == [], out
+
+
+def test_HB_RL1b_받은_바이트가_DynaForge_지문과_다르면_넣지_않는다(monkeypatch):
+    run, rec, _files = _d2s_kit(monkeypatch, serve={"parts/b.k": _D2S_B[:-1] + b"#"})
+    out, err = run()
+    assert err is True and "parts/b.k 의 sha256 이 DynaForge 가 적은 것과 다르다" in out["error"] and rec["posted"] == [], out
+
+
+def test_HB_RL1b_StepForge_답이_틀리면_실패로(monkeypatch):
+    run, rec, _files = _d2s_kit(monkeypatch, sf=lambda req: httpx.Response(409, json={"detail": "잡이 도는 중"}))
+    out, err = run()
+    assert err is True and out["status"] == 409 and "잡이 도는 중" in out["detail"], out
+    run, rec, _files = _d2s_kit(monkeypatch, sf=lambda req: httpx.Response(201, json={"ok": True}))
+    out, err = run()
+    assert err is True and "deck_id 가 없다" in out["error"], out
+
+
+def test_HB_RL1b_신원_권한_설정이_없으면_막는다(monkeypatch):
+    run, rec, _f = _d2s_kit(monkeypatch, service={"job": "auto"})
+    assert "서비스 PAT" in run()[0]["error"]
+    run, rec, _f = _d2s_kit(monkeypatch, user="")
+    assert "신원이 없다" in run()[0]["error"]
+    run, rec, _f = _d2s_kit(monkeypatch, allowed=lambda k: k != "step-forge")
+    out, err = run()
+    assert out["error"] == "forbidden: step-forge" and rec["df"] == [], "StepForge 를 못 쓰는 사람은 DynaForge 에서 받지도 않는다"
+    run, rec, _f = _d2s_kit(monkeypatch, sso=False)
+    out, err = run()
+    assert err is True and "단언 쓰기가 설정되지 않았다" in out["error"] and rec["df"] == [], "서비스 주입 자격으로 조용히 쓰지 않는다"
+    run, rec, _f = _d2s_kit(monkeypatch)
+    out, err = run(deck="../x.k")
+    assert err is True and "deck 꼴" in out["error"]
+
+
+def test_HB_RL1b_도구는_두_REST_다리가_다_있을_때만_보이고_쓰기로_다뤄진다(monkeypatch):
+    monkeypatch.setitem(gw.REST, "dyna-forge", {"base": "http://df.test", "per_user": "kooremapper_mcp"})
+    monkeypatch.setitem(gw.REST, "step-forge", {"base": "http://hub.test", "inject": {"header": "authorization", "value": "x"}})
+    t = next(x for x in gw._local_tools() if x.name == "dynaforge_deck_to_step_forge")
+    assert t.annotations.read_only_hint is False and t.annotations.idempotent_hint is True and t.name not in gw._LOCAL_READ
+    assert gw._routine_read(t, "_gateway", t.name) is False
+    monkeypatch.delitem(gw.REST, "step-forge")
+    assert "dynaforge_deck_to_step_forge" not in {x.name for x in gw._local_tools()}
+
+
+def test_HB_RL1b_인클루드_수와_합_크기_상한도_넣기_전에_막는다(monkeypatch):
+    run, rec, _f = _d2s_kit(monkeypatch)
+    monkeypatch.setattr(gw, "SF_DECK_INCLUDES_MAX", 1)
+    out, err = run()
+    assert err is True and "인클루드가 1개를 넘는다" in out["error"] and rec["posted"] == [], out
+    monkeypatch.setattr(gw, "SF_DECK_INCLUDES_MAX", 256)
+    run, rec, files = _d2s_kit(monkeypatch)
+    monkeypatch.setattr(gw, "SF_DECK_TOTAL_MAX", len(files["model.k"]) + len(files["parts/a.k"]) + 1)
+    out, err = run()
+    assert err is True and out["status"] == 413 and out["too_big"] == ["parts/b.k"] and rec["posted"] == [], out
+
+
+def test_HB_RL1b_StepForge_에_덱_등록_창구가_없으면_받지도_않는다(monkeypatch):
+    for paths in ({"/api/projects/{project_id}/files": {"post": {}}}, {"/api/projects/{pid}/decks": {"get": {}}}):
+        run, rec, _f = _d2s_kit(monkeypatch, openapi=paths)
+        out, err = run()
+        assert err is True and "덱 등록 창구가 없다" in out["error"] and rec["df"] == [] and rec["sf"] == [], out
+        assert rec["openapi"][0] == ("/apps/step_forge/openapi.json", "Bearer HUB"), "허브 문 자격으로 StepForge 문서를 읽는다"
+
+
+def test_HB_RL1b_StepForge_OpenAPI_를_못_받으면_모름이라_그대로_넣는다(monkeypatch):
+    run, rec, _f = _d2s_kit(monkeypatch, openapi=None)
+    out, err = run()
+    assert err is False and out["deck_id"].startswith("d-") and len(rec["openapi"]) == 3, out

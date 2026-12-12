@@ -460,6 +460,24 @@
       "apps": ["heax-step_forge"],
       "source": "StepForge 도구 설명(revision_history · compare_revisions · what_changed_near)"
     },
+    "cad-revision-carryover": {
+      "title": "CAD 개정을 해석 모델로 이월",
+      "summary": "새 CAD 개정이 오면 기존 해석 덱의 파트마다 그대로 · 옮김 · 모프 · 같은 간소화로 다시 짓기 · 지움 · 새로 넣기를 StepForge 가 정하고, 그 계획 묶음을 서버끼리 DynaForge 세션으로 옮겨 apply_carryover_plan 으로 새 덱을 짓는다. 파일 바이트는 모델을 지나지 않는다.",
+      "triggers": ["개정 이월", "이월 적용", "이월 계획", "carryover", "새 개정 덱", "개정 덱 반영", "다음 판 덱", "새 버전 메시 반영", "캐드 개정 메시 반영"],
+      "entry": ["heax-step_forge", "carryover_report"],
+      "steps": [
+        {"backend": "heax-step_forge", "tool": "set_revision", "why": "새 과제를 앞 판의 다음 개정으로 정한다(쓰기 — 사람이 정하는 칸 · 앞 판이 서면 파트 대응을 스스로 건다)"},
+        {"backend": "heax-step_forge", "tool": "run_job", "why": "kind carryover · build true 로 이월 계획(plan · 변위장 · 조각)을 짓는다(쓰기 — 잡)"},
+        {"backend": "heax-step_forge", "tool": "carryover_report", "why": "덱 파트마다 처리 · 근거 · review · 계획 열쇠를 본다"},
+        {"backend": "_gateway", "tool": "artifact_to_dynaforge_session", "why": "계획 묶음을 그 사람의 DynaForge 세션 한 폴더로 서버끼리 옮긴다(쓰기 · sha256 대조)"},
+        {"backend": "heax-kooremapper_mcp", "tool": "run_operation", "why": "apply_carryover_plan(model · plan · output)으로 새 덱을 짓는다(쓰기 — 잡 · 걸리면 덱을 안 쓰고 보고만)"},
+        {"backend": "heax-kooremapper_mcp", "tool": "get_job", "why": "적용 잡의 상태와 보고를 본다"}
+      ],
+      "confirm_writes": [["heax-step_forge", "set_revision"], ["heax-step_forge", "run_job"], ["_gateway", "artifact_to_dynaforge_session"], ["heax-kooremapper_mcp", "run_operation"]],
+      "samples": ["새 CAD 개정을 기존 해석 덱에 이월해줘", "이월 계획을 내 DynaForge 세션에 적용해줘"],
+      "apps": ["heax-step_forge", "heax-kooremapper_mcp"],
+      "source": "HWAXPortal docs/cad-revision-loop(HB-RL1a · HB-RL3 — 개정 이월 적용 사슬) · StepForge 이월 a87 ~ a89 · DynaForge apply_carryover_plan"
+    },
     "cad-ontology": {
       "title": "StepForge 온톨로지 탐색",
       "summary": "이름 · 식별자 · 별칭으로 허브 객체와 개정 · 파트 · 역할을 찾고, 객체 카드 · 이웃 · 경로로 따라간다. 판정이 필요하면 resolve 로 받는다.",

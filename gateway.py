@@ -12,6 +12,7 @@ import queue
 import re
 import secrets
 import stat
+import tempfile
 import threading
 import time
 import uuid
@@ -5906,6 +5907,8 @@ async def _list_tool_apps(arguments: dict) -> types.CallToolResult:
         by_app["_gateway"].extend([REST_CATALOG_TOOL, REST_CALL_TOOL])
     if STE_UPLOAD_SITE in REST:                # _local_tools 와 같은 조건(P-1)
         by_app["_gateway"].append(ARTIFACT_TO_STE_TOOL)
+    if DF_XFER_SITE in REST:                   # _local_tools 와 같은 조건(HB-RL1a)
+        by_app["_gateway"].append(ARTIFACT_TO_DF_TOOL)
     # 연결이 끊긴 백엔드는 도구가 집계되지 않아 목록에서 통째로 사라진다 — 접근성 점검이
     # 목적이므로 '앱은 있는데 지금 불통'을 보이게 빈 항목으로 채운다.
     for _k in backends:
@@ -8218,6 +8221,315 @@ async def _artifact_to_ste(a: dict) -> types.CallToolResult:
                 new_upload=created, **({"ste_verified": True} if isinstance(ste_sha, str) else {}),
                 next=f"ste 잡 제출 — {sub}(upload_id='{upload_id}', app=<앱>) · 업로드 주인(이 사람)만 · 한 번만 · expires_at 까지. "
                      "파일을 더 넣으려면 같은 upload_id 로 다시 부른다")
+
+
+# ── StepForge 산출물 → DynaForge 세션(HWAXPortal docs/cad-revision-loop HB-RL1a · 결정 RL-D2) ───────────────────────────────────────
+# 이월 묶음(계획 plan.json · 변위장 · 조각 · 새 섹션)과 그 밖의 StepForge 산출물을 DynaForge 세션으로 서버끼리 옮긴다 — 바이트는 모델 · 인자 · 로그를
+# 지나지 않는다(RL-D2 — LLM 이 base64 를 나르면 토큰이 가장 크게 샌다 · download_artifact 의 1 MB 상한도 건넌다). artifact_to_ste_upload 와 같은 길이다 —
+# 부르는 사람 명의로 StepForge download_artifact 조각(offset · content=base64 · full)을 받고, 그 사람의 DynaForge 자격(rest.dyna-forge 의 per_user)으로
+# 세션 업로드 POST /api/v1/sessions/{id}/files 에 한 번에 넣는다(DynaForge 업로드는 분당 횟수 한도가 있어 파일마다 부르지 않는다).
+#  · 이월 묶음은 plan.json 의 files 표(이름 → sha256 · 바이트)대로 전부다. 하나라도 못 받거나 지문이 다르면 아무것도 올리지 않는다(세션에 반쪽 묶음을
+#    남기지 않는다). 동반 파일은 plan.json 과 같은 폴더여야 한다(DynaForge apply_carryover_plan) — 기본 폴더 carryover/<열쇠>.
+#  · DynaForge 는 같은 자리에 같은 이름이 있으면 <이름>_1 로 바꿔 넣는다 — 그러면 계획이 가리키는 이름이 깨진다. 그래서 먼저 세션 목록을 보고, 같은
+#    자리 · 같은 sha256 이면 건너뛰고(다시 불러도 같다) 다른 바이트면 하나도 올리지 않고 거절한다.
+#  · 받은 조각은 임시 파일에 쓴다(우리 덱은 수백 MB 일 수 있다 — DynaForge 상한 max_upload_mb).
+#  · 서비스 신원은 받지 않는다 — DynaForge 세션의 주인은 사람이다(자동 파이프라인의 서비스 길은 DynaForge KR-AP3 · HB-RL2 뒤).
+DF_XFER_SITE = "dyna-forge"
+DF_XFER_BACKEND = "heax-kooremapper_mcp"
+DF_XFER_TIMEOUT_S = float(os.environ.get("GATEWAY_DF_XFER_TIMEOUT_S", "1800") or 1800)
+DF_XFER_MAX_ITEMS = 64
+DF_XFER_SHOW = 20                       # 답에 싣는 파일 줄 — 계약 §11(목록 한 쪽 20줄)
+_DF_SEG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+_DF_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_CO_FILE = re.compile(r"(field|fragment|section)_(\d{1,9})\.(bin|k)")
+_CO_KIND = {"field": ("carryover_field", "bin"), "fragment": ("carryover_fragment", "k"), "section": ("carryover_section", "k")}
+ARTIFACT_TO_DF_TOOL = types.Tool(
+    name="artifact_to_dynaforge_session",
+    description=(
+        "StepForge 산출물을 DynaForge 세션 파일로 서버끼리 옮긴다 — 파일 바이트가 모델을 지나지 않는다(download_artifact 의 1 MB 상한을 건넌다). "
+        "이월 묶음은 carryover_key 하나로 계획 plan.json 과 동반 파일(변위장 field_<PID>.bin · 조각 fragment_<PID>.k · 새 섹션 section_<PID>.k)을 "
+        "전부 세션의 한 폴더(기본 carryover/<열쇠>)에 옮긴다 — 그 뒤 DynaForge run_operation 의 apply_carryover_plan 에 plan 으로 그 경로를 준다. "
+        "그 밖의 산출물(우리 덱 kfile · 조각 등)은 items 로 {kind, ref, filename} 을 준다(StepForge list_artifacts 의 값 그대로). 부르는 사람 명의로 "
+        "받고 그 사람의 세션에만 올린다(세션 주인만). 같은 자리에 같은 바이트가 이미 있으면 건너뛰고(다시 불러도 같다), 다른 바이트가 있으면 하나도 "
+        f"올리지 않는다. 답 — 올린 · 건너뛴 파일(앞 {DF_XFER_SHOW}개)과 다음 호출. ste 해석 웹으로 옮길 때는 artifact_to_ste_upload."
+    ),
+    inputSchema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string", "description": "StepForge 과제 id — 이월이면 새 CAD 과제(carryover 잡을 건 과제), 그 밖이면 산출물의 과제"},
+            "session_id": {"type": "string", "description": "DynaForge 세션 id(list_sessions · get_session 의 id) — 부르는 사람의 세션만"},
+            "carryover_key": {"type": "string", "description": "이월 계획 열쇠(carryover_report 의 계획 열쇠 — 영숫자). 주면 그 묶음 전부를 옮긴다. items 와 함께 주지 않는다"},
+            "items": {
+                "type": "array", "maxItems": DF_XFER_MAX_ITEMS,
+                "description": f"옮길 산출물 목록(최대 {DF_XFER_MAX_ITEMS}개) — carryover_key 대신",
+                "items": {"type": "object", "properties": {
+                    "kind": {"type": "string", "description": "산출물 종류 — StepForge list_artifacts 의 kind 그대로(예 kfile · fragment)"},
+                    "ref": {"type": "string", "description": "같은 kind 가 여럿일 때 그 ref(list_artifacts 값 그대로). 비우면 그 kind 의 가장 최근 것"},
+                    "filename": {"type": "string", "description": "세션에 둘 파일 이름(경로 없는 이름 · 영숫자로 시작 · 64자 안). 비우면 StepForge 파일 이름"},
+                }, "required": ["kind"]},
+            },
+            "folder": {"type": "string", "description": "세션 안 폴더(영숫자로 시작하는 마디 1 ~ 4개를 / 로 — 예 carryover/abc123). "
+                                                        "비우면 이월은 carryover/<열쇠>, items 는 세션 맨 위"},
+        },
+        "required": ["project_id", "session_id"],
+    },
+    annotations=types.ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True),
+)
+
+
+def _df_detail(r: httpx.Response) -> str:
+    """DynaForge 오류 답 — 봉투 {success, data, message, errors} 의 message · errors 또는 FastAPI 의 detail."""
+    try:
+        d = r.json()
+    except ValueError:
+        return r.text[:300]
+    if isinstance(d, dict):
+        for k in ("message", "detail", "errors"):
+            if d.get(k):
+                return str(d[k])[:300]
+    return str(d)[:300]
+
+
+def _df_folder_ok(folder: str) -> bool:
+    parts = folder.split("/")
+    return 0 < len(parts) <= 4 and all(_DF_SEG.fullmatch(p) for p in parts)
+
+
+async def _sf_fetch_into(dl: str, project_id: str, kind: str, ref: str, out) -> dict:
+    """StepForge download_artifact 조각을 끝까지 받아 out(이진 파일)에 쓴다 → {filename, kind, ref, bytes, sha256}. 조각마다 file_sha256 이 처음과
+    같아야 하고, 끝에 잰 sha256 · 바이트가 맞아야 한다. 실패는 _SteUploadAbort(까닭)."""
+    args = {"project_id": project_id, "kind": kind, **({"ref": ref} if ref else {}), "content": "base64", "full": True}
+    h = hashlib.sha256()
+    got = 0
+    first = None
+    while True:
+        res = await _call_tool_body(dl, {**args, "offset": got})
+        text = _rt_text(res)
+        if getattr(res, "is_error", False):
+            raise _SteUploadAbort(f"StepForge {kind} 조각(offset {got}) — {text[:300] or '오류'}")
+        try:
+            body = json.loads(text)
+        except ValueError:
+            raise _SteUploadAbort(f"StepForge {kind} 조각(offset {got}) 답이 JSON 이 아니다 — {text[:120]}") from None
+        if not isinstance(body, dict) or not isinstance(body.get("data_base64"), str):
+            folded = isinstance(body, dict) and body.get("chat_fold")
+            raise _SteUploadAbort(f"StepForge {kind} 조각(offset {got}) 에 본문이 없다 — " + (
+                "본문을 접었다(chat_fold) — full=true 를 받지 않는 판이다" if folded else "offset 조각 받기(StepForge D-666) 전 판이다"))
+        try:
+            piece = base64.b64decode(body["data_base64"], validate=True)
+            off, more, cb = int(body["offset"]), int(body["more_after"]), int(body["chunk_bytes"])
+            fsha, total = str(body["file_sha256"]), int(body["bytes"])
+        except (KeyError, TypeError, ValueError):
+            raise _SteUploadAbort(f"StepForge {kind} 조각(offset {got}) 의 칸(offset · more_after · chunk_bytes · file_sha256 · bytes · base64)이 꼴 밖이다") from None
+        if first is None:
+            first = {"filename": str(body.get("filename") or ""), "kind": str(body.get("kind") or kind),
+                     "ref": body.get("ref") or ref or None, "bytes": total, "sha256": fsha}
+        elif fsha != first["sha256"]:
+            raise _SteUploadAbort(f"조각 사이에 StepForge {kind} 파일이 바뀌었다(file_sha256 이 다르다) — 다시 부른다")
+        if off != got:
+            raise _SteUploadAbort(f"StepForge {kind} 조각 자리가 어긋났다(받을 자리 {got} · 온 조각 {off})")
+        if len(piece) != cb:
+            raise _SteUploadAbort(f"StepForge {kind} 조각(offset {got}) 바이트가 chunk_bytes 와 다르다({len(piece)} · {cb})")
+        h.update(piece)
+        out.write(piece)
+        got += len(piece)
+        if more <= 0:
+            break
+        if not piece:
+            raise _SteUploadAbort(f"StepForge {kind} 빈 조각인데 남은 바이트가 있다")
+    if got != first["bytes"] or h.hexdigest() != first["sha256"]:
+        raise _SteUploadAbort(f"받은 {kind} 가 StepForge 의 것과 다르다(바이트 {got} · {first['bytes']}, sha256 대조 실패)")
+    return first
+
+
+async def _artifact_to_dynaforge(a: dict) -> types.CallToolResult:
+    t0 = time.monotonic()
+    caller = _request_user()
+    groups = _request_groups()
+    project_id = str(a.get("project_id") or "").strip()
+    session_id = str(a.get("session_id") or "").strip()
+    key = str(a.get("carryover_key") or "").strip()
+    raw_items = a.get("items")
+    folder = str(a.get("folder") or "").strip().strip("/")
+    src = {"project_id": project_id, "session_id": session_id, **({"carryover_key": key} if key else {})}
+
+    def done(ok: bool, **kw) -> types.CallToolResult:
+        out = {"ok": ok, **kw, "source": src}
+        note = f"{session_id}:{kw.get('uploaded', 0)}+{kw.get('skipped', 0)}:{kw.get('bytes', '?')}B" + (f":co={key}" if key else "")
+        _audit(ARTIFACT_TO_DF_TOOL.name, "_gateway", ok, None if ok else str(kw.get("error") or "")[:200],
+               round((time.monotonic() - t0) * 1000), caller=caller or None, note=note)
+        return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps(out, ensure_ascii=False))], isError=not ok)
+
+    if _request_service() is not None:
+        return done(False, error="서비스 PAT 로는 부르지 않는다", detail="DynaForge 세션의 주인이 사람이다 — 사람 PAT 로 부른다")
+    if not caller:
+        return done(False, error="신원이 없다", detail="포털 PAT(이메일이 든 것)로 게이트웨이에 붙어야 한다 — 그 사람 명의로 받고 올린다")
+    if not project_id or not _DF_ID.fullmatch(session_id):
+        return done(False, error="project_id · session_id 가 필요하다", detail="StepForge 과제 id 와 DynaForge 세션 id(list_sessions)를 준다")
+    if bool(key) == bool(raw_items):
+        return done(False, error="carryover_key 와 items 가운데 하나만 준다", detail="이월 묶음은 carryover_key · 그 밖의 산출물은 items")
+    if key and not re.fullmatch(r"[A-Za-z0-9]{6,64}", key):
+        return done(False, error=f"carryover_key 꼴이 아니다({key[:40]!r})", detail="carryover_report 의 계획 열쇠(영숫자) 그대로 준다")
+    if folder and not _df_folder_ok(folder):
+        return done(False, error=f"folder 꼴이 아니다({folder[:60]!r})", detail="영숫자로 시작하는 마디 1 ~ 4개를 / 로 나눈다(.. 불가)")
+    if key and not folder:
+        folder = f"carryover/{key}"
+    items: list[dict] = []
+    if raw_items:
+        if not isinstance(raw_items, list) or len(raw_items) > DF_XFER_MAX_ITEMS:
+            return done(False, error=f"items 는 목록이다 — 최대 {DF_XFER_MAX_ITEMS}개")
+        for it in raw_items:
+            if not isinstance(it, dict) or not str(it.get("kind") or "").strip():
+                return done(False, error="items 의 줄마다 kind 가 필요하다", detail="StepForge list_artifacts 의 kind · ref 그대로 준다")
+            fn = str(it.get("filename") or "").strip()
+            if fn and not _DF_SEG.fullmatch(fn):
+                return done(False, error=f"파일 이름 꼴이 아니다({fn[:60]!r})", detail="경로 없는 이름 · 영숫자로 시작 · 64자 안")
+            items.append({"kind": str(it["kind"]).strip(), "ref": str(it.get("ref") or "").strip(), "name": fn})
+    dl = _rt_exposed(STE_UPLOAD_SOURCE, "download_artifact")
+    if dl is None:
+        return done(False, error="StepForge 가 이 게이트웨이에 붙어 있지 않다", detail=f"{STE_UPLOAD_SOURCE} 의 download_artifact 가 목록에 없다")
+    if not _backend_allowed(STE_UPLOAD_SOURCE, groups):
+        return done(False, error=f"forbidden: {STE_UPLOAD_SOURCE}", detail=_deny_text(STE_UPLOAD_SOURCE, groups))
+    conf = REST.get(DF_XFER_SITE)
+    if not conf or credential_mode(conf) != "per_user" or str(conf.get("per_user")) not in PER_USER_SSO:
+        return done(False, error="DynaForge 사람별 REST 가 설정되지 않았다",
+                    detail=f"게이트웨이 rest.{DF_XFER_SITE}(per_user) · heax_registry.per_user_sso 가 있어야 그 사람 명의로 세션에 올린다")
+    if not _backend_allowed(DF_XFER_SITE, groups):
+        return done(False, error=f"forbidden: {DF_XFER_SITE}", detail=_deny_text(DF_XFER_SITE, groups))
+    app_id = str(conf["per_user"])
+
+    tmps: list = []
+    try:
+        # ① 받기 — 전부 받아 지문을 맞춘 뒤에야 올린다(반쪽 묶음을 세션에 남기지 않는다)
+        staged: list[dict] = []
+        try:
+            if key:
+                pf = tempfile.TemporaryFile()
+                tmps.append(pf)
+                meta = await _sf_fetch_into(dl, project_id, "carryover_plan", key, pf)
+                pf.seek(0)
+                try:
+                    plan = json.loads(pf.read().decode("utf-8"))
+                except (UnicodeDecodeError, ValueError):
+                    return done(False, error="plan.json 이 JSON 이 아니다")
+                if not isinstance(plan, dict) or plan.get("format") != "stepforge-carryover-plan" or not isinstance(plan.get("files"), dict):
+                    return done(False, error="이월 계획 꼴이 아니다", detail="format stepforge-carryover-plan 과 files 표가 있어야 한다")
+                staged.append({"name": "plan.json", "file": pf, "bytes": meta["bytes"], "sha256": meta["sha256"]})
+                for fname, info in plan["files"].items():
+                    fname = str(fname)
+                    if fname == "plan.json":
+                        continue
+                    m = _CO_FILE.fullmatch(fname)
+                    ke = _CO_KIND.get(m.group(1)) if m else None
+                    if ke is None or ke[1] != m.group(3):
+                        return done(False, error=f"계획의 동반 파일 이름을 모른다({fname[:60]!r})",
+                                    detail="field_<PID>.bin · fragment_<PID>.k · section_<PID>.k 만 안다 — 계획 판이 바뀌었으면 게이트웨이를 맞춘다")
+                    info = info if isinstance(info, dict) else {}
+                    items.append({"kind": ke[0], "ref": f"{key}/{m.group(2)}", "name": fname,
+                                  "want": str(info.get("sha256") or "") or None, "want_bytes": info.get("bytes")})
+                if len(items) > DF_XFER_MAX_ITEMS:
+                    return done(False, error=f"동반 파일이 {len(items)}개다 — 한 번에 {DF_XFER_MAX_ITEMS}개까지 옮긴다")
+            for it in items:
+                f = tempfile.TemporaryFile()
+                tmps.append(f)
+                meta = await _sf_fetch_into(dl, project_id, it["kind"], it["ref"], f)
+                if it.get("want") and meta["sha256"].lower() != str(it["want"]).lower():
+                    return done(False, error=f"{it['name']} 의 sha256 이 계획에 적힌 것과 다르다 — 하나도 올리지 않았다",
+                                detail=f"받은 {meta['sha256'][:16]}… · 계획 {str(it['want'])[:16]}… — 이월 잡을 다시 걸어 계획을 새로 짓는다")
+                if isinstance(it.get("want_bytes"), int) and it["want_bytes"] != meta["bytes"]:
+                    return done(False, error=f"{it['name']} 의 바이트가 계획에 적힌 것과 다르다({meta['bytes']} · {it['want_bytes']})")
+                name = it["name"] or meta["filename"]
+                if not _DF_SEG.fullmatch(name or ""):
+                    return done(False, error=f"세션에 둘 파일 이름을 정하지 못했다({str(name)[:60]!r})", detail="items 의 filename 으로 준다")
+                staged.append({"name": name, "file": f, "bytes": meta["bytes"], "sha256": meta["sha256"]})
+        except _SteUploadAbort as e:
+            return done(False, error=str(e))
+        targets = [f"{folder}/{s['name']}" if folder else s["name"] for s in staged]
+        if len(set(targets)) != len(targets):
+            return done(False, error="옮길 파일의 세션 이름이 겹친다", detail="items 의 filename 으로 이름을 가른다")
+        total = sum(s["bytes"] for s in staged)
+
+        # ② 그 사람의 DynaForge 자격 — 서비스 자격으로 조용히 내려가지 않는다
+        try:
+            tok, hdr = await _rest_mint(app_id, caller)
+        except Exception as e:  # noqa: BLE001
+            return done(False, error=f"{caller} 의 DynaForge 자격을 받지 못했다", detail=_clip(e, 300))
+
+        def auth(t: str) -> dict:
+            return {hdr: t} if hdr else {"Authorization": f"Bearer {t}"}
+        hdrs = {"accept": "application/json", "x-forwarded-user": caller, **auth(tok),
+                **await _proof_headers(app_id, caller, groups, [g for g in groups if not _is_synthetic(g) and g != ADMIN_GROUP])}
+        base = f"{str(conf['base']).rstrip('/')}/api/v1/sessions/{quote(session_id, safe='')}/files"
+        uploaded: list[tuple[dict, str]] = []
+        skipped: list[tuple[dict, str]] = []
+        ids: dict[str, object] = {}
+        try:
+            with anyio.fail_after(DF_XFER_TIMEOUT_S):
+                async with httpx.AsyncClient(timeout=httpx.Timeout(DF_XFER_TIMEOUT_S, connect=10.0), follow_redirects=False) as cli:
+                    # ③ 세션 목록 — 같은 자리 · 같은 바이트면 건너뛰고, 다른 바이트면 하나도 올리지 않는다(DynaForge 의 <이름>_1 바꿔 넣기를 피한다)
+                    r = await cli.get(base, headers=hdrs)
+                    if r.status_code == 401:
+                        # 위층이 토큰을 거절했다 — 버리고 새로 받아 한 번만 다시(artifact_to_ste_upload 와 같은 자세)
+                        _forget_user_pat(app_id, caller, tok)
+                        tok = await _user_pat(app_id, caller, stale=tok)
+                        hdrs = {**hdrs, **auth(tok)}
+                        r = await cli.get(base, headers=hdrs)
+                    if r.status_code != 200:
+                        return done(False, error="DynaForge 세션 파일 목록을 읽지 못했다", status=r.status_code, detail=_df_detail(r))
+                    rows = (r.json() or {}).get("data")
+                    have = {str(x.get("filename")): str(x.get("sha256") or "") for x in rows if isinstance(x, dict)} if isinstance(rows, list) else {}
+                    conflicts = []
+                    for s, t in zip(staged, targets):
+                        if t not in have:
+                            uploaded.append((s, t))
+                        elif have[t].lower() == s["sha256"].lower():
+                            skipped.append((s, t))
+                        else:
+                            conflicts.append(t)
+                    if conflicts:
+                        return done(False, error="세션의 같은 자리에 다른 파일이 있다 — 하나도 올리지 않았다", conflicts=conflicts[:DF_XFER_SHOW],
+                                    detail="다른 folder 를 주거나 그 파일을 지운 뒤 다시 부른다(DynaForge 는 같은 이름을 <이름>_1 로 바꿔 넣어 계획이 "
+                                           "가리키는 이름이 깨진다)")
+                    if uploaded:
+                        for s, _t in uploaded:
+                            s["file"].seek(0)
+                        r = await cli.post(base, headers=hdrs, files=[("files", (t, s["file"], "application/octet-stream")) for s, t in uploaded])
+                        if r.status_code not in (200, 201):
+                            return done(False, error="DynaForge 가 파일을 받지 않았다", status=r.status_code, detail=_df_detail(r))
+                        made = (r.json() or {}).get("data")
+                        by_name = {str(x.get("filename")): x for x in made if isinstance(x, dict)} if isinstance(made, list) else {}
+                        for s, t in uploaded:
+                            row = by_name.get(t)
+                            if row is None:
+                                return done(False, error="DynaForge 답에 올린 파일이 없다 — 이름이 바뀌었을 수 있다(세션을 확인한다)",
+                                            detail=f"보낸 {t} · 받은 {sorted(by_name)[:5]}")
+                            got = str(row.get("sha256") or "")
+                            if got and got.lower() != s["sha256"].lower():
+                                return done(False, error=f"DynaForge 가 받은 {t} 의 sha256 이 StepForge 의 것과 다르다",
+                                            detail=f"DynaForge {got[:16]}… · StepForge {s['sha256'][:16]}…")
+                            ids[t] = row.get("id")
+        except TimeoutError:
+            return done(False, error=f"{DF_XFER_TIMEOUT_S:g}초 안에 옮기지 못했다(GATEWAY_DF_XFER_TIMEOUT_S)")
+        except Exception as e:  # noqa: BLE001
+            return done(False, error="DynaForge 에 닿지 않았다", detail=_clip(e, 300))
+    finally:
+        for f in tmps:
+            try:
+                f.close()
+            except Exception:  # noqa: BLE001 — 임시 파일 닫기 실패가 답을 바꾸지 않는다
+                pass
+    done_names = {t for _s, t in uploaded}
+    listed = [{"name": t, "bytes": s["bytes"], "sha256": s["sha256"][:12],
+               **({"file_id": ids[t]} if ids.get(t) is not None else {}), **({"skipped": True} if t not in done_names else {})}
+              for s, t in zip(staged, targets)]
+    run_op = _rt_exposed(DF_XFER_BACKEND, "run_operation") or "run_operation"
+    if key:
+        nxt = (f"DynaForge {run_op}(session_id='{session_id}', operation='apply_carryover_plan', args={{model: <세션의 덱 — 계획이 지문을 고정한 그 "
+               f"바이트 그대로>, plan: '{folder}/plan.json', output: <새 덱 이름>}}) — 동반 파일은 같은 폴더에 있다")
+    else:
+        nxt = f"DynaForge 세션 {session_id} 의 {folder or '맨 위'} 에 있다 — {run_op} 의 args 에 그 파일 이름(폴더 포함)을 준다"
+    return done(True, session_id=session_id, folder=folder or None, uploaded=len(uploaded), skipped=len(skipped), bytes=total,
+                files=listed[:DF_XFER_SHOW], truncated=len(listed) > DF_XFER_SHOW, **({"plan": f"{folder}/plan.json"} if key else {}), next=nxt)
 
 
 # ── 층 재료의 가스 투과 물성(HWAXPortal docs/ste-stepforge-1117 PT-R1) ───────────────────────────────────────────────────────────────
@@ -11904,6 +12216,8 @@ def _local_tools() -> list[types.Tool]:
         local += [REST_CATALOG_TOOL, REST_CALL_TOOL]
     if STE_UPLOAD_SITE in REST:                # ste 사람별 REST 가 있을 때만 — 없으면 늘 빈손인 도구다(P-1)
         local.append(ARTIFACT_TO_STE_TOOL)
+    if DF_XFER_SITE in REST:                   # DynaForge 사람별 REST 가 있을 때만 — 같은 까닭(HB-RL1a)
+        local.append(ARTIFACT_TO_DF_TOOL)
     return local
 
 
@@ -15139,6 +15453,8 @@ async def _call_tool_body(name: str, arguments: dict):
         return await _onto_lookup(arguments or {})
     if name == ARTIFACT_TO_STE_TOOL.name:
         return await _artifact_to_ste(arguments or {})
+    if name == ARTIFACT_TO_DF_TOOL.name:
+        return await _artifact_to_dynaforge(arguments or {})
     if name == GAS_TRANSPORT_TOOL.name:
         return await _gas_transport(arguments or {})
     if name == RELIAB_TOOL.name:
@@ -15604,7 +15920,8 @@ def _bearer_gate(app, pat_verifier=None):
             for _lt in (SEARCH_TOOLS_TOOL, INVOKE_TOOL, BROWSE_EXPERTS_TOOL, USE_EXPERTS_TOOL,
                         VERIFY_TOOL, *ROUTINE_TOOLS, *INSIGHT_TOOLS, *_fig_tools(), KIT_GET_TOOL, ONTO_LOOKUP_TOOL, READONLY_ALLOWLIST_TOOL,
                         GAS_TRANSPORT_TOOL, RELIAB_TOOL, RA_REPORT_FORMAT_TOOL, *PROCEDURE_TOOLS, *_res_tools(), *_ix_tools(),
-                        *([ARTIFACT_TO_STE_TOOL] if STE_UPLOAD_SITE in REST else [])):
+                        *([ARTIFACT_TO_STE_TOOL] if STE_UPLOAD_SITE in REST else []),
+                        *([ARTIFACT_TO_DF_TOOL] if DF_XFER_SITE in REST else [])):
                 _map.setdefault(_lt.name, "_gateway")
             if ARG_SCORE_NESTED:
                 # 도구 수 맞추기(M0) — tools/list 가 내는 로컬 도구 전부(_local_tools — REST 다리 rest_catalog · rest_call 포함)를 싣는다. 손 목록에서

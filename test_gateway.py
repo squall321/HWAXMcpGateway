@@ -184,7 +184,7 @@ def test_visible_tools(monkeypatch):
                               gw.SEARCH_TOOLS_TOOL, gw.INVOKE_TOOL,
                               gw.BROWSE_EXPERTS_TOOL, gw.USE_EXPERTS_TOOL, gw.VERIFY_TOOL,
                               gw.REST_CATALOG_TOOL, gw.REST_CALL_TOOL, *gw.ROUTINE_TOOLS, *gw.INSIGHT_TOOLS,
-                              *gw.FIGURE_TOOLS, gw.KIT_GET_TOOL, gw.ONTO_LOOKUP_TOOL, gw.ARTIFACT_TO_STE_TOOL,
+                              *gw.FIGURE_TOOLS, gw.KIT_GET_TOOL, gw.ONTO_LOOKUP_TOOL, gw.ARTIFACT_TO_STE_TOOL, gw.ARTIFACT_TO_DF_TOOL,
                               gw.GAS_TRANSPORT_TOOL, gw.RELIAB_TOOL, gw.RA_REPORT_FORMAT_TOOL, *gw.PROCEDURE_TOOLS)}
 
     def seen(groups):
@@ -20915,3 +20915,270 @@ def test_루틴_그림_ask_의_나중_올리기도_같은_그림을_싣고_이�
 def test_루틴_그림_스위치는_기본_켬이다():
     src = open(gw.__file__, encoding="utf-8").read()
     assert 'ROUTINE_FIGS_ON = os.environ.get("GATEWAY_ROUTINE_REPORT_FIGS", "1").strip() != "0"' in src and gw.ROUTINE_FIGS_ON is True
+
+
+# ── StepForge 산출물 → DynaForge 세션 artifact_to_dynaforge_session(HWAXPortal docs/cad-revision-loop HB-RL1a · RL-D2) ─────────────────────
+# 가짜 StepForge 는 위 _a2s_kit 과 같은 download_artifact 조각 꼴이다(full 이 없으면 본문을 접는다). 가짜 DynaForge 는 sessions/routes.py 꼴 —
+# GET /api/v1/sessions/{id}/files 는 봉투 {success, data: [FileRead…]}, POST 는 multipart 'files' 여럿을 받아 하위 경로 이름 그대로 두고, 같은 이름이
+# 이미 있으면 <이름>_1 로 바꿔 넣는다(services.add_uploaded_file).
+_A2D_KEY = "abc123def456"
+_A2D_CHUNK = 700
+
+
+def _a2d_parse_multipart(request: httpx.Request, body: bytes) -> list[tuple[str, bytes]]:
+    ctype = request.headers["content-type"]
+    boundary = ctype.split("boundary=", 1)[1].strip().strip('"').encode()
+    out = []
+    for part in body.split(b"--" + boundary):
+        if part.startswith(b"--"):                  # 닫는 구분자
+            continue
+        part = part[2:] if part.startswith(b"\r\n") else part
+        part = part[:-2] if part.endswith(b"\r\n") else part     # 구분자 앞의 CRLF 두 바이트만 — 본문의 끝 줄바꿈은 그대로
+        if not part:
+            continue
+        head, _, content = part.partition(b"\r\n\r\n")
+        disp = next((ln for ln in head.decode().split("\r\n") if ln.lower().startswith("content-disposition")), "")
+        fname = disp.split('filename="', 1)[1].split('"', 1)[0] if 'filename="' in disp else ""
+        out.append((fname, content))
+    return out
+
+
+def _a2d_kit(monkeypatch, *, user="a@x.com", service=None, allowed=True, existing=None, plan_files=None, df=None, extra=None):
+    """(부르기, 기록, 산출물) — 기록은 {sf: [(이름, 인자)], df: [(메서드, 경로, 머리)], stored: {세션 이름: 바이트}, posts: 수}.
+    existing — 세션에 이미 있는 {이름: 바이트}. plan_files — 계획 files 표를 바꿔 끼운다. df(요청) — DynaForge 답 바꾸기. extra — 더 둘 산출물."""
+    field = bytes(range(256)) * 9                    # 2,304 B — 조각 넷
+    frag = b"*KEYWORD\n*NODE\n" + b"1,0.0,0.0,0.0\n" * 120 + b"*END\n"
+    sec = b"*SECTION_SHELL\n9,16\n0.6\n*END\n"
+    files = {"field_2.bin": field, "fragment_3.k": frag, "section_2.k": sec}
+    table = {n: {"sha256": hashlib.sha256(b).hexdigest(), "bytes": len(b)} for n, b in files.items()}
+    plan = {"format": "stepforge-carryover-plan", "version": 2, "files": plan_files if plan_files is not None else table}
+    plan_b = json.dumps(plan).encode()
+    arts = {("carryover_plan", _A2D_KEY): ("plan.json", plan_b),
+            ("carryover_field", f"{_A2D_KEY}/2"): ("field_2.bin", field),
+            ("carryover_fragment", f"{_A2D_KEY}/3"): ("fragment_3.k", frag),
+            ("carryover_section", f"{_A2D_KEY}/2"): ("section_2.k", sec),
+            ("kfile", ""): ("assembled.k", b"*KEYWORD\n" + b"$ deck\n" * 400 + b"*END\n"),
+            **(extra or {})}
+    rec = {"sf": [], "df": [], "stored": dict(existing or {}), "posts": 0, "mints": []}
+    monkeypatch.setitem(gw.REST, "dyna-forge", {"base": "http://df.test", "per_user": "kooremapper_mcp"})
+    monkeypatch.setitem(gw.PER_USER_SSO, "kooremapper_mcp", {})
+    monkeypatch.setattr(gw, "route", {"download_artifact": ("heax-step_forge", "download_artifact"),
+                                      "heaxkooremapper_mcp_run_operation": ("heax-kooremapper_mcp", "run_operation")})
+    monkeypatch.setattr(gw, "_request_user", lambda: user)
+    monkeypatch.setattr(gw, "_request_groups", lambda: [])
+    monkeypatch.setattr(gw, "_request_service", lambda: service)
+    monkeypatch.setattr(gw, "_backend_allowed", lambda k, g: allowed if callable(allowed) is False else allowed(k))
+
+    async def mint(app_id, email):
+        rec["mints"].append((app_id, email))
+        return f"tok-{len(rec['mints'])}", None
+    monkeypatch.setattr(gw, "_rest_mint", mint)
+
+    async def user_pat(app_id, email, *, stale=None, notes=None):
+        rec["mints"].append((app_id, email, "re", stale))
+        return f"tok-{len(rec['mints'])}"
+    monkeypatch.setattr(gw, "_user_pat", user_pat)
+    monkeypatch.setattr(gw, "_forget_user_pat", lambda *a: None)
+
+    async def sf_body(name, args):
+        rec["sf"].append((name, dict(args)))
+        key = (args["kind"], args.get("ref") or "")
+        if key not in arts:
+            return types.CallToolResult(content=[types.TextContent(type="text", text="모르는 산출물")], isError=True)
+        fname, data = arts[key]
+        off = int(args.get("offset") or 0)
+        piece = data[off:off + _A2D_CHUNK]
+        out = {"project_id": args["project_id"], "kind": args["kind"], "ref": args.get("ref") or "R1", "filename": fname, "bytes": len(data),
+               "content": "base64", "offset": off, "chunk_bytes": len(piece), "more_after": len(data) - off - len(piece),
+               "file_sha256": hashlib.sha256(data).hexdigest(), "data_base64": base64.b64encode(piece).decode("ascii")}
+        text = json.dumps(out, ensure_ascii=False)
+        if len(text) > 6000 and not args.get("full"):
+            text = json.dumps({"chat_fold": {"dropped": ["data_base64"]}, **{k: v for k, v in out.items() if k != "data_base64"}})
+        return types.CallToolResult(content=[types.TextContent(type="text", text=text)])
+    monkeypatch.setattr(gw, "_call_tool_body", sf_body)
+
+    async def handler(request: httpx.Request):
+        rec["df"].append((request.method, request.url.path, dict(request.headers)))
+        if df is not None:
+            got = df(request, rec)
+            if got is not None:
+                return got
+        path = request.url.path
+        if path != "/api/v1/sessions/S1/files":
+            return httpx.Response(404, json={"success": False, "message": "세션이 없다"})
+        if request.method == "GET":
+            return httpx.Response(200, json={"success": True, "data": [
+                {"id": i + 1, "session_id": "S1", "filename": n, "kind": "k", "size_bytes": len(b), "sha256": hashlib.sha256(b).hexdigest()}
+                for i, (n, b) in enumerate(sorted(rec["stored"].items()))]})
+        if request.method == "POST":
+            rec["posts"] += 1
+            body = await request.aread()
+            made = []
+            for fname, content in _a2d_parse_multipart(request, body):
+                name = fname
+                if name in rec["stored"]:                       # DynaForge 는 같은 이름을 <이름>_1 로 바꿔 넣는다
+                    stem, dot, suf = name.rpartition(".")
+                    name = f"{stem}_1.{suf}" if dot else f"{name}_1"
+                rec["stored"][name] = content
+                made.append({"id": 100 + len(rec["stored"]), "session_id": "S1", "filename": name, "kind": "k",
+                             "size_bytes": len(content), "sha256": hashlib.sha256(content).hexdigest()})
+            return httpx.Response(201, json={"success": True, "data": made, "message": f"{len(made)}개 파일 업로드됨"})
+        return httpx.Response(405, json={"success": False, "message": "없다"})
+
+    class _H(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request):
+            return await handler(request)
+    monkeypatch.setattr(gw.httpx, "AsyncClient", lambda **kw: _REAL_ASYNC_CLIENT(transport=_H(), **kw))
+
+    def run(**a):
+        args = {"project_id": "P2", "session_id": "S1", **a}
+        res = asyncio.run(gw._artifact_to_dynaforge(args))
+        return json.loads(res.content[0].text), res.is_error
+    return run, rec, {**{n: b for n, b in files.items()}, "plan.json": plan_b}
+
+
+def test_HB_RL1a_이월_묶음을_세션_한_폴더로_옮기고_sha256_을_맞댄다(monkeypatch):
+    run, rec, want = _a2d_kit(monkeypatch)
+    out, err = run(carryover_key=_A2D_KEY)
+    assert err is False and out["ok"] is True, out
+    folder = f"carryover/{_A2D_KEY}"
+    assert rec["stored"] == {f"{folder}/{n}": b for n, b in want.items()}, "묶음 넷이 같은 폴더에 바이트 그대로"
+    assert rec["posts"] == 1, "업로드는 한 번에(DynaForge 분당 한도)"
+    assert [m for m, _p, _h in rec["df"]] == ["GET", "POST"], "목록을 먼저 보고 올린다"
+    assert out["uploaded"] == 4 and out["skipped"] == 0 and out["plan"] == f"{folder}/plan.json" and out["folder"] == folder
+    assert out["bytes"] == sum(map(len, want.values())) and {f["name"] for f in out["files"]} == set(rec["stored"])
+    assert all(len(f["sha256"]) == 12 and f.get("file_id") for f in out["files"]), "지문은 앞 12자 · DynaForge 파일 id"
+    assert "heaxkooremapper_mcp_run_operation(session_id='S1', operation='apply_carryover_plan'" in out["next"] and f"plan: '{folder}/plan.json'" in out["next"]
+    assert all(a["full"] is True and a["content"] == "base64" for _n, a in rec["sf"]), "full 이 없으면 StepForge 가 본문을 접는다"
+    kinds = [a["kind"] for _n, a in rec["sf"] if a["offset"] == 0]
+    assert kinds == ["carryover_plan", "carryover_field", "carryover_fragment", "carryover_section"], "계획을 먼저 받고 files 표대로"
+    assert rec["mints"] == [("kooremapper_mcp", "a@x.com")], "그 사람 명의로 — 서비스 자격으로 내려가지 않는다"
+    hdrs = rec["df"][-1][2]
+    assert hdrs["authorization"] == "Bearer tok-1" and hdrs["x-forwarded-user"] == "a@x.com"
+    assert "data_base64" not in json.dumps(out) and len(json.dumps(out, ensure_ascii=False)) < 1500, "바이트는 답에 없다 · 요약 크기(계약 §11)"
+
+
+def test_HB_RL1a_같은_자리_같은_바이트면_건너뛰고_다시_불러도_같다(monkeypatch):
+    run, rec, want = _a2d_kit(monkeypatch)
+    first, _ = run(carryover_key=_A2D_KEY)
+    again, err = run(carryover_key=_A2D_KEY)
+    assert err is False and again["uploaded"] == 0 and again["skipped"] == 4 and rec["posts"] == 1, again
+    assert all(f["skipped"] for f in again["files"]) and len(rec["stored"]) == 4, "두 번째는 올리지 않는다(_1 사본이 생기지 않는다)"
+
+
+def test_HB_RL1a_같은_자리에_다른_바이트가_있으면_하나도_올리지_않는다(monkeypatch):
+    run, rec, _want = _a2d_kit(monkeypatch, existing={f"carryover/{_A2D_KEY}/plan.json": b"{}"})
+    out, err = run(carryover_key=_A2D_KEY)
+    assert err is True and out["conflicts"] == [f"carryover/{_A2D_KEY}/plan.json"] and rec["posts"] == 0, out
+    assert "_1" in out["detail"], "왜 거절하는지(이름이 바뀌어 계획이 깨진다)를 말한다"
+
+
+def test_HB_RL1a_계획에_적힌_지문과_다르면_DynaForge_에_닿지도_않는다(monkeypatch):
+    bad = {"field_2.bin": {"sha256": "0" * 64, "bytes": 2304}}
+    run, rec, _want = _a2d_kit(monkeypatch, plan_files=bad)
+    out, err = run(carryover_key=_A2D_KEY)
+    assert err is True and "sha256 이 계획에 적힌 것과 다르다" in out["error"] and rec["df"] == [] and rec["mints"] == [], out
+
+
+def test_HB_RL1a_모르는_동반_파일_이름은_거절한다(monkeypatch):
+    run, rec, _want = _a2d_kit(monkeypatch, plan_files={"weights_2.bin": {"sha256": "a" * 64, "bytes": 1}})
+    out, err = run(carryover_key=_A2D_KEY)
+    assert err is True and "동반 파일 이름을 모른다" in out["error"] and rec["df"] == [], out
+    run, rec, _want = _a2d_kit(monkeypatch, plan_files={"field_2.k": {"sha256": "a" * 64, "bytes": 1}})
+    out, err = run(carryover_key=_A2D_KEY)
+    assert err is True and "동반 파일 이름을 모른다" in out["error"], "꼴과 확장자가 맞아야 한다(field 는 .bin)"
+
+
+def test_HB_RL1a_items_로_다른_산출물을_이름을_바꿔_폴더에_옮긴다(monkeypatch):
+    run, rec, _want = _a2d_kit(monkeypatch)
+    out, err = run(items=[{"kind": "kfile", "filename": "deck_v2.k"}], folder="decks")
+    assert err is False and list(rec["stored"]) == ["decks/deck_v2.k"] and out["uploaded"] == 1 and "plan" not in out, out
+    assert "decks" in out["next"] and "apply_carryover_plan" not in out["next"]
+    out, err = run(items=[{"kind": "kfile"}])
+    assert err is False and "assembled.k" in rec["stored"], "이름을 비우면 StepForge 파일 이름 · 폴더를 비우면 세션 맨 위"
+
+
+@pytest.mark.parametrize("args, why", [
+    ({"carryover_key": _A2D_KEY, "items": [{"kind": "kfile"}]}, "하나만"),
+    ({}, "하나만"),
+    ({"carryover_key": "../x"}, "꼴이 아니다"),
+    ({"carryover_key": _A2D_KEY, "folder": "a/../b"}, "folder 꼴"),
+    ({"carryover_key": _A2D_KEY, "folder": ".hidden"}, "folder 꼴"),
+    ({"items": [{"kind": "kfile", "filename": "a/b.k"}]}, "파일 이름 꼴"),
+    ({"items": [{"ref": "x"}]}, "kind 가 필요"),
+    ({"items": [{"kind": "kfile"}] * 65}, "최대"),
+])
+def test_HB_RL1a_입력이_틀리면_아무것도_받지_않는다(monkeypatch, args, why):
+    run, rec, _want = _a2d_kit(monkeypatch)
+    out, err = run(**args)
+    assert err is True and why in out["error"] and rec["sf"] == [] and rec["df"] == [], out
+
+
+def test_HB_RL1a_사람_신원만_받는다(monkeypatch):
+    run, rec, _want = _a2d_kit(monkeypatch, service={"job": "auto"})
+    out, err = run(carryover_key=_A2D_KEY)
+    assert err is True and "서비스 PAT" in out["error"] and rec["sf"] == [], out
+    run, rec, _want = _a2d_kit(monkeypatch, user="")
+    out, err = run(carryover_key=_A2D_KEY)
+    assert err is True and "신원이 없다" in out["error"], out
+    run, rec, _want = _a2d_kit(monkeypatch, allowed=lambda k: k != "dyna-forge")
+    out, err = run(carryover_key=_A2D_KEY)
+    assert err is True and out["error"] == "forbidden: dyna-forge" and rec["sf"] == [], "DynaForge 를 못 쓰는 사람은 받기 전에 막는다"
+    run, rec, _want = _a2d_kit(monkeypatch, allowed=lambda k: k != "heax-step_forge")
+    out, err = run(carryover_key=_A2D_KEY)
+    assert err is True and out["error"] == "forbidden: heax-step_forge", "StepForge 를 못 쓰는 사람은 그 산출물도 못 옮긴다"
+
+
+def test_HB_RL1a_DynaForge_가_이름을_바꿔_넣으면_실패로_본다(monkeypatch):
+    def df(request, rec):                       # 목록에 안 보이는 사이 다른 쪽이 같은 이름을 올렸다(경합)
+        if request.method == "GET":
+            return httpx.Response(200, json={"success": True, "data": []})
+        if request.method == "POST":
+            rec["stored"][f"carryover/{_A2D_KEY}/plan.json"] = b"other"
+        return None
+    run, rec, _want = _a2d_kit(monkeypatch, df=df)
+    out, err = run(carryover_key=_A2D_KEY)
+    assert err is True and "이름이 바뀌었을 수 있다" in out["error"], out
+
+
+def test_HB_RL1a_401_이면_토큰을_새로_받아_한_번만_다시(monkeypatch):
+    seen = []
+
+    def df(request, rec):
+        if request.method == "GET" and not seen:
+            seen.append(1)
+            return httpx.Response(401, json={"detail": "expired"})
+        return None
+    run, rec, _want = _a2d_kit(monkeypatch, df=df)
+    out, err = run(carryover_key=_A2D_KEY)
+    assert err is False and rec["mints"][1][2:] == ("re", "tok-1"), out
+    assert rec["df"][-1][2]["authorization"] == "Bearer tok-2", "POST 는 새 토큰으로"
+
+
+def test_HB_RL1a_DynaForge_가_받지_않으면_까닭을_옮긴다(monkeypatch):
+    def df(request, rec):
+        if request.method == "POST":
+            return httpx.Response(413, json={"success": False, "message": "field_2.bin: 파일이 너무 큽니다 (최대 1MB)"})
+        return None
+    run, rec, _want = _a2d_kit(monkeypatch, df=df)
+    out, err = run(carryover_key=_A2D_KEY)
+    assert err is True and out["status"] == 413 and "너무 큽니다" in out["detail"], out
+
+
+def test_HB_RL1a_도구는_DynaForge_REST_가_있을_때만_보이고_쓰기로_다뤄진다(monkeypatch):
+    monkeypatch.setitem(gw.REST, "dyna-forge", {"base": "http://df.test", "per_user": "kooremapper_mcp"})
+    t = next(x for x in gw._local_tools() if x.name == "artifact_to_dynaforge_session")
+    assert t.annotations.read_only_hint is False and t.annotations.idempotent_hint is True and t.name not in gw._LOCAL_READ
+    assert gw._routine_read(t, "_gateway", t.name) is False, "엔진 좌석 자유 조회 · 루틴 울타리에 걸리지 않는다"
+    monkeypatch.delitem(gw.REST, "dyna-forge")
+    assert "artifact_to_dynaforge_session" not in {x.name for x in gw._local_tools()}
+
+
+def test_HB_RL3_목적_표에_개정_이월_적용_사슬이_있다():
+    d = json.loads((gw.Path(gw.__file__).parent / "tool_purposes.json").read_text(encoding="utf-8"))
+    p = d["purposes"]["cad-revision-carryover"]
+    steps = [(s["backend"], s["tool"]) for s in p["steps"]]
+    assert steps.index(("heax-step_forge", "carryover_report")) < steps.index(("_gateway", "artifact_to_dynaforge_session")) \
+        < steps.index(("heax-kooremapper_mcp", "run_operation")), "계획을 보고 → 옮기고 → 적용"
+    assert ["_gateway", "artifact_to_dynaforge_session"] in p["confirm_writes"] and ["heax-kooremapper_mcp", "run_operation"] in p["confirm_writes"]
+    assert not any(t == "개정" for t in p["triggers"]), "낱말 하나로는 개정 비교를 가로채지 않는다"

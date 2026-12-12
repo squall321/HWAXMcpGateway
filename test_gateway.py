@@ -21041,7 +21041,9 @@ def test_HB_RL1a_이월_묶음을_세션_한_폴더로_옮기고_sha256_을_맞�
     run, rec, want = _a2d_kit(monkeypatch)
     out, err = run(carryover_key=_A2D_KEY)
     assert err is False and out["ok"] is True, out
-    folder = f"carryover/{_A2D_KEY}"
+    plan_key = hashlib.sha256(want["plan.json"]).hexdigest()[:12]
+    folder = f"carryover/{plan_key}"
+    assert out["plan_key"] == plan_key, "폴더 이름은 plan.json sha256 앞 12 — DynaForge 파생 연산과 같은 자리(계약 §1 plan_key)"
     assert rec["stored"] == {f"{folder}/{n}": b for n, b in want.items()}, "묶음 넷이 같은 폴더에 바이트 그대로"
     assert rec["posts"] == 1, "업로드는 한 번에(DynaForge 분당 한도)"
     assert [m for m, _p, _h in rec["df"]] == ["GET", "POST"], "목록을 먼저 보고 올린다"
@@ -21067,9 +21069,9 @@ def test_HB_RL1a_같은_자리_같은_바이트면_건너뛰고_다시_불러도
 
 
 def test_HB_RL1a_같은_자리에_다른_바이트가_있으면_하나도_올리지_않는다(monkeypatch):
-    run, rec, _want = _a2d_kit(monkeypatch, existing={f"carryover/{_A2D_KEY}/plan.json": b"{}"})
-    out, err = run(carryover_key=_A2D_KEY)
-    assert err is True and out["conflicts"] == [f"carryover/{_A2D_KEY}/plan.json"] and rec["posts"] == 0, out
+    run, rec, _want = _a2d_kit(monkeypatch, existing={"carryover/mine/plan.json": b"{}"})
+    out, err = run(carryover_key=_A2D_KEY, folder="carryover/mine")
+    assert err is True and out["conflicts"] == ["carryover/mine/plan.json"] and rec["posts"] == 0, out
     assert "_1" in out["detail"], "왜 거절하는지(이름이 바뀌어 계획이 깨진다)를 말한다"
 
 
@@ -21097,6 +21099,17 @@ def test_HB_RL1a_items_로_다른_산출물을_이름을_바꿔_폴더에_옮긴
     out, err = run(items=[{"kind": "kfile"}])
     assert err is False and "assembled.k" in rec["stored"], "이름을 비우면 StepForge 파일 이름 · 폴더를 비우면 세션 맨 위"
 
+
+
+def test_HB_RL1a_StepForge_가_같은_열쇠로_계획을_다시_지으면_새_폴더로_간다(monkeypatch):
+    """같은 열쇠의 계획이 바뀌면(StepForge 가 코드 판이 바뀌어 다시 지음) 열쇠 폴더였다면 겹쳐 거절됐다 — plan.json 지문 폴더라 새 자리에 선다."""
+    run, rec, want = _a2d_kit(monkeypatch)
+    first, _ = run(carryover_key=_A2D_KEY)
+    run2, rec2, want2 = _a2d_kit(monkeypatch, existing=rec["stored"], plan_files={"field_2.bin": {
+        "sha256": hashlib.sha256(bytes(range(256)) * 9).hexdigest(), "bytes": 2304}})
+    again, err = run2(carryover_key=_A2D_KEY)
+    assert err is False and again["plan_key"] != first["plan_key"] and again["uploaded"] == 2, again
+    assert again["folder"] != first["folder"] and all(n in rec2["stored"] for n in rec["stored"]), "앞 묶음은 그대로 · 새 묶음은 새 폴더"
 
 @pytest.mark.parametrize("args, why", [
     ({"carryover_key": _A2D_KEY, "items": [{"kind": "kfile"}]}, "하나만"),
@@ -21134,10 +21147,10 @@ def test_HB_RL1a_DynaForge_가_이름을_바꿔_넣으면_실패로_본다(monke
         if request.method == "GET":
             return httpx.Response(200, json={"success": True, "data": []})
         if request.method == "POST":
-            rec["stored"][f"carryover/{_A2D_KEY}/plan.json"] = b"other"
+            rec["stored"]["carryover/race/plan.json"] = b"other"
         return None
     run, rec, _want = _a2d_kit(monkeypatch, df=df)
-    out, err = run(carryover_key=_A2D_KEY)
+    out, err = run(carryover_key=_A2D_KEY, folder="carryover/race")
     assert err is True and "이름이 바뀌었을 수 있다" in out["error"], out
 
 

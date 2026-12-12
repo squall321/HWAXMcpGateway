@@ -8229,7 +8229,9 @@ async def _artifact_to_ste(a: dict) -> types.CallToolResult:
 # 부르는 사람 명의로 StepForge download_artifact 조각(offset · content=base64 · full)을 받고, 그 사람의 DynaForge 자격(rest.dyna-forge 의 per_user)으로
 # 세션 업로드 POST /api/v1/sessions/{id}/files 에 한 번에 넣는다(DynaForge 업로드는 분당 횟수 한도가 있어 파일마다 부르지 않는다).
 #  · 이월 묶음은 plan.json 의 files 표(이름 → sha256 · 바이트)대로 전부다. 하나라도 못 받거나 지문이 다르면 아무것도 올리지 않는다(세션에 반쪽 묶음을
-#    남기지 않는다). 동반 파일은 plan.json 과 같은 폴더여야 한다(DynaForge apply_carryover_plan) — 기본 폴더 carryover/<열쇠>.
+#    남기지 않는다). 동반 파일은 plan.json 과 같은 폴더여야 한다(DynaForge apply_carryover_plan) — 기본 폴더 carryover/<plan.json sha256 앞 12>
+#    (DynaForge 파생 연산 DF-RL1 이 새 세션에 두는 자리와 같은 이름 — 같은 계획이면 같은 폴더 · 같은 열쇠로 계획을 다시 지으면 새 폴더 — 계약 §1 plan_key).
+#  · 이월 산출물은 잡을 건 과제(옛 CAD — 잡의 과제가 옛 CAD 다 · other_project_id 가 새 CAD)의 export/carryover/<열쇠>/ 에 있다.
 #  · DynaForge 는 같은 자리에 같은 이름이 있으면 <이름>_1 로 바꿔 넣는다 — 그러면 계획이 가리키는 이름이 깨진다. 그래서 먼저 세션 목록을 보고, 같은
 #    자리 · 같은 sha256 이면 건너뛰고(다시 불러도 같다) 다른 바이트면 하나도 올리지 않고 거절한다.
 #  · 받은 조각은 임시 파일에 쓴다(우리 덱은 수백 MB 일 수 있다 — DynaForge 상한 max_upload_mb).
@@ -8248,7 +8250,7 @@ ARTIFACT_TO_DF_TOOL = types.Tool(
     description=(
         "StepForge 산출물을 DynaForge 세션 파일로 서버끼리 옮긴다 — 파일 바이트가 모델을 지나지 않는다(download_artifact 의 1 MB 상한을 건넌다). "
         "이월 묶음은 carryover_key 하나로 계획 plan.json 과 동반 파일(변위장 field_<PID>.bin · 조각 fragment_<PID>.k · 새 섹션 section_<PID>.k)을 "
-        "전부 세션의 한 폴더(기본 carryover/<열쇠>)에 옮긴다 — 그 뒤 DynaForge run_operation 의 apply_carryover_plan 에 plan 으로 그 경로를 준다. "
+        "전부 세션의 한 폴더(기본 carryover/<plan.json sha256 앞 12>)에 옮긴다 — 그 뒤 DynaForge run_operation 의 apply_carryover_plan 에 plan 으로 그 경로를 준다. "
         "그 밖의 산출물(우리 덱 kfile · 조각 등)은 items 로 {kind, ref, filename} 을 준다(StepForge list_artifacts 의 값 그대로). 부르는 사람 명의로 "
         "받고 그 사람의 세션에만 올린다(세션 주인만). 같은 자리에 같은 바이트가 이미 있으면 건너뛰고(다시 불러도 같다), 다른 바이트가 있으면 하나도 "
         f"올리지 않는다. 답 — 올린 · 건너뛴 파일(앞 {DF_XFER_SHOW}개)과 다음 호출. ste 해석 웹으로 옮길 때는 artifact_to_ste_upload."
@@ -8256,7 +8258,8 @@ ARTIFACT_TO_DF_TOOL = types.Tool(
     inputSchema={
         "type": "object",
         "properties": {
-            "project_id": {"type": "string", "description": "StepForge 과제 id — 이월이면 새 CAD 과제(carryover 잡을 건 과제), 그 밖이면 산출물의 과제"},
+            "project_id": {"type": "string", "description": "StepForge 과제 id — 이월이면 carryover 잡을 건 과제(잡의 과제가 옛 CAD 다 · 산출물이 그 과제 밑에 있다), "
+                                                            "그 밖이면 산출물의 과제"},
             "session_id": {"type": "string", "description": "DynaForge 세션 id(list_sessions · get_session 의 id) — 부르는 사람의 세션만"},
             "carryover_key": {"type": "string", "description": "이월 계획 열쇠(carryover_report 의 계획 열쇠 — 영숫자). 주면 그 묶음 전부를 옮긴다. items 와 함께 주지 않는다"},
             "items": {
@@ -8269,7 +8272,7 @@ ARTIFACT_TO_DF_TOOL = types.Tool(
                 }, "required": ["kind"]},
             },
             "folder": {"type": "string", "description": "세션 안 폴더(영숫자로 시작하는 마디 1 ~ 4개를 / 로 — 예 carryover/abc123). "
-                                                        "비우면 이월은 carryover/<열쇠>, items 는 세션 맨 위"},
+                                                        "비우면 이월은 carryover/<plan.json sha256 앞 12>, items 는 세션 맨 위"},
         },
         "required": ["project_id", "session_id"],
     },
@@ -8372,8 +8375,6 @@ async def _artifact_to_dynaforge(a: dict) -> types.CallToolResult:
         return done(False, error=f"carryover_key 꼴이 아니다({key[:40]!r})", detail="carryover_report 의 계획 열쇠(영숫자) 그대로 준다")
     if folder and not _df_folder_ok(folder):
         return done(False, error=f"folder 꼴이 아니다({folder[:60]!r})", detail="영숫자로 시작하는 마디 1 ~ 4개를 / 로 나눈다(.. 불가)")
-    if key and not folder:
-        folder = f"carryover/{key}"
     items: list[dict] = []
     if raw_items:
         if not isinstance(raw_items, list) or len(raw_items) > DF_XFER_MAX_ITEMS:
@@ -8399,6 +8400,7 @@ async def _artifact_to_dynaforge(a: dict) -> types.CallToolResult:
     app_id = str(conf["per_user"])
 
     tmps: list = []
+    plan_key = None
     try:
         # ① 받기 — 전부 받아 지문을 맞춘 뒤에야 올린다(반쪽 묶음을 세션에 남기지 않는다)
         staged: list[dict] = []
@@ -8415,6 +8417,8 @@ async def _artifact_to_dynaforge(a: dict) -> types.CallToolResult:
                 if not isinstance(plan, dict) or plan.get("format") != "stepforge-carryover-plan" or not isinstance(plan.get("files"), dict):
                     return done(False, error="이월 계획 꼴이 아니다", detail="format stepforge-carryover-plan 과 files 표가 있어야 한다")
                 staged.append({"name": "plan.json", "file": pf, "bytes": meta["bytes"], "sha256": meta["sha256"]})
+                plan_key = meta["sha256"][:12]          # 계약 §1 plan_key — DynaForge 파생 연산과 같은 자리 이름(DF-RL1)
+                folder = folder or f"carryover/{plan_key}"
                 for fname, info in plan["files"].items():
                     fname = str(fname)
                     if fname == "plan.json":
@@ -8529,7 +8533,8 @@ async def _artifact_to_dynaforge(a: dict) -> types.CallToolResult:
     else:
         nxt = f"DynaForge 세션 {session_id} 의 {folder or '맨 위'} 에 있다 — {run_op} 의 args 에 그 파일 이름(폴더 포함)을 준다"
     return done(True, session_id=session_id, folder=folder or None, uploaded=len(uploaded), skipped=len(skipped), bytes=total,
-                files=listed[:DF_XFER_SHOW], truncated=len(listed) > DF_XFER_SHOW, **({"plan": f"{folder}/plan.json"} if key else {}), next=nxt)
+                files=listed[:DF_XFER_SHOW], truncated=len(listed) > DF_XFER_SHOW,
+                **({"plan": f"{folder}/plan.json", "plan_key": plan_key} if key else {}), next=nxt)
 
 
 # ── 층 재료의 가스 투과 물성(HWAXPortal docs/ste-stepforge-1117 PT-R1) ───────────────────────────────────────────────────────────────

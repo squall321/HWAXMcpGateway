@@ -21195,3 +21195,9 @@ def test_HB_RL3_목적_표에_개정_이월_적용_사슬이_있다():
         < steps.index(("heax-kooremapper_mcp", "run_operation")), "계획을 보고 → 옮기고 → 적용"
     assert ["_gateway", "artifact_to_dynaforge_session"] in p["confirm_writes"] and ["heax-kooremapper_mcp", "run_operation"] in p["confirm_writes"]
     assert not any(t == "개정" for t in p["triggers"]), "낱말 하나로는 개정 비교를 가로채지 않는다"
+    e = d["purposes"]["cad-design-edit"]
+    es = [(s["backend"], s["tool"]) for s in e["steps"]]
+    assert es[0] == ("heax-step_forge", "describe_part") and es.index(("heax-step_forge", "shape_op")) < es.index(("heax-step_forge", "run_job")) \
+        < es.index(("_gateway", "artifact_to_dynaforge_session")), "주소를 보고 → 설계안 편집 → 이월 → 옮기기(StepForge 안내 사슬 차례)"
+    assert ["heax-step_forge", "shape_op"] in e["confirm_writes"] and all(len(t.split()) >= 2 for t in e["triggers"] if t not in ("설계안 편집",)), \
+        "편집은 확인 뒤 · 낱말은 두 마디 이상(필렛 · 구멍 한 낱말로 다른 목적을 가로채지 않는다)"

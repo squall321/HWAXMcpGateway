@@ -21323,7 +21323,8 @@ def test_HB_RL1b_덱과_인클루드_닫힘을_깊이_먼저로_그_사람_명�
     h = rec["sf"][0][2]
     assert h["x-heax-sso-assertion"] == "asr-e-a@x.com" and h["authorization"] == "Bearer HUB" and h["x-forwarded-user"] == "a@x.com", "사람 명의 단언 + 허브 문 자격"
     assert out["includes"] == ["parts/a.k", "parts/b.k", "mat.k"] and out["includes_count"] == 3 and out["bytes"] == sum(len(c) for c in files.values())
-    assert f"deck: '{out['deck_id']}'" in out["next"] and "kind='carryover'" in out["next"]
+    assert f"deck_id='{out['deck_id']}'" in out["next"] and "carryover_state(" in out["next"] and "다음 판이 대체하면" in out["next"], out["next"]
+    assert "carryover_jobs" not in out, "StepForge 가 건 잡이 없으면 칸을 만들지 않는다"
     assert len(json.dumps(out, ensure_ascii=False)) < 1500 and "data_base64" not in json.dumps(out)
 
 
@@ -21433,16 +21434,48 @@ def test_HB_RL1b_깊이_위끝을_넘으면_불완전(monkeypatch):
     assert err is True and "2 단을 넘는다" in out["error"] and out["depth_cut"] == ["d2.k → d3.k"] and rec["sf"] == [], out
 
 
-@pytest.mark.parametrize("main, odd", [
-    (b"*KEYWORD\n*NODE\n1,0,0,0\n  *INCLUDE\nb.k\n*END\n", ["model.k: 들여 쓴 *INCLUDE"]),           # StepForge 는 b.k 를 따라간다
-    (b"*INCLUDE\na.k\n*NODE\n\t*end\n*INCLUDE\nb.k\n", ["model.k: 들여 쓴 *END"]),                 # StepForge 는 여기서 파일을 끝낸다
-    (b"*INCLUDE\na.k\n  *NODE\n*END\n", ["model.k: 이름 자리의 `*` 줄 *NODE"]),                    # DynaForge 는 이름 · StepForge 는 끝으로
+@pytest.mark.parametrize("main, want", [
+    (b"*KEYWORD\n*NODE\n1,0,0,0\n  *INCLUDE\nb.k\n*END\n", []),                     # *NODE 블록의 자료 — b.k 를 따라가지 않는다
+    (b"*INCLUDE\na.k\n*NODE\n\t*end\n*INCLUDE\nb.k\n", ["a.k", "b.k"]),              # 들여 쓴 *end 는 파일을 끝내지 않는다
 ])
-def test_HB_RL1b_들여_쓴_키워드_꼴은_두_앱의_읽기가_갈려_넣지_않는다(monkeypatch, main, odd):
-    # LS-DYNA · DynaForge(deckscan 1열 규칙) 는 들여 쓴 `*` 줄을 자료로, StepForge(12-12 main) 는 키워드로 읽는다 — 어느 쪽으로 옮겨도 한쪽이 거절하거나 갈린다
+def test_HB_RL1b_들여_쓴_별표_줄은_두_앱처럼_자료다(monkeypatch, main, want):
+    # LS-DYNA · DynaForge(deckscan 1열 규칙) · StepForge D-720(main 42a72dc1 — 12-14 착지)이 같다 — 12-12 에는 StepForge 가 키워드로 읽어 허브가 거절했다
     run, rec, _f = _d2s_kit(monkeypatch, files={"model.k": main, "a.k": b"a", "b.k": b"b"})
     out, err = run()
-    assert err is True and "들여 쓴 키워드 꼴" in out["error"] and out["odd"] == odd and rec["sf"] == [], out
+    assert err is False and out["includes"] == want and len(rec["posted"]) == 1, out
+    assert "odd" not in out
+
+
+def test_HB_RL1b_이름_자리의_들여_쓴_별표_줄은_이름이라_세션에_없으면_넣지_않는다(monkeypatch):
+    run, rec, _f = _d2s_kit(monkeypatch, files={"model.k": b"*INCLUDE\na.k\n  *NODE\n*END\n", "a.k": b"a"})
+    out, err = run()
+    assert err is True and out["missing"] == ["*NODE"] and rec["sf"] == [], "두 앱 다 `*NODE` 라는 이름의 파일을 찾는다(namesFrom — 들여 쓴 `*` 줄은 이름 줄)"
+
+
+def test_HB_RL1b_키워드_낱말은_빈칸_탭_CR_LF_에서만_끊는다(monkeypatch):
+    # `*INCLUDE\x0b…` 는 두 앱이 모르는 인클루드 카드(따라가지 않는다 — 불완전)로 본다. bytes.split() 은 \x0b · \x0c 에서도 끊어 맨 *INCLUDE 로 따라갔다
+    run, rec, _f = _d2s_kit(monkeypatch, files={"model.k": b"*INCLUDE\x0bx\na.k\n*END\n", "a.k": b"a"})
+    out, err = run()
+    assert err is True and out["variants"] == ["model.k: *INCLUDE\x0bX"] and rec["sf"] == [], out
+    run, rec, _f = _d2s_kit(monkeypatch, files={"model.k": b"*INCLUDE\tignored.k\na.k\n*END\n", "a.k": b"a"})
+    out, err = run()
+    assert err is False and out["includes"] == ["a.k"], "탭은 낱말을 끊는다 — 키워드 줄 뒤쪽 글은 이름이 아니다(이름은 다음 줄부터)"
+
+
+def test_HB_RL1b_StepForge_가_건_이월_잡을_답에_싣고_상태_도구를_가리킨다(monkeypatch):
+    def sf(request):
+        if request.method == "POST" and request.url.path.endswith("/decks"):
+            return httpx.Response(201, json={"deck_id": "d-abc123def456", "sha256": "f" * 64, "reused": False, "includes": [],
+                                             "carryover_jobs": [{"state": "queued", "job_id": "J7", "plan_key": None, "trigger": "deck_registered",
+                                                                 "why": "새 개정 P2 가 이 과제를 대체한다 " + "가" * 400},
+                                                                {"state": "blocked", "trigger": "deck_registered", "why": "not_parsed"}]})
+        return None
+    run, rec, _f = _d2s_kit(monkeypatch, files={"model.k": b"*KEYWORD\n*END\n"}, sf=sf)
+    out, err = run()
+    assert err is False and out["carryover_jobs"][0] == {"state": "queued", "job_id": "J7", "trigger": "deck_registered",
+                                                          "why": ("새 개정 P2 가 이 과제를 대체한다 " + "가" * 400)[:200]}, out
+    assert out["carryover_jobs"][1] == {"state": "blocked", "trigger": "deck_registered", "why": "not_parsed"}, "null 칸은 싣지 않는다"
+    assert "이월 잡을 걸었다" in out["next"] and "deck_id='d-abc123def456'" in out["next"], out["next"]
 
 
 def test_HB_RL1b_BOM_UTF8_아닌_이름_역슬래시_세션_뿌리(monkeypatch):
@@ -21463,13 +21496,16 @@ def test_HB_RL1b_인클루드_훑기는_두_앱_규칙대로_1열_키워드만()
             b"*INCLUDE_PATH\r\n/lib\r\n*INCLUDEX\r\nno.k\r\n*INCLUDE\r\n$ c\r\n  sub/a.k  \r\nb.k\r\n*INCLUDE\r\n*INCLUDE\r\n*1.k\r\n*END\r\n*INCLUDE\r\ngone.k\r\n")
     with gw.tempfile.TemporaryFile() as f:
         f.write(body)
-        events, odd = gw._deck_include_scan(f)
+        events = gw._deck_include_scan(f)
         assert f.tell() == 0, "넣기 위해 처음으로 되감는다"
-    assert events == [("path", "/lib"), ("variant", "*INCLUDEX"), ("inc", "sub/a.k"), ("inc", "b.k"), ("inc", "*1.k")], events
-    assert odd == ["들여 쓴 *INCLUDE", "이름 자리의 `*` 줄 *1.k"], \
-        "들여 쓴 *include 는 키워드가 아니다(1열 규칙) · `**` · `*1` 처럼 `*` 뒤가 글자가 아닌 1열 줄도 키워드가 아니다(이름 자리면 두 앱이 갈린다) · 빈 카드는 이름 없음"
+    assert events == [("path", "/lib"), ("variant", "*INCLUDEX"), ("inc", "sub/a.k"), ("inc", "b.k"), ("inc", "*1.k")], \
+        "들여 쓴 *include 는 자료다(1열 규칙) · `**` · `*1` 처럼 `*` 뒤가 글자가 아닌 1열 줄도 키워드가 아니다(이름 자리면 이름) · 빈 카드는 이름 없음"
     with gw.tempfile.TemporaryFile() as f:
-        assert gw._deck_include_scan(f) == ([], []), "빈 파일"
+        f.write(b"*INCLUDE\x0cfoo\na.k\n*INCLUDE\tb.k\nc.k\n*INCLUDE \x0b\nd.k\n*END\n")
+        assert gw._deck_include_scan(f) == [("variant", "*INCLUDE\x0cFOO"), ("inc", "c.k"), ("inc", "d.k")], \
+            "낱말은 빈칸 · 탭 · CR · LF 에서만 끊는다(\\x0c 는 낱말 안) · 키워드 줄 뒤쪽 글은 이름이 아니다"
+    with gw.tempfile.TemporaryFile() as f:
+        assert gw._deck_include_scan(f) == [], "빈 파일"
 
 
 def test_HB_RL1b_크기_상한을_넘으면_받기_전에_413(monkeypatch):

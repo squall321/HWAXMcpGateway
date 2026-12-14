@@ -8552,21 +8552,23 @@ async def _artifact_to_dynaforge(a: dict) -> types.CallToolResult:
 #    찾기는 주 덱 폴더 먼저(중첩된 인클루드도 끌어온 파일의 폴더가 아니라 주 덱 폴더) · 못 찾고 이름에 경로가 없으면 *INCLUDE_PATH(· _RELATIVE) 폴더를 읽은
 #    차례로 · 깊이 먼저 · 같은 파일을 다시 끌어오면(순환 · 두 번 · 주 덱 자신) 불완전 · 깊이 16 위끝 · 맨 *INCLUDE 와 *INCLUDE_PATH 밖의 인클루드 카드
 #    (_TRANSFORM · _BINARY · _STAMPED …)는 따라가지 않아 불완전. 불완전하면 하나도 넣지 않는다(StepForge 는 받은 파일 집합이 제 닫힘과 같을 때만 받고,
-#    DynaForge 적용 op 은 계획의 includes 와 제 닫힘이 다르면 거절한다). 들여 쓴 *INCLUDE · *END 와 이름 자리의 들여 쓴 `*` 줄도 거절한다 — LS-DYNA ·
-#    DynaForge 는 자료로 읽고 StepForge(12-12 main)는 키워드로 읽어 두 앱의 닫힘이 갈린다(StepForge 에 알림 — 맞추면 걷는다).
+#    DynaForge 적용 op 은 계획의 includes 와 제 닫힘이 다르면 거절한다). 들여 쓴 `*` 줄은 두 앱처럼 자료다(이름 카드 자리면 이름) — 12-12 에는 StepForge 가
+#    키워드로 읽어 그런 덱을 거절했고, StepForge D-720(main 42a72dc1 · 12-14)이 1열 규칙을 맞춰 거절을 걷었다. 키워드 낱말은 빈칸 · 탭 · CR · LF 에서만
+#    끊는다(DynaForge deckscan::keywordToken · StepForge _kw_token — `\x0b` · `\x0c` 는 낱말 안이라 `*INCLUDE\x0b…` 는 따라가지 않는 카드다).
 #    받은 바이트를 **끝까지** 훑는다 — DynaForge 의 meta.includes 는 앞 8,000,000 바이트만 본 값(truncated_scan · Python kfile_inspect)이라 쓰지 않는다.
 #    경로는 주 덱 폴더 기준 상대 경로(정규화)로 넘긴다. 절대 경로 · 주 덱 폴더 밖(`..`)은 거절한다 — StepForge 는 받은 덱을 주 덱 폴더를 뿌리로 다시
 #    걸어 그 밖을 거절한다.
 #  · 크기는 받기 전(DynaForge 가 적은 크기)과 받는 중(실제 바이트) 둘 다 본다(파일마다 512 MB · 합 2 GB — 계약 §5 단계 4). 받은 바이트는 DynaForge 가
 #    적은 sha256 과 맞댄다.
-#  · 서비스 신원은 받지 않는다(지금은 사람만 — 자동 사슬은 HB-RL2 가 서비스 단언 길로 짓는다).
+#  · 서비스 신원은 받지 않는다 — StepForge 는 서비스 단언(클레임 s · system:auto-pipeline)으로는 **처음 등록을 받지 않고** 등록과 같은 바이트의 되살림만
+#    받는다(D-720). 그래서 개정 따라가기(HB-RL2 W1)의 실제 등록은 사람이 한 번 누르는 길이다(HWAXPortal docs/cad-revision-loop RL-D23).
 SF_REST_SITE = "step-forge"
 SF_DECK_PATH = "/api/projects/{project_id}/decks"
 SF_DECK_FIELDS = {"main": "main", "includes": "includes", "include_paths": "include_paths", "source_kind": "source_kind", "session_id": "session_id"}
 SF_DECK_FILE_MAX = 512 * 1024 * 1024
 SF_DECK_TOTAL_MAX = 2 * 1024 * 1024 * 1024
-SF_DECK_INCLUDES_MAX = 256
-SF_DECK_MAX_DEPTH = 16       # 중첩 깊이 위끝 — DynaForge include_closure::read 의 maxDepth · StepForge INCLUDE_MAX_DEPTH 와 같은 값(두 앱 규약)
+SF_DECK_INCLUDES_MAX = 256   # 허브 몫의 위끝 — 받은 파일을 넣는 요청까지 모두 열어 둔다(파일마다 임시 파일 하나). StepForge 는 10,000 까지 받는다(413 include_limit)
+SF_DECK_MAX_DEPTH = 16      # 중첩 깊이 위끝 — DynaForge include_closure::read 의 maxDepth · StepForge INCLUDE_MAX_DEPTH 와 같은 값(두 앱 규약)
 SF_DECK_NAME_LINES = 3       # 이름 한 장이 ` +` 로 잇는 줄 수 위끝(매뉴얼 *INCLUDE: 78 + 78 + 80 = 236자 — 두 앱과 같다)
 DF_DECK_TO_SF_TOOL = types.Tool(
     name="dynaforge_deck_to_step_forge",
@@ -8575,8 +8577,9 @@ DF_DECK_TO_SF_TOOL = types.Tool(
         "개정을 다음 판이 대체할 때 StepForge 가 이 덱으로 이월(carryover)을 스스로 건다. 부르는 사람 명의로 그 사람이 볼 수 있는 세션에서 받고 그 사람 명의로 "
         "StepForge 에 넣는다. 인클루드는 두 앱과 같은 닫힘 규칙(LS-DYNA *INCLUDE — 이름 여러 장 · *END · *INCLUDE_PATH)으로 덱 바이트를 끝까지 훑어 찾고 "
         "주 덱 폴더 기준 상대 경로로 옮긴다 — 폴더 밖(..) · 절대 경로 · 세션에 없는 인클루드 · 따라가지 않는 인클루드 카드(*INCLUDE_TRANSFORM 등) · 같은 파일 "
-        "다시 끌어오기 · 들여 쓴 키워드 꼴이 있으면 하나도 넣지 않고 거절한다. "
-        "같은 덱을 다시 넣으면 StepForge 가 앞 등록을 돌려준다(reused). 답 — deck_id · reused · 인클루드(앞 20개) · 다음 호출. StepForge 이월 산출물을 "
+        "다시 끌어오기가 있으면 하나도 넣지 않고 거절한다. "
+        "같은 덱을 다시 넣으면 StepForge 가 앞 등록을 돌려준다(reused). 등록하면 StepForge 가 이 개정을 앞 판으로 둔 새 개정에 이월 잡을 스스로 건다. "
+        "답 — deck_id · reused · 인클루드(앞 20개) · StepForge 가 건 이월 잡(carryover_jobs) · 다음 호출. StepForge 이월 산출물을 "
         "DynaForge 로 옮길 때는 artifact_to_dynaforge_session."
     ),
     inputSchema={
@@ -8608,11 +8611,19 @@ def _deck_kwline(mm, ls: int, size: int) -> bool:
     return ls + 1 < size and mm[ls] == 0x2A and (0x41 <= mm[ls + 1] <= 0x5A or 0x61 <= mm[ls + 1] <= 0x7A)
 
 
-def _deck_names(mm, p: int, size: int, odd: list[str]) -> tuple[list[bytes], int]:
+_DECK_TOKEN_END = re.compile(rb"[ \t\r\n]")
+
+
+def _deck_token(line: bytes) -> str:
+    """키워드 줄의 첫 낱말(대문자) — 빈칸 · 탭 · CR · LF 에서만 끊는다(DynaForge deckscan::keywordToken `find_first_of(" \\t\\r\\n")` · StepForge _kw_token).
+    `bytes.split()` 은 `\\x0b` · `\\x0c` 에서도 끊어 `*INCLUDE\\x0b…` 를 맨 *INCLUDE 로 보고 따라갔다 — 두 앱은 모르는 인클루드 카드로 보고 따라가지 않는다."""
+    return _DECK_TOKEN_END.split(line, 1)[0].decode("latin-1").upper()
+
+
+def _deck_names(mm, p: int, size: int) -> tuple[list[bytes], int]:
     """인클루드 카드의 이름 카드 — 키워드 줄 다음 `p` 부터(DynaForge include_closure::namesFrom · StepForge _include_names 와 같은 규칙).
-    다음 키워드 줄이 끝낸다 · 빈 줄 · `$` 주석은 건너뛴다 · ` +` 로 끝나면 다음 줄을 잇는다(SF_DECK_NAME_LINES 줄까지 · 이을 줄이 없으면 ` +` 째 이름).
-    이름 자리에 1열 키워드가 아닌 `*` 줄이 있으면 `odd` 에 적는다(DynaForge 는 이름으로 · StepForge 는 끝으로 읽어 갈린다).
-    돌려주는 것 — (이름들, 다음 키워드 줄 자리 — 없으면 size)."""
+    다음 키워드 줄(1열 `*` + 글자)이 끝낸다 · 빈 줄 · `$` 주석은 건너뛴다 · 들여 쓴 `*` 줄은 이름이다 · ` +` 로 끝나면 다음 줄을 잇는다(SF_DECK_NAME_LINES 줄까지 ·
+    이을 줄이 없으면 ` +` 째 이름). 돌려주는 것 — (이름들, 다음 키워드 줄 자리 — 없으면 size)."""
     lines: list[bytes] = []
     q = p
     while q < size and not _deck_kwline(mm, q, size):
@@ -8627,13 +8638,9 @@ def _deck_names(mm, p: int, size: int, odd: list[str]) -> tuple[list[bytes], int
         if not t or t.startswith(b"$"):
             i += 1
             continue
-        if t.startswith(b"*"):
-            odd.append("이름 자리의 `*` 줄 " + t[:40].decode("latin-1"))
         part, name, k = t, b"", 1
         while k < SF_DECK_NAME_LINES and part.endswith(b" +") and i + 1 < len(lines):
             nxt = lines[i + 1].strip(b" \t\r\n")
-            if nxt.startswith(b"*"):
-                odd.append("이름 이음 자리의 `*` 줄 " + nxt[:40].decode("latin-1"))
             name += part[:-2]
             part = nxt
             i += 1
@@ -8643,19 +8650,18 @@ def _deck_names(mm, p: int, size: int, odd: list[str]) -> tuple[list[bytes], int
     return names, min(q, size)
 
 
-def _deck_include_scan(f) -> tuple[list[tuple[str, str]], list[str]]:
+def _deck_include_scan(f) -> list[tuple[str, str]]:
     """받은 덱 파일 하나를 첫 *END 까지 **바이트로 끝까지** 훑어 인클루드 카드를 읽는 차례대로 낸다. 끝나면 파일을 처음으로 되감는다.
 
     규칙은 DynaForge `include_closure::read` · StepForge `kfile.include_closure` 와 같다(위 머리말) — 사건은 ("inc", 맨 *INCLUDE 의 이름) ·
-    ("path", *INCLUDE_PATH · _RELATIVE 의 폴더) · ("variant", 따라가지 않는 인클루드 키워드) · ("badname", UTF-8 이 아닌 이름). 둘째 값은 두 앱의
-    읽기가 갈리는 줄(들여 쓴 *INCLUDE · *END · 이름 자리의 `*` 줄)이다. 파일 맨 앞 UTF-8 BOM 은 뗀다(두 앱과 같다).
-    1열이 아닌 `*`(주석 · 자료 안)는 그 줄 끝으로 건너뛴다 — 덱 대부분인 수치 줄에는 `*` 가 없어 큰 파일도 memchr 속도로 지나간다.
+    ("path", *INCLUDE_PATH · _RELATIVE 의 폴더) · ("variant", 따라가지 않는 인클루드 키워드) · ("badname", UTF-8 이 아닌 이름).
+    파일 맨 앞 UTF-8 BOM 은 뗀다(두 앱과 같다). 1열이 아닌 `*`(들여 쓴 줄 · 주석 · 자료 안)는 자료라 그 줄 끝으로 건너뛴다 — 덱 대부분인 수치 줄에는
+    `*` 가 없어 큰 파일도 memchr 속도로 지나간다.
     """
     f.flush()
     f.seek(0, 2)
     size = f.tell()
     events: list[tuple[str, str]] = []
-    odd: list[str] = []
     if size:
         with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
             start = 3 if mm[:3] == b"\xef\xbb\xbf" else 0
@@ -8667,11 +8673,11 @@ def _deck_include_scan(f) -> tuple[list[tuple[str, str]], list[str]]:
                 ls = start if nl == -1 else nl + 1
                 if ls == pos:
                     if _deck_kwline(mm, ls, size):
-                        kw = mm[pos:end].split(None, 1)[0].decode("latin-1").upper()
+                        kw = _deck_token(mm[pos:end])
                         if kw == "*END":
                             break                                   # 이 파일은 여기서 끝난다(주 덱이면 덱이 끝난다)
                         if kw.startswith("*INCLUDE"):
-                            names, nxt = _deck_names(mm, end + 1, size, odd)
+                            names, nxt = _deck_names(mm, end + 1, size)
                             if kw == "*INCLUDE" or kw.startswith("*INCLUDE_PATH"):
                                 for nm in names:
                                     try:
@@ -8682,13 +8688,9 @@ def _deck_include_scan(f) -> tuple[list[tuple[str, str]], list[str]]:
                                 events.append(("variant", kw[:40]))
                             pos = mm.find(b"*", nxt) if nxt < size else -1
                             continue
-                elif not mm[ls:pos].strip(b" \t"):                  # 들여 쓴 `*` 줄 — LS-DYNA · DynaForge 는 자료, StepForge 는 키워드로 읽는다
-                    tok = mm[pos:end].split(None, 1)[0].decode("latin-1").upper()
-                    if tok == "*END" or tok.startswith("*INCLUDE"):
-                        odd.append(f"들여 쓴 {tok[:40]}")
                 pos = mm.find(b"*", end)
     f.seek(0)
-    return events, odd
+    return events
 
 
 def _deck_rel(name: str) -> str | None:
@@ -8725,7 +8727,7 @@ async def _dynaforge_deck_to_step_forge(a: dict) -> types.CallToolResult:
         return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps(out, ensure_ascii=False))], isError=not ok)
 
     if _request_service() is not None:
-        return done(False, error="서비스 PAT 로는 부르지 않는다", detail="지금은 사람 명의만 — 자동 사슬은 서비스 단언 길(HB-RL2)로 따로 짓는다")
+        return done(False, error="서비스 PAT 로는 부르지 않는다", detail="덱 등록은 사람 명의만 — StepForge 는 서비스 단언으로 처음 등록을 받지 않는다(같은 바이트의 되살림만 · D-720)")
     if not caller:
         return done(False, error="신원이 없다", detail="포털 PAT(이메일이 든 것)로 게이트웨이에 붙어야 한다 — 그 사람 명의로 받고 넣는다")
     if not _DF_ID.fullmatch(session_id) or not deck or not project_id or not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", project_id):
@@ -8792,7 +8794,6 @@ async def _dynaforge_deck_to_step_forge(a: dict) -> types.CallToolResult:
                 missing: list[str] = []
                 variants: list[str] = []
                 cycles: list[str] = []
-                odd: list[str] = []
                 depth_cut: list[str] = []
                 total = 0
                 too_big = "크기 상한을 넘는다 — 하나도 넣지 않았다(파일마다 512 MB · 합 2 GB)"
@@ -8839,8 +8840,7 @@ async def _dynaforge_deck_to_step_forge(a: dict) -> types.CallToolResult:
                         return done(False, error=f"받은 {rel} 의 sha256 이 DynaForge 가 적은 것과 다르다 — 하나도 넣지 않았다")
                     total += n
                     staged.append((rel, f, n, h.hexdigest()))
-                    events, strange = await anyio.to_thread.run_sync(_deck_include_scan, f)
-                    odd.extend(f"{rel}: {s}" for s in strange)
+                    events = await anyio.to_thread.run_sync(_deck_include_scan, f)
                     for kind, val in events:
                         if kind == "path":
                             d = _deck_rel(val)
@@ -8876,8 +8876,7 @@ async def _dynaforge_deck_to_step_forge(a: dict) -> types.CallToolResult:
                 found = (("outside", "인클루드가 주 덱 폴더 밖이나 절대 경로를 가리킨다", outside), ("missing", "세션에 없는 인클루드가 있다", missing),
                          ("variants", "따라가지 않는 인클루드 카드(*INCLUDE_TRANSFORM 등)가 있다", variants),
                          ("cycles", "같은 파일을 다시 끌어온다(순환 · 두 번)", cycles),
-                         ("depth_cut", f"인클루드 중첩이 {SF_DECK_MAX_DEPTH} 단을 넘는다", depth_cut),
-                         ("odd", "들여 쓴 키워드 꼴이 있다(LS-DYNA · DynaForge 와 StepForge 의 읽기가 갈린다)", odd))
+                         ("depth_cut", f"인클루드 중첩이 {SF_DECK_MAX_DEPTH} 단을 넘는다", depth_cut))
                 why = [w for _k, w, xs in found if xs]
                 if why:
                     return done(False, error=" · ".join(why) + " — 하나도 넣지 않았다",
@@ -8912,10 +8911,20 @@ async def _dynaforge_deck_to_step_forge(a: dict) -> types.CallToolResult:
         return done(False, error="StepForge 답에 deck_id 가 없다 — 받는 쪽 꼴이 바뀌었을 수 있다", detail=str(got)[:200])
     incs = [rel for rel, _f, _n, _s in staged[1:]]
     sent = sum(n for _rel, _f, n, _s in staged)
+    # 덱 등록은 StepForge 자동 이월의 걸기 자리 셋 가운데 하나다(D-720 — 새 판 파싱 끝 · set_revision supersedes · 덱 등록). 이 개정을 앞 판으로 둔 새 개정이
+    # 이미 있으면 등록 답에 그 잡이 실려 온다(carryover_jobs) — 잡 id · 계획 열쇠 · 걸린 자리 · 까닭만 짧게 넘긴다.
+    jobs = [{k: (str(j[k])[:200] if k == "why" else j[k]) for k in ("state", "job_id", "plan_key", "trigger", "why") if j.get(k) is not None}
+            for j in (got.get("carryover_jobs") or []) if isinstance(j, dict)]
+    watch = _rt_exposed("heax-step_forge", "carryover_state") or "carryover_state"
+    if any(j.get("job_id") for j in jobs):
+        nxt = (f"StepForge 가 이 덱으로 이월 잡을 걸었다(carryover_jobs) — 진행 · 처리 표는 이 과제를 앞 판으로 둔 새 개정 과제의 "
+               f"{watch}(project_id=<새 개정>, deck_id='{got['deck_id']}')로 본다")
+    else:
+        nxt = (f"이 과제를 다음 판이 대체하면(set_revision supersedes · 새 판 파싱 끝) StepForge 가 이 덱으로 이월을 스스로 건다 — 그때 새 개정 과제의 "
+               f"{watch}(project_id=<새 개정>, deck_id='{got['deck_id']}')로 본다")
     return done(True, project_id=project_id, deck_id=got["deck_id"], reused=bool(got.get("reused")), sha256=str(got.get("sha256") or "")[:12] or None,
                 main=main_rel, includes=incs[:DF_XFER_SHOW], includes_count=len(incs), truncated=len(incs) > DF_XFER_SHOW, bytes=sent,
-                next=(f"StepForge 가 이 과제를 다음 판이 대체하면 이 덱으로 이월을 스스로 건다(SF-RL2). 지금 걸려면 run_job(project_id='{project_id}', "
-                      f"kind='carryover', params={{other_project_id: <새 CAD 과제>, deck: '{got['deck_id']}', build: true}})"))
+                **({"carryover_jobs": jobs[:DF_XFER_SHOW]} if jobs else {}), next=nxt)
 
 
 # ── 층 재료의 가스 투과 물성(HWAXPortal docs/ste-stepforge-1117 PT-R1) ───────────────────────────────────────────────────────────────

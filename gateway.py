@@ -8560,8 +8560,9 @@ async def _artifact_to_dynaforge(a: dict) -> types.CallToolResult:
 #    걸어 그 밖을 거절한다.
 #  · 크기는 받기 전(DynaForge 가 적은 크기)과 받는 중(실제 바이트) 둘 다 본다(파일마다 512 MB · 합 2 GB — 계약 §5 단계 4). 받은 바이트는 DynaForge 가
 #    적은 sha256 과 맞댄다.
-#  · 서비스 신원은 받지 않는다 — StepForge 는 서비스 단언(클레임 s · system:auto-pipeline)으로는 **처음 등록을 받지 않고** 등록과 같은 바이트의 되살림만
-#    받는다(D-720). 그래서 개정 따라가기(HB-RL2 W1)의 실제 등록은 사람이 한 번 누르는 길이다(HWAXPortal docs/cad-revision-loop RL-D23).
+#  · 서비스 신원은 받지 않는다(지금은 사람만) — StepForge 는 서비스 단언(클레임 s · system:auto-pipeline)으로도 처음 등록과 같은 바이트의 되살림을 받지만
+#    (D-720 `deck_register:register_or_restore`), DynaForge 세션 파일을 서비스 신원으로 내려받는 허락이 아직 없다 — 자동 사슬(HB-RL2 W1)은 그 허락 뒤에
+#    짓는다(HWAXPortal docs/cad-revision-loop RL-D24).
 SF_REST_SITE = "step-forge"
 SF_DECK_PATH = "/api/projects/{project_id}/decks"
 SF_DECK_FIELDS = {"main": "main", "includes": "includes", "include_paths": "include_paths", "source_kind": "source_kind", "session_id": "session_id"}
@@ -8727,7 +8728,7 @@ async def _dynaforge_deck_to_step_forge(a: dict) -> types.CallToolResult:
         return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps(out, ensure_ascii=False))], isError=not ok)
 
     if _request_service() is not None:
-        return done(False, error="서비스 PAT 로는 부르지 않는다", detail="덱 등록은 사람 명의만 — StepForge 는 서비스 단언으로 처음 등록을 받지 않는다(같은 바이트의 되살림만 · D-720)")
+        return done(False, error="서비스 PAT 로는 부르지 않는다", detail="지금은 사람 명의만 — DynaForge 세션 파일을 서비스 신원으로 내려받는 허락이 아직 없다(자동 사슬 HB-RL2 W1 은 그 뒤)")
     if not caller:
         return done(False, error="신원이 없다", detail="포털 PAT(이메일이 든 것)로 게이트웨이에 붙어야 한다 — 그 사람 명의로 받고 넣는다")
     if not _DF_ID.fullmatch(session_id) or not deck or not project_id or not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", project_id):

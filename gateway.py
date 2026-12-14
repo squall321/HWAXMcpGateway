@@ -8555,7 +8555,8 @@ async def _artifact_to_dynaforge(a: dict) -> types.CallToolResult:
 #    DynaForge 적용 op 은 계획의 includes 와 제 닫힘이 다르면 거절한다). 들여 쓴 `*` 줄은 두 앱처럼 자료다(이름 카드 자리면 이름) — 12-12 에는 StepForge 가
 #    키워드로 읽어 그런 덱을 거절했고, StepForge D-720(main 42a72dc1 · 12-14)이 1열 규칙을 맞춰 거절을 걷었다. 키워드 낱말은 빈칸 · 탭 · CR · LF 에서만
 #    끊는다(DynaForge deckscan::keywordToken · StepForge _kw_token — `\x0b` · `\x0c` 는 낱말 안이라 `*INCLUDE\x0b…` 는 따라가지 않는 카드다).
-#    받은 바이트를 **끝까지** 훑는다 — DynaForge 의 meta.includes 는 앞 8,000,000 바이트만 본 값(truncated_scan · Python kfile_inspect)이라 쓰지 않는다.
+#    받은 바이트를 **끝까지** 훑는다 — DynaForge 의 meta.includes 는 12-14 큰 판부터 업로드 때 C++ 닫힘(modelmeta)이 정본이지만 옛 바이너리 · 실패면 앞
+#    8,000,000 바이트 훑기(meta.includes_source = scan)라 쓰지 않는다 — 받은 바이트로 세면 meta 와 상관없이 받는 쪽 닫힘과 같다(HWAXPortal RL-D25).
 #    경로는 주 덱 폴더 기준 상대 경로(정규화)로 넘긴다. 절대 경로 · 주 덱 폴더 밖(`..`)은 거절한다 — StepForge 는 받은 덱을 주 덱 폴더를 뿌리로 다시
 #    걸어 그 밖을 거절한다.
 #  · 크기는 받기 전(DynaForge 가 적은 크기)과 받는 중(실제 바이트) 둘 다 본다(파일마다 512 MB · 합 2 GB — 계약 §5 단계 4). 받은 바이트는 DynaForge 가

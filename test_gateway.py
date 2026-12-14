@@ -21195,6 +21195,15 @@ def test_HB_RL3_목적_표에_개정_이월_적용_사슬이_있다():
     assert steps.index(("heax-step_forge", "carryover_report")) < steps.index(("_gateway", "artifact_to_dynaforge_session")) \
         < steps.index(("heax-kooremapper_mcp", "run_operation")), "계획을 보고 → 옮기고 → 적용"
     assert ["_gateway", "artifact_to_dynaforge_session"] in p["confirm_writes"] and ["heax-kooremapper_mcp", "run_operation"] in p["confirm_writes"]
+    # 12-14 StepForge D-720 — 앞 판에 덱을 등록해 두고 앞 판을 정하면 StepForge 가 이월을 스스로 건다: 등록 → 앞 판 → 상태 → 요약 → 판정 기억 → 옮기기(RL-D23)
+    order = [("heax-step_forge", "list_decks"), ("_gateway", "dynaforge_deck_to_step_forge"), ("heax-step_forge", "set_revision"),
+             ("heax-step_forge", "carryover_state"), ("heax-step_forge", "carryover_report"), ("heax-step_forge", "resolve_carryover_review"),
+             ("_gateway", "artifact_to_dynaforge_session")]
+    assert [steps.index(x) for x in order] == sorted(steps.index(x) for x in order), steps
+    assert p["entry"] == ["heax-step_forge", "carryover_state"], "입구는 300자 상태 — 요약(1,500자)보다 먼저"
+    assert ["_gateway", "dynaforge_deck_to_step_forge"] in p["confirm_writes"] and ["heax-step_forge", "resolve_carryover_review"] in p["confirm_writes"]
+    assert ("heax-step_forge", "run_job") in steps and "막혔을 때만" in p["steps"][steps.index(("heax-step_forge", "run_job"))]["why"], \
+        "손으로 거는 run_job 은 자동 걸기가 막혔을 때만"
     assert not any(t == "개정" for t in p["triggers"]), "낱말 하나로는 개정 비교를 가로채지 않는다"
     e = d["purposes"]["cad-design-edit"]
     es = [(s["backend"], s["tool"]) for s in e["steps"]]

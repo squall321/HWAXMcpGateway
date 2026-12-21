@@ -462,7 +462,7 @@
     },
     "cad-revision-carryover": {
       "title": "CAD 개정을 해석 모델로 이월",
-      "summary": "새 CAD 개정이 오면 기존 해석 덱의 파트마다 그대로 · 옮김 · 모프 · 같은 간소화로 다시 짓기 · 지움 · 새로 넣기를 StepForge 가 정한다. 앞 판에 해석 덱을 등록해 두면(DynaForge 세션 덱은 서버끼리) 새 판이 앞 판을 대체할 때 StepForge 가 이월을 스스로 건다 — 상태 · 바뀐 것 요약을 짧게 보고, 남은 판정은 기억에 남기고, 계획 묶음을 서버끼리 DynaForge 세션으로 옮겨 apply_carryover_plan 으로 새 덱을 짓는다. 파일 바이트는 모델을 지나지 않는다.",
+      "summary": "새 CAD 개정이 오면 기존 해석 덱의 파트마다 그대로 · 옮김 · 모프 · 같은 간소화로 다시 짓기 · 지움 · 새로 넣기를 StepForge 가 정한다. 앞 판에 해석 덱을 등록해 두면(DynaForge 세션 덱은 서버끼리) 새 판이 앞 판을 대체할 때 StepForge 가 이월을 스스로 건다 — 상태 · 바뀐 것 요약을 짧게 보고, 남은 판정은 기억에 남기고, 계획 묶음을 서버끼리 DynaForge 세션으로 옮겨 새 세션으로 파생한다(앞 세션은 그대로). 파일 바이트는 모델을 지나지 않는다.",
       "triggers": ["개정 이월", "이월 적용", "이월 계획", "carryover", "새 개정 덱", "개정 덱 반영", "다음 판 덱", "새 버전 메시 반영", "캐드 개정 메시 반영", "이월 상태", "덱 등록"],
       "entry": ["heax-step_forge", "carryover_state"],
       "steps": [
@@ -473,34 +473,75 @@
         {"backend": "heax-step_forge", "tool": "run_job", "why": "자동 걸기가 막혔을 때만 — kind carryover · build true 로 이월 계획(plan · 변위장 · 조각)을 짓는다(쓰기 — 잡)"},
         {"backend": "heax-step_forge", "tool": "carryover_report", "why": "view=\"summary\" 로 바뀐 것 요약(1,500자 — 처리 수 · 큰 변화 · review)을 본다. 줄 목록은 상세 보기"},
         {"backend": "heax-step_forge", "tool": "resolve_carryover_review", "why": "review 줄을 판정해 판정 기억에 남긴다(쓰기 · 기본 미리 보기 — 남기면 다시 짓기 잡을 스스로 걸고 다음 개정에서 다시 묻지 않는다)"},
-        {"backend": "_gateway", "tool": "artifact_to_dynaforge_session", "why": "계획 묶음을 그 사람의 DynaForge 세션 한 폴더로 서버끼리 옮긴다(쓰기 · sha256 대조)"},
-        {"backend": "heax-kooremapper_mcp", "tool": "run_operation", "why": "apply_carryover_plan(model · plan · output)으로 새 덱을 짓는다(쓰기 — 잡 · 걸리면 덱을 안 쓰고 보고만)"},
-        {"backend": "heax-kooremapper_mcp", "tool": "get_job", "why": "적용 잡의 상태와 보고를 본다"}
+        {"backend": "_gateway", "tool": "artifact_to_dynaforge_session", "why": "계획 묶음을 그 사람의 DynaForge 세션 한 폴더로 서버끼리 옮긴다(쓰기 · sha256 대조 — 답의 file_ids · next 를 다음 호출에 그대로 쓴다)"},
+        {"backend": "heax-kooremapper_mcp", "tool": "derive_session_from_carryover", "why": "앞 세션에서 새 세션을 파생해 계획을 적용한다(쓰기 — 잡 · 앞 세션은 그대로 · 같은 묶음이면 처음 지은 세션을 돌려준다)"},
+        {"backend": "heax-kooremapper_mcp", "tool": "session_lineage", "why": "새 세션의 적용 결과 요약과 계보를 본다(1,500자 — 거절 줄은 view=refusals, 다음 판의 원천은 head_session_id)"},
+        {"backend": "heax-kooremapper_mcp", "tool": "run_operation", "why": "새 세션 없이 그 세션 안에 덱만 지을 때 — apply_carryover_plan(model · plan · output)(쓰기 — 잡 · 걸리면 덱을 안 쓰고 보고만)"}
       ],
-      "confirm_writes": [["_gateway", "dynaforge_deck_to_step_forge"], ["heax-step_forge", "set_revision"], ["heax-step_forge", "run_job"], ["heax-step_forge", "resolve_carryover_review"], ["_gateway", "artifact_to_dynaforge_session"], ["heax-kooremapper_mcp", "run_operation"]],
+      "confirm_writes": [["_gateway", "dynaforge_deck_to_step_forge"], ["heax-step_forge", "set_revision"], ["heax-step_forge", "run_job"], ["heax-step_forge", "resolve_carryover_review"], ["_gateway", "artifact_to_dynaforge_session"], ["heax-kooremapper_mcp", "derive_session_from_carryover"], ["heax-kooremapper_mcp", "run_operation"]],
       "samples": ["새 CAD 개정을 기존 해석 덱에 이월해줘", "이월 계획을 내 DynaForge 세션에 적용해줘", "새 개정의 이월 상태를 보여줘"],
       "apps": ["heax-step_forge", "heax-kooremapper_mcp"],
-      "source": "HWAXPortal docs/cad-revision-loop(HB-RL1a · HB-RL1b · HB-RL3 — 개정 이월 사슬 · RL-D23) · StepForge 이월 a87 ~ a89 · D-720 덱 등록 · 자동 이월 · DynaForge apply_carryover_plan"
+      "source": "HWAXPortal docs/cad-revision-loop(HB-RL1a · HB-RL1b · HB-RL3 — 개정 이월 사슬 · RL-D23 · RL-D29) · StepForge 이월 a87 ~ a89 · D-720 덱 등록 · 자동 이월 · DynaForge 12-20 파생 세션 · 계보"
     },
     "cad-design-edit": {
       "title": "CAD 설계안 편집을 해석 덱에 반영",
-      "summary": "인식한 면 · 피처를 지목해 면 밀기 · 필렛 · 모따기 · 피처 지우기 · 구멍 옮기기 · 균일 배율 · 파트 옮기기로 설계안 과제를 짓고(원본은 그대로 · 미리 보기가 기본), 원본 → 설계안 이월로 해석 덱에 옮긴다. 우리 메시 덱은 번호를 지키며 모프하고, DynaForge 세션 덱이면 계획 묶음을 서버끼리 옮겨 적용한다.",
+      "summary": "인식한 면 · 피처를 지목해 치수 고치기 · 필렛 · 모따기 · 피처 지우기와 더하기(구멍 · 보스 · 리브 · 창 · 살) · 옮기기 · 간격 맞추기 · 파트 바꾸기로 설계안 과제를 짓고(원본은 그대로 · 미리 보기가 기본), 원본 → 설계안 이월로 해석 덱에 옮긴다. 우리 메시 덱은 번호를 지키며 모프하고, DynaForge 세션 덱이면 계획 묶음을 서버끼리 옮겨 새 세션으로 파생한다.",
       "triggers": ["설계안 편집", "설계안 만들", "cad 수정안", "캐드 수정안", "형상 고치", "면 밀기", "필렛 키우", "필렛 넣", "구멍 옮기", "설계 변경 덱 반영", "설계안 메시 반영"],
       "entry": ["heax-step_forge", "describe_part"],
       "steps": [
         {"backend": "heax-step_forge", "tool": "describe_part", "why": "features=true 로 면 주소 · 피처 id(구멍 · 필렛 · 리브 · 두께)를 본다 — 다음 연산의 지목에 그대로 쓴다"},
         {"backend": "heax-step_forge", "tool": "export_step", "why": "편집 앞에 variant={name} 으로 설계안 과제를 열고, 편집 뒤에 variant={build: true} 로 설계안 STEP 을 짓는다(쓰기 — 원본 raw/ 는 그대로 · 손대지 않은 정의는 바이트 그대로)"},
-        {"backend": "heax-step_forge", "tool": "shape_op", "why": "설계 편집 일곱 가운데 하나 — 기본은 미리 보기(dry_run · 지표 · 검사 열하나 · 새 주소), 받아들이면 장부에 남긴다(쓰기)"},
+        {"backend": "heax-step_forge", "tool": "shape_op", "why": "설계 편집 하나 — 치수 · 필렛 · 구멍 · 보스 · 리브 · 창 · 간격 맞추기 …(list_shape_ops 가 꼴과 닫힌 연산을 말한다). 기본은 미리 보기(dry_run · 지표 · 검사 · 새 주소), 받아들이면 장부에 남긴다(쓰기)"},
         {"backend": "heax-step_forge", "tool": "match_parts_across", "why": "원본 ↔ 설계안 파트 짝을 본다(지은 짝은 신뢰 1.0)"},
         {"backend": "heax-step_forge", "tool": "run_job", "why": "원본에서 kind carryover(other_project_id 설계안 · build · 우리 메시 덱이면 deck_from mesh)로 이월 계획을 짓는다(쓰기 — 잡)"},
         {"backend": "heax-step_forge", "tool": "carryover_report", "why": "덱 파트마다 처리 · review · 계획 열쇠를 본다"},
         {"backend": "_gateway", "tool": "artifact_to_dynaforge_session", "why": "DynaForge 세션 덱이면 계획 묶음을 그 세션으로 서버끼리 옮긴다(쓰기)"},
-        {"backend": "heax-kooremapper_mcp", "tool": "run_operation", "why": "apply_carryover_plan 으로 새 덱을 짓는다(쓰기 — 잡)"}
+        {"backend": "heax-kooremapper_mcp", "tool": "derive_session_from_carryover", "why": "앞 세션에서 설계안 세션을 파생해 계획을 적용한다(쓰기 — 잡 · 앞 세션은 그대로)"}
       ],
-      "confirm_writes": [["heax-step_forge", "export_step"], ["heax-step_forge", "shape_op"], ["heax-step_forge", "run_job"], ["_gateway", "artifact_to_dynaforge_session"], ["heax-kooremapper_mcp", "run_operation"]],
+      "confirm_writes": [["heax-step_forge", "export_step"], ["heax-step_forge", "shape_op"], ["heax-step_forge", "run_job"], ["_gateway", "artifact_to_dynaforge_session"], ["heax-kooremapper_mcp", "derive_session_from_carryover"]],
       "samples": ["이 리브 두께를 0.4mm 늘린 설계안을 만들어 해석 덱에 반영해줘", "응력이 몰리는 필렛 반경을 1mm 로 키운 안을 미리 보여줘"],
       "apps": ["heax-step_forge", "heax-kooremapper_mcp"],
-      "source": "StepForge measurement_guide 「CAD 형상 고치기(설계안)」 · a89(D-674) · HWAXPortal docs/cad-revision-loop(HB-RL3 — CAD 수정안 제시의 바탕)"
+      "source": "StepForge measurement_guide 「CAD 형상 고치기(설계안)」 · a89(D-674) · HWAXPortal docs/cad-revision-loop(HB-RL3 — CAD 수정안 제시의 바탕 · RL-D29)"
+    },
+    "design-hotspot-fix": {
+      "title": "해석 결과의 나쁜 자리에 CAD 수정안 내기",
+      "summary": "DynaForge 리포트의 핫스폿(응력이 몰린 자리)을 StepForge 가 CAD 파트 · 면 · 피처에 잇고, 규칙 사전으로 수정안(연산 · 범위 · 까닭 · 질량 변화 어림)을 낸다. 같은 입력이면 같은 보고서다. 수정안의 변수는 설계 공간에 그대로 넣어 설계안 일괄로 이어 간다.",
+      "triggers": ["핫스폿 수정안", "핫스팟 수정안", "핫스폿 피처", "응력 집중 수정", "결과 수정안", "나쁜 자리 고치", "취약 부위 수정", "수정안 규칙"],
+      "entry": ["heax-kooremapper_mcp", "report_hotspots"],
+      "steps": [
+        {"backend": "heax-kooremapper_mcp", "tool": "report_hotspots", "why": "view=\"contract\" 로 핫스폿 줄(덱 · 파트 · 요소 · 처음 형상 좌표 · 값 · 단위)을 받는다 — 줄을 그대로 다음 호출에 넘긴다"},
+        {"backend": "heax-step_forge", "tool": "list_decks", "why": "그 결과를 낸 덱이 어느 CAD 개정에 등록됐는지(deck_id) 본다"},
+        {"backend": "_gateway", "tool": "dynaforge_deck_to_step_forge", "why": "등록이 없을 때만 — DynaForge 세션 덱을 그 CAD 개정에 서버끼리 등록한다(쓰기)"},
+        {"backend": "heax-step_forge", "tool": "hotspot_proposals", "why": "줄 1 ~ 20 을 CAD 피처에 잇고 수정안을 낸다 — 처음이면 잡을 걸고 wait_s 를 준다. 끝난 뒤 같은 호출이 보고서를 준다(view=rows 로 사실 · 까닭)"},
+        {"backend": "heax-step_forge", "tool": "list_proposal_rules", "why": "수정안이 왜 그 연산 · 범위인지 볼 때 — 규칙의 조건 · 범위 배수(사람 값)를 본다"},
+        {"backend": "heax-step_forge", "tool": "save_design_space", "why": "고른 수정안의 variable(+ binding)로 설계 공간을 남긴다(쓰기 · 기본 미리 보기)"}
+      ],
+      "confirm_writes": [["_gateway", "dynaforge_deck_to_step_forge"], ["heax-step_forge", "save_design_space"]],
+      "samples": ["이 낙하 리포트의 핫스폿에 CAD 수정안 내줘", "응력 집중 자리가 어느 필렛인지 찾고 수정안 보여줘"],
+      "apps": ["heax-step_forge", "heax-kooremapper_mcp"],
+      "source": "HWAXPortal docs/cad-revision-loop(계약 §9 · HB-RL3 · RL-D29) · StepForge D-723 핫스폿 → 피처 → 수정안 · DynaForge 12-20 report_hotspots(view=contract)"
+    },
+    "design-variants": {
+      "title": "설계 변수로 설계안 여럿 한 번에 짓기",
+      "summary": "CAD 치수나 덱 변수를 설계 변수로 골라 후보 여럿을 한 번에 짓는다. CAD 를 다시 짓는 길(설계 공간 → 설계안 일괄 → 후보마다 이월)과, 절점 번호를 지키며 덱만 바꾸는 빠른 길(모프 기저 + 셸 두께 · 재질 · 간격 · 마찰 같은 덱 변수 → 일괄 덱)이 있다. 고른 후보만 해석 세션으로 올린다.",
+      "triggers": ["설계 변수", "설계 공간", "설계안 일괄", "설계안 여러", "후보 덱", "덱 변수", "모프 기저", "두께 스윕", "파라미터 스터디"],
+      "entry": ["heax-step_forge", "design_variables"],
+      "steps": [
+        {"backend": "heax-step_forge", "tool": "design_variables", "why": "파트 하나에서 치수로 고칠 수 있는 변수(지금 값 · 신원 주소)를 본다"},
+        {"backend": "heax-step_forge", "tool": "save_design_space", "why": "고른 변수에 범위를 붙여 설계 공간으로 남긴다(쓰기 · 기본 미리 보기 — 범위는 사람 · 연구가 정한다)"},
+        {"backend": "heax-step_forge", "tool": "design_space", "why": "남긴 공간을 본다 — full=true 면 변수마다 모프 기저를 짓는 호출(basis.call)도 준다"},
+        {"backend": "heax-step_forge", "tool": "run_job", "why": "CAD 길은 kind variant_batch(설계안 일괄), 빠른 길은 kind morph_basis(변수마다 기저)로 건다(쓰기 — 잡)"},
+        {"backend": "heax-step_forge", "tool": "variant_batch_result", "why": "CAD 길의 후보 줄 — 설계안 과제 · 질량 차 · 이월 상태를 본다"},
+        {"backend": "heax-kooremapper_mcp", "tool": "variant_candidates", "why": "빠른 길에서 덱 변수로 받을 수 있는 것(셸 두께 · 마찰 · 재질 · 옮김 · 질량)을 본다"},
+        {"backend": "_gateway", "tool": "artifact_to_dynaforge_session", "why": "빠른 길에서 기저 파일(morph_basis 머리 · 변위장)을 기준 덱 세션으로 서버끼리 옮긴다(쓰기)"},
+        {"backend": "heax-kooremapper_mcp", "tool": "deck_variants", "why": "기준 덱에서 후보 덱을 한 번에 짓는다(쓰기 — 잡 · 번호는 그대로 · 거절된 후보만 빠진다)"},
+        {"backend": "heax-kooremapper_mcp", "tool": "get_job", "why": "일괄 덱 잡의 상태를 본다 — 후보마다 built · existing · refused 는 보고 deck_variants.json"},
+        {"backend": "heax-kooremapper_mcp", "tool": "promote_variant", "why": "고른 후보 덱 하나를 해석 세션으로 올린다(쓰기)"}
+      ],
+      "confirm_writes": [["heax-step_forge", "save_design_space"], ["heax-step_forge", "run_job"], ["_gateway", "artifact_to_dynaforge_session"], ["heax-kooremapper_mcp", "deck_variants"], ["heax-kooremapper_mcp", "promote_variant"]],
+      "samples": ["리브 두께와 필렛 반경을 설계 변수로 잡아 설계안 일괄로 지어줘", "셸 두께를 0.6 ~ 1.0 으로 바꾼 후보 덱 다섯 개 만들어줘"],
+      "apps": ["heax-step_forge", "heax-kooremapper_mcp"],
+      "source": "HWAXPortal docs/cad-revision-loop(계약 §7 · §8 · HB-RL3 · RL-D29) · StepForge D-723 설계 공간 · 설계안 일괄 · 모프 기저 · DynaForge 12-20 deck_variants"
     },
     "cad-ontology": {
       "title": "StepForge 온톨로지 탐색",

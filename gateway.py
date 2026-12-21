@@ -8254,7 +8254,8 @@ ARTIFACT_TO_DF_TOOL = types.Tool(
     description=(
         "StepForge 산출물을 DynaForge 세션 파일로 서버끼리 옮긴다 — 파일 바이트가 모델을 지나지 않는다(download_artifact 의 1 MB 상한을 건넌다). "
         "이월 묶음은 carryover_key 하나로 계획 plan.json 과 동반 파일(변위장 field_<PID>.bin · 조각 fragment_<PID>.k · 새 섹션 section_<PID>.k)을 "
-        "전부 세션의 한 폴더(기본 carryover/<plan.json sha256 앞 12>)에 옮긴다 — 그 뒤 DynaForge run_operation 의 apply_carryover_plan 에 plan 으로 그 경로를 준다. "
+        "전부 세션의 한 폴더(기본 carryover/<plan.json sha256 앞 12>)에 옮긴다 — 그 뒤 할 호출(새 세션으로 파생 derive_session_from_carryover · 세션 안 "
+        "적용 apply_carryover_plan)은 답의 next 가 말한다. "
         "그 밖의 산출물(우리 덱 kfile · 조각 등)은 items 로 {kind, ref, filename} 을 준다(StepForge list_artifacts 의 값 그대로). 부르는 사람 명의로 "
         "받고 그 사람의 세션에만 올린다(세션 주인만). 같은 자리에 같은 바이트가 이미 있으면 건너뛰고(다시 불러도 같다), 다른 바이트가 있으면 하나도 "
         f"올리지 않는다. 답 — 올린 · 건너뛴 파일(앞 {DF_XFER_SHOW}개)과 다음 호출. ste 해석 웹으로 옮길 때는 artifact_to_ste_upload."
@@ -8492,6 +8493,7 @@ async def _artifact_to_dynaforge(a: dict) -> types.CallToolResult:
                             uploaded.append((s, t))
                         elif have[t].lower() == s["sha256"].lower():
                             skipped.append((s, t))
+                            ids[t] = next((x.get("id") for x in rows if isinstance(x, dict) and str(x.get("filename")) == t), None)
                         else:
                             conflicts.append(t)
                     if conflicts:
@@ -8531,14 +8533,21 @@ async def _artifact_to_dynaforge(a: dict) -> types.CallToolResult:
                **({"file_id": ids[t]} if ids.get(t) is not None else {}), **({"skipped": True} if t not in done_names else {})}
               for s, t in zip(staged, targets)]
     run_op = _rt_exposed(DF_XFER_BACKEND, "run_operation") or "run_operation"
-    if key:
+    derive_op = _rt_exposed(DF_XFER_BACKEND, "derive_session_from_carryover") if key else None      # DynaForge 12-20 판부터(HWAXPortal RL-D29)
+    file_ids = [ids.get(t) for t in targets]
+    if derive_op and all(i is not None for i in file_ids):
+        nxt = (f"DynaForge {derive_op}(session_id=<앞 세션 — 계획의 덱이 입력 파일인 세션>, bundle_session_id='{session_id}', bundle_file_ids=<이 답의 "
+               f"file_ids 전부>) — 앞 세션은 그대로 두고 새 세션에 적용한다. 결과는 session_lineage(새 세션). 이 세션 안에 덱만 지으려면 {run_op} 의 "
+               f"apply_carryover_plan(plan: '{folder}/plan.json')")
+    elif key:
         nxt = (f"DynaForge {run_op}(session_id='{session_id}', operation='apply_carryover_plan', args={{model: <세션의 덱 — 계획이 지문을 고정한 그 "
                f"바이트 그대로>, plan: '{folder}/plan.json', output: <새 덱 이름>}}) — 동반 파일은 같은 폴더에 있다")
     else:
         nxt = f"DynaForge 세션 {session_id} 의 {folder or '맨 위'} 에 있다 — {run_op} 의 args 에 그 파일 이름(폴더 포함)을 준다"
     return done(True, session_id=session_id, folder=folder or None, uploaded=len(uploaded), skipped=len(skipped), bytes=total,
                 files=listed[:DF_XFER_SHOW], truncated=len(listed) > DF_XFER_SHOW,
-                **({"plan": f"{folder}/plan.json", "plan_key": plan_key} if key else {}), next=nxt)
+                **({"plan": f"{folder}/plan.json", "plan_key": plan_key} if key else {}),
+                **({"file_ids": file_ids} if derive_op else {}), next=nxt)
 
 
 # ── DynaForge 세션 덱 → StepForge 덱 등록(HWAXPortal docs/cad-revision-loop HB-RL1b · 결정 RL-D2 · RL-D13) ──────────────────────────

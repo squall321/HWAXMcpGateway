@@ -9309,6 +9309,8 @@ def test_read_tools_override_는_앱이_readOnlyHint_False_를_적어도_읽기�
     assert ov == sorted(set(ov)) and all(x.count(":") == 1 and all(x.split(":")) for x in ov)
     four = {f"heax-step_forge:{n}" for n in ("section_pair_view", "section_batch", "compare_stackup", "stackup_figure")}
     assert four <= set(ov), "StepForge 단면 · 적층 잡 도구 넷(RF-39)"
+    assert "heax-step_forge:hotspot_proposals" in ov, "핫스폿 → 수정안 — 장부는 안 바꾸고 잡 한 줄만 건다(사용자 결정 12-18 · HWAXPortal docs/cad-revision-loop RL-D29)"
+    assert not {f"heax-step_forge:{n}" for n in ("save_design_space", "save_proposal_rule", "run_job")} & set(ov), "장부를 바꾸는 이웃은 쓰기 그대로다"
     assert gw.READ_OVERRIDE == frozenset(ov) and gw.READ_OVERRIDE <= gw.READ_TOOLS
     ann = types.ToolAnnotations
 
@@ -21179,6 +21181,24 @@ def test_HB_RL1a_DynaForge_가_받지_않으면_까닭을_옮긴다(monkeypatch)
     assert err is True and out["status"] == 413 and "너무 큽니다" in out["detail"], out
 
 
+def test_HB_RL1a_파생_도구가_있으면_다음_호출이_파생이고_파일_id_를_전부_준다(monkeypatch):
+    """DynaForge 12-20 판의 derive_session_from_carryover — 묶음을 파일 id 로 가리킨다. 답의 files 는 앞 20줄뿐이라 id 를 따로 전부 싣고, 다시 불러
+    건너뛴 파일의 id 도 세션 목록에서 채운다(HWAXPortal docs/cad-revision-loop RL-D29)."""
+    run, rec, want = _a2d_kit(monkeypatch)
+    out, _ = run(carryover_key=_A2D_KEY)
+    assert "file_ids" not in out and "apply_carryover_plan" in out["next"], "파생 도구가 없는 옛 판 — 종전 그대로"
+    monkeypatch.setitem(gw.route, "derive_session_from_carryover", ("heax-kooremapper_mcp", "derive_session_from_carryover"))
+    folder = out["folder"]
+    run, rec, want = _a2d_kit(monkeypatch, existing={f"{folder}/plan.json": want["plan.json"]})
+    monkeypatch.setitem(gw.route, "derive_session_from_carryover", ("heax-kooremapper_mcp", "derive_session_from_carryover"))
+    out, err = run(carryover_key=_A2D_KEY)
+    assert not err and out["skipped"] == 1 and out["uploaded"] == 3
+    assert len(out["file_ids"]) == 4 and all(i is not None for i in out["file_ids"]) and len(set(out["file_ids"])) == 4, out
+    assert "derive_session_from_carryover(" in out["next"] and "bundle_session_id='S1'" in out["next"] and "file_ids" in out["next"]
+    out, _ = run(items=[{"kind": "kfile"}])
+    assert "file_ids" not in out and "derive_session" not in out["next"], "묶음이 아니면 파생을 말하지 않는다"
+
+
 def test_HB_RL1a_도구는_DynaForge_REST_가_있을_때만_보이고_쓰기로_다뤄진다(monkeypatch):
     monkeypatch.setitem(gw.REST, "dyna-forge", {"base": "http://df.test", "per_user": "kooremapper_mcp"})
     t = next(x for x in gw._local_tools() if x.name == "artifact_to_dynaforge_session")
@@ -21205,12 +21225,35 @@ def test_HB_RL3_목적_표에_개정_이월_적용_사슬이_있다():
     assert ("heax-step_forge", "run_job") in steps and "막혔을 때만" in p["steps"][steps.index(("heax-step_forge", "run_job"))]["why"], \
         "손으로 거는 run_job 은 자동 걸기가 막혔을 때만"
     assert not any(t == "개정" for t in p["triggers"]), "낱말 하나로는 개정 비교를 가로채지 않는다"
+    # 12-20 DynaForge 파생 세션 — 옮긴 묶음으로 새 세션을 짓고 계보로 결과를 본다(RL-D29)
+    assert steps.index(("_gateway", "artifact_to_dynaforge_session")) < steps.index(("heax-kooremapper_mcp", "derive_session_from_carryover")) \
+        < steps.index(("heax-kooremapper_mcp", "session_lineage")), steps
+    assert ["heax-kooremapper_mcp", "derive_session_from_carryover"] in p["confirm_writes"]
     e = d["purposes"]["cad-design-edit"]
     es = [(s["backend"], s["tool"]) for s in e["steps"]]
     assert es[0] == ("heax-step_forge", "describe_part") and es.index(("heax-step_forge", "shape_op")) < es.index(("heax-step_forge", "run_job")) \
         < es.index(("_gateway", "artifact_to_dynaforge_session")), "주소를 보고 → 설계안 편집 → 이월 → 옮기기(StepForge 안내 사슬 차례)"
     assert ["heax-step_forge", "shape_op"] in e["confirm_writes"] and all(len(t.split()) >= 2 for t in e["triggers"] if t not in ("설계안 편집",)), \
         "편집은 확인 뒤 · 낱말은 두 마디 이상(필렛 · 구멍 한 낱말로 다른 목적을 가로채지 않는다)"
+
+
+def test_HB_RL3_목적_표에_설계_반복_묶음_둘이_있다():
+    """계약 §7 ~ §9(HWAXPortal docs/cad-revision-loop RL-D29) — 결과의 나쁜 자리 → 수정안, 설계 변수 → 후보 덱. 읽기로 연 hotspot_proposals 는
+    확인 쓰기에 없고, 장부 · 잡을 남기는 것은 모두 확인 쓰기에 있다."""
+    P = json.loads((gw.Path(gw.__file__).parent / "tool_purposes.json").read_text(encoding="utf-8"))["purposes"]
+    SF, DF = "heax-step_forge", "heax-kooremapper_mcp"
+    f = P["design-hotspot-fix"]
+    fs = [(s["backend"], s["tool"]) for s in f["steps"]]
+    assert fs.index((DF, "report_hotspots")) < fs.index((SF, "hotspot_proposals")) < fs.index((SF, "save_design_space")), fs
+    assert "contract" in f["steps"][0]["why"], "계약 꼴 보기로 받아야 줄을 그대로 넘긴다"
+    assert [SF, "hotspot_proposals"] not in f["confirm_writes"] and f"{SF}:hotspot_proposals" in gw.READ_OVERRIDE
+    v = P["design-variants"]
+    vs = [(s["backend"], s["tool"]) for s in v["steps"]]
+    order = [(SF, "design_variables"), (SF, "save_design_space"), (SF, "run_job"), ("_gateway", "artifact_to_dynaforge_session"),
+             (DF, "deck_variants"), (DF, "promote_variant")]
+    assert [vs.index(x) for x in order] == sorted(vs.index(x) for x in order), vs
+    assert {tuple(x) for x in v["confirm_writes"]} == {x for x in vs if x[1] in ("save_design_space", "run_job", "artifact_to_dynaforge_session",
+                                                                                  "deck_variants", "promote_variant")}
 
 
 # ── DynaForge 세션 덱 → StepForge 덱 등록 dynaforge_deck_to_step_forge(HWAXPortal docs/cad-revision-loop HB-RL1b) ─────────────────────────

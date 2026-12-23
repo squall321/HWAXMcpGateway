@@ -215,7 +215,7 @@ def test_visible_tools(monkeypatch):
                               gw.BROWSE_EXPERTS_TOOL, gw.USE_EXPERTS_TOOL, gw.VERIFY_TOOL,
                               gw.REST_CATALOG_TOOL, gw.REST_CALL_TOOL, *gw.ROUTINE_TOOLS, *gw.INSIGHT_TOOLS,
                               *gw.FIGURE_TOOLS, gw.KIT_GET_TOOL, gw.ONTO_LOOKUP_TOOL, gw.ARTIFACT_TO_STE_TOOL, gw.ARTIFACT_TO_DF_TOOL,
-                              gw.DF_DECK_TO_SF_TOOL, gw.DF_HOTSPOTS_TO_SF_TOOL, *gw.CHAIN_TOOLS,
+                              gw.DF_DECK_TO_SF_TOOL, gw.DF_HOTSPOTS_TO_SF_TOOL, gw.TO_CLUSTER_TOOL, *gw.CHAIN_TOOLS,
                               gw.GAS_TRANSPORT_TOOL, gw.RELIAB_TOOL, gw.RA_REPORT_FORMAT_TOOL, *gw.PROCEDURE_TOOLS)}
 
     def seen(groups):
@@ -21312,7 +21312,9 @@ def test_HB_RL3_목적_표에_설계_반복_묶음_둘이_있다():
     u = P["design-study"]
     us = [(s["backend"], s["tool"]) for s in u["steps"]]
     assert us.index(("smart-twin-mcp", "study_create")) < us.index(decks) < us.index(evals) < us.index(("smart-twin-mcp", "study_result")), us
-    assert {tuple(x) for x in u["confirm_writes"]} == {x for x in us if x[1] in ("study_create", "study_tick")} | {decks, evals}
+    put = ("_gateway", gw.TO_CLUSTER_TOOL.name)
+    assert us.index(put) == us.index(("smart-twin-mcp", "study_create")) - 1, "연구가 읽을 덱 · 기저의 클러스터 경로를 먼저 만든다(RL-D46)"
+    assert {tuple(x) for x in u["confirm_writes"]} == {x for x in us if x[1] in ("study_create", "study_tick")} | {decks, evals, put}
 
 
 # ── DynaForge 세션 덱 → StepForge 덱 등록 dynaforge_deck_to_step_forge(HWAXPortal docs/cad-revision-loop HB-RL1b) ─────────────────────────
@@ -22510,6 +22512,179 @@ def test_RL_D41_사슬_표는_체크아웃_밖에_둔다(monkeypatch, tmp_path):
     assert gw._chain_db_setting() == tmp_path / "design-chains.sqlite"
     monkeypatch.setenv("GATEWAY_DESIGN_CHAIN_DB", str(tmp_path / "y" / "c.sqlite"))
     assert gw._chain_db_setting() == tmp_path / "y" / "c.sqlite"
+
+
+# ── DynaForge 덱 · StepForge 산출물 → 계산 클러스터 artifact_to_cluster_input(HWAXPortal docs/cad-revision-loop RL-D46) ─────────────────────
+# 가짜 SmartTwin 은 KooSlurm dashboard/smarttwin_mcp/src/smarttwin_mcp/rest.py 의 POST /api/v1/inputs 꼴이다 — 날 바이트 본문 · ?name · ?sha256(· ?folder),
+# 답 {ok, path, sha256, bytes, deduplicated}, 오류 {ok:false, error}. folder 를 모르는 판은 모르는 칸을 버리고 <지문 12>_<이름> 에 둔다.
+_A2C_REF = "9f8e7d6c5b4a"
+
+
+def _a2c_kit(monkeypatch, *, decks=None, arts=None, user="a.b@x.com", service=None, denied=(), sso=True, folder_ok=True, smt=None,
+             url="http://127.0.0.1:5013/mcp"):
+    """(부르기, 기록) — 기록은 {stored: {클러스터 경로: 바이트}, puts: [(주소, 머리)], mints, forgot}."""
+    field = bytes(range(256)) * 5
+    head = json.dumps({"format": "hwax-morph-basis", "version": 1, "variable": "rib_h", "field": "basis_rib_h.bin",
+                       "files": [{"name": "basis_rib_h.bin", "sha256": hashlib.sha256(field).hexdigest(), "bytes": len(field)}]}).encode()
+    run0, rec, _w = _a2d_kit(monkeypatch, user=user, service=service, extra=arts if arts is not None else {
+        ("morph_basis", _A2C_REF): ("basis_rib_h.json", head), ("morph_basis_field", _A2C_REF): ("basis_rib_h.bin", field)})
+    decks = {"model.k": b"*KEYWORD\n*NODE\n1,0,0,0\n*END\n"} if decks is None else decks
+    rec.update(puts=[], stored={}, forgot=[], person=[])
+    monkeypatch.setitem(gw.BACKENDS, "smart-twin-mcp", {"url": url, "transport": "streamable_http"})
+    (monkeypatch.setitem if sso else lambda d, k, _v: monkeypatch.delitem(d, k, raising=False))(gw.PER_USER_SSO, "smart-twin-mcp", {"sso_url": "http://c/x", "secret": "s"})
+    monkeypatch.setattr(gw, "_backend_allowed", lambda k, g: k not in denied)
+    monkeypatch.setattr(gw, "_forget_user_pat", lambda app, email, tok: rec["forgot"].append((app, tok)))
+
+    async def user_pat(app_id, email, *, stale=None, notes=None):
+        rec["person"].append((app_id, email, stale))
+        return "kst_new" if stale else "kst_1"
+    monkeypatch.setattr(gw, "_user_pat", user_pat)
+
+    async def handler(request: httpx.Request):
+        p = request.url.path
+        if p == "/api/v1/sessions/S1/files":
+            return httpx.Response(200, json={"success": True, "data": [{"id": i, "filename": n, "size_bytes": len(b), "sha256": hashlib.sha256(b).hexdigest()}
+                                                                         for i, (n, b) in enumerate(sorted(decks.items()))]})
+        m = re.fullmatch(r"/api/v1/sessions/S1/files/(\d+)/download", p)
+        if m:
+            return httpx.Response(200, content=sorted(decks.items())[int(m.group(1))][1])
+        body = await request.aread()
+        rec["puts"].append((str(request.url).split("?")[0], dict(request.headers)))
+        got = smt(request, body) if smt else None
+        if got is not None:
+            return got
+        q = dict(request.url.params)
+        if hashlib.sha256(body).hexdigest() != q["sha256"]:
+            return httpx.Response(400, json={"ok": False, "error": "sha256 이 본문과 다르다"})
+        where = f"{q['folder']}/{q['name']}" if folder_ok and q.get("folder") else f"{q['sha256'][:12]}_{q['name']}"
+        path = f"/data/single/a.b/inputs/{where}"
+        dup = path in rec["stored"]
+        if dup and rec["stored"][path] != body:
+            return httpx.Response(409, json={"ok": False, "error": "같은 이름에 다른 내용이 있다"})
+        rec["stored"][path] = body
+        return httpx.Response(200, json={"ok": True, "path": path, "sha256": q["sha256"], "bytes": len(body), "deduplicated": dup})
+
+    class _H(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request):
+            return await handler(request)
+    monkeypatch.setattr(gw.httpx, "AsyncClient", lambda **kw: _REAL_ASYNC_CLIENT(transport=_H(), **kw))
+
+    def run(**a):
+        res = asyncio.run(gw._artifact_to_cluster_input(a))
+        return json.loads(res.content[0].text), res.is_error
+    return run, rec, {"head": head, "field": field, "decks": decks}
+
+
+def test_RL_D46_덱_하나를_그_사람_명의로_넣고_클러스터_경로를_준다(monkeypatch):
+    run, rec, w = _a2c_kit(monkeypatch)
+    out, err = run(session_id="S1", files=["model.k"])
+    sha = hashlib.sha256(w["decks"]["model.k"]).hexdigest()
+    assert err is False and out["files"] == [{"name": "model.k", "path": f"/data/single/a.b/inputs/{sha[:12]}_model.k", "bytes": len(w["decks"]["model.k"]), "sha256": sha}], out
+    assert "folder" not in out and "deck" in out["next"] and rec["person"] == [("smart-twin-mcp", "a.b@x.com", None)]
+    url, h = rec["puts"][0]
+    assert url == "http://127.0.0.1:5013/api/v1/inputs" and h["authorization"] == "Bearer kst_1" and h["content-length"] == str(len(w["decks"]["model.k"]))
+    assert "transfer-encoding" not in h, "크기를 미리 말한다 — 창구가 위끝을 본문을 받기 전에 본다"
+    again, _ = run(session_id="S1", files=["model.k", "model.k"])
+    assert again["files"][0]["deduplicated"] is True and again["files"][0]["path"] == out["files"][0]["path"] and len(rec["stored"]) == 1
+
+
+def test_RL_D46_모프_기저는_머리만_주어도_변위장과_한_폴더에_이름_그대로_놓인다(monkeypatch):
+    run, rec, w = _a2c_kit(monkeypatch)
+    out, err = run(project_id="P1", items=[{"kind": "morph_basis", "ref": _A2C_REF}])
+    assert err is False, out
+    d = f"/data/single/a.b/inputs/{out['folder']}"
+    assert rec["stored"] == {f"{d}/basis_rib_h.json": w["head"], f"{d}/basis_rib_h.bin": w["field"]}, "KooRemapper 는 머리와 같은 폴더에서 field 이름으로 연다"
+    assert re.fullmatch(r"[0-9a-f]{12}", out["folder"]) and f'["{d}/basis_rib_h.json"]' in out["next"], "bases 에는 머리만 준다"
+    both, _ = run(project_id="P1", items=[{"kind": "morph_basis_field", "ref": _A2C_REF}, {"kind": "morph_basis", "ref": _A2C_REF}])
+    assert both["folder"] == out["folder"] and all(f["deduplicated"] for f in both["files"]), "차례가 달라도 같은 묶음은 같은 자리다"
+    # 머리의 짝이 아닌 변위장 — 넣지 않는다
+    n = len(rec["puts"])
+    bad, err = run(project_id="P1", items=[{"kind": "morph_basis", "ref": _A2C_REF}, {"kind": "morph_basis_field", "ref": _A2C_REF, "filename": "other.bin"}])
+    assert err is True and "변위장" in bad["error"] and len(rec["puts"]) == n, bad
+
+
+def test_RL_D46_묶음_폴더를_모르는_옛_판이면_경로를_주지_않고_까닭을_말한다(monkeypatch):
+    run, _rec, _w = _a2c_kit(monkeypatch, folder_ok=False)
+    out, err = run(project_id="P1", items=[{"kind": "morph_basis", "ref": _A2C_REF}])
+    assert err is True and out["code"] == "not_configured" and "folder" in out["error"] and "files" not in out, out
+
+
+def test_RL_D46_덱의_인클루드는_묶음_안에서_닫혀야_한다(monkeypatch):
+    main = b"*KEYWORD\n*INCLUDE\n./mesh.k\n*END\n"
+    run, rec, _w = _a2c_kit(monkeypatch, decks={"run/main.k": main, "run/mesh.k": b"*NODE\n1,0,0,0\n", "far.k": b"*INCLUDE\nsub/mesh.k\n",
+                                                 "tr.k": b"*INCLUDE_TRANSFORM\nmesh.k\n", "\ud55c \uae00.k": b"*KEYWORD\n*END\n"})
+    out, err = run(session_id="S1", files=["run/main.k"])
+    assert err is True and out["code"] == "refused" and "mesh.k" in out["error"] and not rec["puts"], out
+    out, err = run(session_id="S1", files=["run/main.k", "run/mesh.k"])
+    assert err is False and [f["name"] for f in out["files"]] == ["main.k", "mesh.k"] and out["files"][0]["from"] == "run/main.k" and "flatten_includes" in out["next"], out
+    for bad in (["far.k", "run/mesh.k"], ["tr.k", "run/mesh.k"], ["없는.k"]):
+        out, err = run(session_id="S1", files=bad)
+        assert err is True and out["code"] == "refused" and len(rec["puts"]) == 2, (bad, out)
+    out, err = run(session_id="S1", files=["\ud55c \uae00.k"])
+    assert err is False and gw._CL_NAME.fullmatch(out["files"][0]["name"]) and out["files"][0]["from"] == "\ud55c \uae00.k", out
+
+
+def test_RL_D46_거절과_모름을_가른다(monkeypatch):
+    run, rec, _w = _a2c_kit(monkeypatch, smt=lambda r, b: httpx.Response(401, json={"ok": False, "error": "토큰"}) if r.headers["authorization"] == "Bearer kst_1" else None)
+    out, err = run(session_id="S1", files=["model.k"])
+    assert err is False and rec["forgot"] == [("smart-twin-mcp", "kst_1")] and len(rec["puts"]) == 2, "거절된 토큰은 버리고 한 번만 다시"
+    for status, code, retry in ((401, "refused", False), (403, "refused", False), (404, "not_configured", False), (413, "refused", False), (503, "upstream", True)):
+        run, rec, _w = _a2c_kit(monkeypatch, smt=lambda r, b, s=status: httpx.Response(s, json={"ok": False, "error": "x"}))
+        out, err = run(session_id="S1", files=["model.k"])
+        assert err is True and out["code"] == code and bool(out.get("retry")) is retry and "files" not in out, (status, out)
+        assert len(rec["puts"]) == (2 if status == 401 else 1), status
+    lie = {"ok": True, "path": "/data/x/model.k", "sha256": "0" * 64, "bytes": 1}
+    run, rec, _w = _a2c_kit(monkeypatch, smt=lambda r, b: httpx.Response(200, json=lie))
+    assert run(session_id="S1", files=["model.k"])[0]["code"] == "refused", "받은 쪽이 말한 지문을 믿지 않고 맞댄다"
+
+
+def test_RL_D46_신원_인자_권한_설정을_받기_전에_본다(monkeypatch):
+    for kw, args, code in (
+        ({"user": ""}, {"session_id": "S1", "files": ["model.k"]}, "no_identity"),
+        ({"service": {"job": "auto-pipeline", "jti8": "x"}}, {"session_id": "S1", "files": ["model.k"]}, "forbidden"),
+        ({}, {"session_id": "S1"}, "bad_args"), ({}, {}, "bad_args"), ({}, {"project_id": "P1"}, "bad_args"),
+        ({}, {"session_id": "S1", "files": ["a"], "project_id": "P1", "items": [{"kind": "kfile"}]}, "bad_args"),
+        ({}, {"session_id": "S1", "files": [f"f{i}.k" for i in range(gw.CLUSTER_IN_MAX + 1)]}, "bad_args"),
+        ({}, {"project_id": "P1", "items": [{"ref": "x"}]}, "bad_args"),
+        ({"sso": False}, {"session_id": "S1", "files": ["model.k"]}, "not_configured"),
+        ({"denied": ("smart-twin-mcp",)}, {"session_id": "S1", "files": ["model.k"]}, "forbidden"),
+        ({"denied": ("dyna-forge",)}, {"session_id": "S1", "files": ["model.k"]}, "forbidden"),
+        ({"denied": ("heax-step_forge",)}, {"project_id": "P1", "items": [{"kind": "kfile"}]}, "forbidden"),
+    ):
+        run, rec, _w = _a2c_kit(monkeypatch, **kw)
+        out, err = run(**args)
+        assert err is True and out["code"] == code and not rec["puts"] and not rec["sf"], (kw, args, out)
+
+
+def test_RL_D46_REST_주소는_MCP_주소에서_셈하고_rest_표에는_두지_않는다(monkeypatch):
+    for url, want in (("http://127.0.0.1:5013/mcp", "http://127.0.0.1:5013/api"), ("https://sim.example.com/mcp", "https://sim.example.com/smarttwin-api"),
+                      ("https://sim.example.com:8443/mcp/", "https://sim.example.com:8443/smarttwin-api")):
+        monkeypatch.setitem(gw.BACKENDS, "smart-twin-mcp", {"url": url})
+        assert gw._smarttwin_rest_base() == want
+    monkeypatch.setenv("GATEWAY_SMARTTWIN_REST_BASE", "http://h:1/z/")
+    assert gw._smarttwin_rest_base() == "http://h:1/z"
+    assert "smart-twin-mcp" not in gw.REST
+
+
+def test_RL_D46_사람별_위임이_켜진_박스에서만_목록에_있고_읽기_전용_토큰은_못_부른다(monkeypatch):
+    n = gw.TO_CLUSTER_TOOL.name
+    monkeypatch.setitem(gw.BACKENDS, "smart-twin-mcp", {"url": "http://127.0.0.1:5013/mcp"})
+    monkeypatch.delitem(gw.PER_USER_SSO, "smart-twin-mcp", raising=False)
+    assert n not in {t.name for t in gw._local_tools()} and n not in _gate_call(monkeypatch, "/tools-map")[1]["map"]
+    monkeypatch.setitem(gw.PER_USER_SSO, "smart-twin-mcp", {"sso_url": "http://c/x", "secret": "s"})
+    assert n in {t.name for t in gw._local_tools()} and _gate_call(monkeypatch, "/tools-map")[1]["map"][n] == "_gateway"
+    assert n in asyncio.run(gw._list_tool_apps({"app": "_gateway", "include_tools": True})).content[0].text
+    assert gw._readonly_denial(n, {}).startswith("read_only: ")
+    assert gw._service_denial(n, {"job": "auto-pipeline", "jti8": "x"})
+    assert all(p.get("description") for p in gw.TO_CLUSTER_TOOL.input_schema["properties"].values())
+    seen = {}
+
+    async def fake(a):
+        seen.update(a)
+        return types.CallToolResult(content=[types.TextContent(type="text", text="{}")])
+    monkeypatch.setattr(gw, "_artifact_to_cluster_input", fake)
+    asyncio.run(gw._call_tool_body(n, {"session_id": "S1"}))
+    assert seen == {"session_id": "S1"}
 
 
 # ── DynaForge 리포트 핫스폿 → StepForge 수정안 dynaforge_hotspots_to_step_forge(HWAXPortal docs/cad-revision-loop HB-RL4 · RL-D39) ──────────

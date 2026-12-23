@@ -616,6 +616,21 @@ svg 만). 감사 줄에는 그 결과의 `images` · `image_bytes` 가 붙는다
 |---|---|---|
 | `GATEWAY_DESIGN_CHAIN_DB` | 데이터 루트의 `design-chains.sqlite` | 사슬 표(후보 값 · 앱의 id · KPI — 덱이나 CAD 는 없다). 자리 규칙은 `GATEWAY_FIG_DIR` 과 같다(체크아웃 밖) |
 
+### 계산 클러스터에 덱 · 모프 기저 넣기 — `artifact_to_cluster_input`(HWAXPortal docs/cad-revision-loop RL-D46)
+
+DynaForge 세션의 덱(`session_id` + `files`)이나 StepForge 산출물(`project_id` + `items`)을 SmartTwin MCP 의 입력 창구(`POST /v1/inputs`)로 부르는 사람 명의로 넣고
+클러스터 절대 경로를 받는다. 연구(`study_create`)의 평가기에 줄 기준 덱 · 모프 기저가 이 길로 간다.
+
+- **사람만** 부르고 읽기 전용 토큰은 못 부른다. `per_user_sso.smart-twin-mcp` 가 있는 박스에서만 목록에 뜬다 — `PER_USER_SSO_APPS` 에 `smart-twin-mcp:SMARTTWIN`,
+  `SMARTTWIN_SSO_SECRET`(KooSlurm 대시보드의 `HEAX_GATEWAY_SECRET` 과 같은 값) · `SMARTTWIN_SSO_URL`(`<대시보드>/api/auth/sso`) · `SMARTTWIN_SSO_CLIENT=gateway-smart-twin-mcp`.
+  ⚠ 켜면 SmartTwin MCP 의 **모든** 호출이 부르는 사람 명의로 바뀐다.
+- 여러 파일은 한 폴더(이름 · sha256 목록의 지문 12자)에 이름 그대로 둔다 — 기저 머리는 같은 폴더의 변위장을 이름으로 연다. 그 칸(`folder`)을 모르는 판이면 경로를 주지 않고 말한다.
+- 덱의 `*INCLUDE` 는 같은 부름 안에서 닫혀야 한다. 받은 바이트는 출처의 sha256 과, 넣은 바이트는 창구의 답과 맞댄다.
+
+| env | 기본 | 뜻 |
+|---|---|---|
+| `GATEWAY_SMARTTWIN_REST_BASE` | MCP 주소에서 셈 — `:5013` 직결이면 `<주소>/api`, 아니면 `<호스트>/smarttwin-api` | SmartTwin MCP 의 REST 뿌리. 앞단 경로가 다른 박스에서만 적는다 |
+
 ## 결과 손잡이 — 큰 도구 결과를 머리 + 손잡이로(선택, 기본 꺼짐 — HWAXPortal docs/token-saving offload-v2 §3-2 B · TS-3 · TS-6)
 
 개인 Claude 의 토큰은 도구 결과가 문맥에 그대로 쌓이는 양에서 나온다. 켜면 큰 결과의 원문을 주인만 보는 저장소에 두고 Claude 에는 앞머리와 손잡이만

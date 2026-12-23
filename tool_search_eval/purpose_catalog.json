@@ -808,6 +808,7 @@
   ]
  },
  "local_tools": [
+  "artifact_to_cluster_input",
   "artifact_to_dynaforge_session",
   "artifact_to_ste_upload",
   "browse_experts",

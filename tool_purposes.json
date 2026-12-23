@@ -574,13 +574,14 @@
         {"backend": "smart-twin-mcp", "tool": "study_status", "why": "이미 만든 연구면 여기서 시작 — 진행 · 남은 예산 · 지금까지 가장 좋은 후보를 1,500자 안으로 본다"},
         {"backend": "heax-step_forge", "tool": "design_space", "why": "CAD 치수를 바꿀 때 — 연구의 변수 이름 · 범위는 이 설계 공간과 같아야 한다(없으면 save_design_space 부터)"},
         {"backend": "heax-kooremapper_mcp", "tool": "variant_candidates", "why": "덱 변수를 바꿀 때 — 받을 수 있는 변수(셸 두께 · 재질 · 마찰 · 옮김 · 질량)와 지금 값을 본다"},
+        {"backend": "_gateway", "tool": "artifact_to_cluster_input", "why": "평가기가 있는 연구에서 — 기준 덱(DynaForge 세션)과 모프 기저(StepForge)를 계산 클러스터의 내 입력 폴더에 넣고 경로를 받는다(쓰기). 그 경로를 study_create 의 evaluator deck · bases 에 준다"},
         {"backend": "smart-twin-mcp", "tool": "study_create", "why": "변수 · 목적 · 제약 · 예산으로 연구를 만든다(쓰기). CAD 변수(cad_op)는 평가기를 비우고, 덱 변수 · 모프 기저만이면 dynaforge_kcr, KMM 레시피면 kmm_recipe_kcr"},
         {"backend": "_gateway", "tool": "design_candidates_to_decks", "why": "평가기 없는 연구에서 — study_dir 를 주면 다음 후보를 받아 설계안 · 이월 · DynaForge 덱까지 짓는다(쓰기)"},
         {"backend": "_gateway", "tool": "design_decks_evaluate", "why": "그 덱을 전각도 낙하로 내고 끝난 KPI 를 연구 원장에 적는다(쓰기 — 무거운 해석 · 다시 후보를 받으면 연구가 배운 뒤다)"},
         {"backend": "smart-twin-mcp", "tool": "study_tick", "why": "평가기가 있는 연구에서만 — 박자 한 번이 끝난 것을 거두고 다음 후보를 낸다(쓰기 — 잡 · 답의 wait_s 뒤에 다시)"},
         {"backend": "smart-twin-mcp", "tool": "study_result", "why": "평가 목록을 좋은 순(sort=best)으로 본다 — 모프 기저로 고른 값은 design_candidates_to_decks 의 confirm=best 로 CAD 에서 확인한다"}
       ],
-      "confirm_writes": [["smart-twin-mcp", "study_create"], ["_gateway", "design_candidates_to_decks"], ["_gateway", "design_decks_evaluate"], ["smart-twin-mcp", "study_tick"]],
+      "confirm_writes": [["_gateway", "artifact_to_cluster_input"], ["smart-twin-mcp", "study_create"], ["_gateway", "design_candidates_to_decks"], ["_gateway", "design_decks_evaluate"], ["smart-twin-mcp", "study_tick"]],
       "samples": ["리브 두께와 필렛으로 응력이 가장 낮은 설계 찾는 연구 만들어줘", "설계 연구에서 지금까지 제일 좋은 후보 보여줘"],
       "apps": ["smart-twin-mcp", "heax-step_forge", "heax-kooremapper_mcp"],
       "source": "HWAXPortal docs/cad-revision-loop(계약 §7 · §10 · HB-RL3 · HB-RL4 · RL-D41) · KooSlurm 698deef9 study_* · pyKooCAE docs/manual/01_KooChainRun/commands/study.md"

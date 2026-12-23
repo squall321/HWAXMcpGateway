@@ -5917,6 +5917,8 @@ async def _list_tool_apps(arguments: dict) -> types.CallToolResult:
         by_app["_gateway"].append(ARTIFACT_TO_DF_TOOL)
     if DF_XFER_SITE in REST and SF_REST_SITE in REST:      # _local_tools 와 같은 조건(HB-RL1b)
         by_app["_gateway"].extend([DF_DECK_TO_SF_TOOL, DF_HOTSPOTS_TO_SF_TOOL, *CHAIN_TOOLS])
+    if _cluster_in_on():                       # _local_tools 와 같은 조건(RL-D46)
+        by_app["_gateway"].append(TO_CLUSTER_TOOL)
     # 연결이 끊긴 백엔드는 도구가 집계되지 않아 목록에서 통째로 사라진다 — 접근성 점검이
     # 목적이므로 '앱은 있는데 지금 불통'을 보이게 빈 항목으로 채운다.
     for _k in backends:
@@ -9383,6 +9385,266 @@ async def _carryover_to_dynaforge(a: dict) -> types.CallToolResult:
     _cache_flush_backend(DF_XFER_BACKEND)
     return done(True, session_id=str(got["session_id"]), prior_session_id=prior, created=bool(got.get("created")), state=got.get("state"),
                 job_state=got.get("job_state"), **_co_new_parts(plan), files_count=len(staged), bytes=total)
+
+
+# ── DynaForge 덱 · StepForge 산출물 → 계산 클러스터 입력 영역(HWAXPortal docs/cad-revision-loop · 결정 RL-D46) ─────────────────────────────
+# 연구 실행기(pyKooCAE study — SmartTwin MCP study_*)는 클러스터 공유 폴더의 파일을 절대 경로로 읽는다. 덱은 DynaForge 세션에, 모프 기저는 StepForge 산출물에
+# 있다 — 그 바이트를 SmartTwin MCP 의 입력 창구 POST /v1/inputs(KooSlurm 2691e2aa)로 부르는 사람 명의로 넣고 경로를 받는다.
+#  · **사람만** 부른다. 넣는 자리가 그 사람의 입력 영역(<입력 루트>/<사용자>/inputs/)이고, 서비스 자격으로 넣으면 남의 폴더에 쌓인다.
+#  · 여러 파일은 folder 한 칸으로 한 폴더에 이름 그대로 둔다 — KooRemapper 는 기저 머리와 같은 폴더에서 머리의 field 이름으로 변위장을 연다(deck_variants.cpp).
+#    folder 는 (이름, sha256) 목록의 지문이라 같은 묶음이면 늘 같은 자리다. folder 를 모르는 옛 판은 이름 앞에 지문을 붙이므로 답의 이름으로 가린다.
+#  · 덱의 *INCLUDE 는 같은 부름에 이름 그대로 있어야 한다 — 클러스터에서 몇 시간 뒤에 「파일이 없다」 로 죽지 않게 여기서 본다.
+CLUSTER_IN_MAX = 32
+_BASIS_FORMAT = "hwax-morph-basis"      # StepForge core/morph_basis.FORMAT(계약 §8)
+_CL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+TO_CLUSTER_TOOL = types.Tool(
+    name="artifact_to_cluster_input",
+    description=(
+        "DynaForge 세션의 덱이나 StepForge 산출물(모프 기저 · 덱 등)을 계산 클러스터의 내 입력 폴더에 서버끼리 넣고 **클러스터 절대 경로**를 받는다 — 파일 바이트가 모델을 "
+        "지나지 않는다.\n언제 쓰나 — 설계 연구(SmartTwin MCP study_create)의 기준 덱 · 모프 기저처럼 클러스터 경로를 달라는 인자를 채울 때. "
+        "출처는 하나만 준다 — DynaForge 면 session_id + files, StepForge 면 project_id + items. 부르는 사람 명의로 받고 그 사람의 폴더에만 넣는다. 여러 파일은 한 폴더에 이름 "
+        "그대로 놓인다(기저 머리는 짝 변위장을 저절로 함께 옮긴다). 덱이 끌어오는 인클루드는 같은 부름에 있어야 한다. 다시 불러도 같은 자리다(이미 있으면 건너뛴다). "
+        "DynaForge 세션으로 옮길 때는 artifact_to_dynaforge_session."
+    ),
+    inputSchema={
+        "type": "object",
+        "properties": {
+            "session_id": {"type": "string", "description": "DynaForge 세션 id(list_sessions · get_session) — files 와 함께"},
+            "files": {"type": "array", "maxItems": CLUSTER_IN_MAX, "items": {"type": "string"},
+                      "description": "세션 파일 이름(get_session 의 files[].filename 그대로 — 하위 폴더 포함). 클러스터에는 폴더 없는 이름으로 놓인다"},
+            "project_id": {"type": "string", "description": "StepForge 과제 id — items 와 함께"},
+            "items": {
+                "type": "array", "maxItems": CLUSTER_IN_MAX,
+                "description": "StepForge 산출물(list_artifacts 의 값 그대로). 모프 기저는 {kind: morph_basis, ref: 열쇠} 만 주면 된다",
+                "items": {"type": "object", "properties": {
+                    "kind": {"type": "string", "description": "산출물 종류 — list_artifacts 의 kind(예 morph_basis · kfile)"},
+                    "ref": {"type": "string", "description": "같은 kind 가 여럿일 때 그 ref. 비우면 그 kind 의 가장 최근 것"},
+                    "filename": {"type": "string", "description": "클러스터에 둘 이름(영숫자로 시작 · 64자 안). 비우면 StepForge 파일 이름. 모프 기저는 비운다"},
+                }, "required": ["kind"]},
+            },
+        },
+    },
+    annotations=types.ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True),
+)
+
+
+def _cluster_in_on() -> bool:
+    """SmartTwin MCP 가 붙어 있고 사람별 위임이 켜진 박스에서만 낸다 — 없으면 늘 빈손인 도구다."""
+    return CHAIN_SMARTTWIN in BACKENDS and CHAIN_SMARTTWIN in PER_USER_SSO
+
+
+def _smarttwin_rest_base() -> str:
+    """SmartTwin MCP 의 REST 뿌리 — 데몬에 바로 붙으면(:5013) <주소>/api, 앞에 nginx 가 서면 같은 호스트의 /smarttwin-api 다(KooSlurm nginx_web_production.conf).
+    다르면 GATEWAY_SMARTTWIN_REST_BASE 가 덮는다. rest 표에 사이트로 두지 않는다 — 두면 rest_call 이 도구 판정을 지나지 않고 그 앱의 실행 창구에 닿는다."""
+    own = (os.environ.get("GATEWAY_SMARTTWIN_REST_BASE") or "").strip().rstrip("/")
+    if own:
+        return own
+    u = urlsplit(str((BACKENDS.get(CHAIN_SMARTTWIN) or {}).get("url") or ""))
+    return f"{u.scheme}://{u.netloc}" + ("/api" if u.port == 5013 else "/smarttwin-api") if u.netloc else ""
+
+
+async def _df_stage(io: "_ChainIO", session_id: str, names: list[str], tmps: list) -> list[dict]:
+    """DynaForge 세션 파일들을 그 사람 명의로 임시 파일에 받아 지문을 맞춘다 → [{name, from, file, bytes, sha256}]. 어긋나면 _SteUploadAbort(까닭, 자세히)."""
+    sid = quote(session_id, safe="")
+    try:
+        rows = (await io._get(f"{sid}/files")).json().get("data")
+    except (ValueError, AttributeError):
+        rows = None
+    have = {str(x.get("filename")): x for x in rows or [] if isinstance(x, dict)}
+    lost = [n for n in names if n not in have]
+    if lost:
+        raise _SteUploadAbort(f"세션에 그 파일이 없다 — {', '.join(lost[:5])[:200]}", "get_session 의 files[].filename 그대로 준다")
+    told = [int(have[n].get("size_bytes") or 0) for n in names]
+    if max(told) > SF_DECK_TOTAL_MAX or sum(told) > SF_DECK_TOTAL_MAX:
+        raise _SteUploadAbort("크기 상한을 넘는다(합 2 GB) — 하나도 넣지 않았다")
+    staged: list[dict] = []
+    async with httpx.AsyncClient(timeout=httpx.Timeout(DF_XFER_TIMEOUT_S, connect=10.0), follow_redirects=False) as cli:
+        for n in names:
+            f = tempfile.TemporaryFile()
+            tmps.append(f)
+            h, size = hashlib.sha256(), 0
+            async with cli.stream("GET", f"{io.base}/{sid}/files/{int(have[n]['id'])}/download", headers=await io._headers()) as r:
+                if r.status_code != 200:
+                    raise (_dc.Later if _http_again(r.status_code) else _SteUploadAbort)(f"DynaForge 에서 {n[:80]} 을 받지 못했다(HTTP {r.status_code})")
+                async for chunk in r.aiter_bytes():
+                    size += len(chunk)
+                    if size > SF_DECK_TOTAL_MAX:            # 적힌 크기가 틀려도 실제 바이트로 막는다
+                        raise _SteUploadAbort("크기 상한을 넘는다(2 GB) — 하나도 넣지 않았다")
+                    h.update(chunk)
+                    f.write(chunk)
+            want = str(have[n].get("sha256") or "").lower()
+            if want and want != h.hexdigest():
+                raise _dc.Later(f"받은 {n[:80]} 의 sha256 이 DynaForge 가 적은 것과 다르다")
+            base = re.sub(r"[^A-Za-z0-9._-]", "_", n.rsplit("/", 1)[-1])[-128:]       # 창구는 ASCII 이름만 받는다
+            staged.append({"name": base if _CL_NAME.fullmatch(base) else f"f{base[-127:]}", "from": n, "file": f, "bytes": size, "sha256": h.hexdigest()})
+    return staged
+
+
+def _cluster_set_check(staged: list[dict]) -> tuple[list[str], int]:
+    """넣기 전에 묶음이 스스로 닫히는지 본다 — 덱의 인클루드와 기저의 변위장이 같은 묶음에 이름 그대로 있어야 한다 → (기저 머리 이름들, 인클루드 수)."""
+    by = {s["name"]: s for s in staged}
+    if len(by) != len(staged):
+        raise _SteUploadAbort("클러스터에 둘 이름이 겹친다", "폴더 없는 이름으로 놓인다 — 이름이 같은 파일은 따로 부른다")
+    heads: list[str] = []
+    lost: list[str] = []
+    odd: list[str] = []
+    incs = 0
+    for s in staged:
+        low = s["name"].lower()
+        if low.endswith(".json"):
+            s["file"].seek(0)
+            try:
+                doc = json.loads(s["file"].read().decode("utf-8-sig"))
+            except (UnicodeDecodeError, ValueError):
+                doc = None
+            if not isinstance(doc, dict) or doc.get("format") != _BASIS_FORMAT:
+                continue
+            field = str(doc.get("field") or "")
+            told = next((x for x in doc.get("files") or [] if isinstance(x, dict) and x.get("name") == field), {})
+            if field not in by or by[field]["sha256"] != str(told.get("sha256") or "").lower():
+                raise _SteUploadAbort(f"모프 기저 {s['name']} 의 짝 변위장({field[:80]})이 묶음에 없거나 지문이 다르다",
+                                      "머리와 변위장은 같은 기저(ref)의 것을 이름 그대로 함께 옮긴다 — filename 을 비운다")
+            heads.append(s["name"])
+        elif not low.endswith(".bin"):
+            for kind, val in _deck_include_scan(s["file"]):
+                if kind == "inc" and _deck_rel(val) in by:
+                    incs += 1
+                elif kind == "inc":
+                    lost.append(val[:120])
+                elif kind != "path":                  # 폴더를 더하는 카드는 이름이 옆에 있으면 필요 없다(주 덱 폴더를 먼저 찾는다)
+                    odd.append(f"{s['name']}: {val[:80]}")
+    if lost or odd:
+        raise _SteUploadAbort("덱의 인클루드가 묶음 안에서 닫히지 않는다 — " + " · ".join((lost + odd)[:5]),
+                              "인클루드 파일을 files 에 함께 주거나(폴더 없는 이름으로 끌어올 때만) DynaForge 에서 인클루드를 편 덱을 만들어 그 덱을 준다")
+    return heads, incs
+
+
+async def _cluster_put(staged: list[dict], caller: str, folder: str) -> list[dict]:
+    """묶음을 그 사람의 클러스터 입력 영역에 넣는다 → [{name, path, bytes, sha256, deduplicated}]. 결과를 모르면 Later, 거절이면 Refused."""
+    base = _smarttwin_rest_base()
+
+    async def token(stale: str | None = None) -> str:
+        try:
+            return await _user_pat(CHAIN_SMARTTWIN, caller, stale=stale)
+        except Exception as e:  # noqa: BLE001 — 서비스 자격으로 조용히 내려가지 않는다
+            raise _dc.Later(f"{caller} 의 SmartTwin 자격을 받지 못했다 — {_clip(e, 200)}") from None
+    tok = await token()
+    out: list[dict] = []
+    async with httpx.AsyncClient(timeout=httpx.Timeout(DF_XFER_TIMEOUT_S, connect=10.0), follow_redirects=False) as cli:
+        for s in staged:
+            async def body(f=s["file"]):
+                f.seek(0)
+                while chunk := await anyio.to_thread.run_sync(f.read, 1 << 20):
+                    yield chunk
+            for again in (True, False):
+                r = await cli.post(f"{base}/v1/inputs", params={"name": s["name"], "sha256": s["sha256"], **({"folder": folder} if folder else {})}, content=body(),
+                                   headers={"accept": "application/json", "authorization": f"Bearer {tok}", "content-type": "application/octet-stream",
+                                            "content-length": str(s["bytes"])})
+                if r.status_code != 401 or not again:
+                    break
+                _forget_user_pat(CHAIN_SMARTTWIN, caller, tok)      # 위층이 토큰을 거절했다 — 새로 받아 한 번만 다시
+                tok = await token(stale=tok)
+            try:
+                got = r.json()
+            except ValueError:
+                got = None
+            got = got if isinstance(got, dict) else {}
+            if _http_again(r.status_code):
+                raise _dc.Later(f"SmartTwin 입력 창구가 HTTP {r.status_code} 로 답했다 — {_clip(got.get('error') or '', 200)}")
+            if r.status_code in (404, 405):
+                raise _dc.Refused("not_configured", "SmartTwin MCP 에 입력 창구(POST /v1/inputs)가 없다 — 그쪽 판이 낡았거나 REST 주소가 다르다(GATEWAY_SMARTTWIN_REST_BASE)")
+            if r.status_code != 200 or got.get("ok") is not True:
+                raise _dc.Refused("refused", f"SmartTwin 이 {s['name']} 을 받지 않았다(HTTP {r.status_code}) — {_clip(got.get('error') or got.get('detail') or '', 300)}")
+            path = str(got.get("path") or "")
+            if not path.startswith("/") or str(got.get("sha256") or "").lower() != s["sha256"] or got.get("bytes") != s["bytes"]:
+                raise _dc.Refused("refused", f"SmartTwin 이 받은 {s['name']} 이 보낸 것과 다르다(지문 · 바이트 · 경로)")
+            if folder and not path.endswith(f"/{folder}/{s['name']}"):
+                raise _dc.Refused("not_configured", "SmartTwin MCP 가 묶음 폴더(folder)를 모르는 판이다 — 파일 이름이 바뀌어 기저 · 인클루드의 짝이 깨진다. 그쪽 판을 올린 뒤 다시 부른다")
+            out.append({"name": s["name"], "path": path, "bytes": s["bytes"], "sha256": s["sha256"], **({"deduplicated": True} if got.get("deduplicated") else {}),
+                        **({"from": s["from"]} if s.get("from") not in (None, s["name"]) else {})})
+    return out
+
+
+async def _artifact_to_cluster_input(a: dict) -> types.CallToolResult:
+    t0 = time.monotonic()
+    caller, groups = _request_user(), _request_groups()
+    session_id, project_id = (str(a.get(k) or "").strip() for k in ("session_id", "project_id"))
+    files, raw_items = a.get("files") or [], a.get("items") or []
+
+    def done(ok: bool, **kw) -> types.CallToolResult:
+        out = {"ok": ok, **kw}
+        _audit(TO_CLUSTER_TOOL.name, "_gateway", ok, None if ok else str(kw.get("error") or "")[:200], round((time.monotonic() - t0) * 1000),
+               caller=caller or None, note=f"{session_id or project_id}:{len(kw.get('files') or [])}:{kw.get('bytes', '?')}B"[:120])
+        return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps(out, ensure_ascii=False))], isError=not ok)
+
+    if _request_service() is not None:
+        return done(False, code="forbidden", error="서비스 PAT 로는 부르지 않는다 — 넣는 자리가 사람의 입력 폴더다")
+    if not caller:
+        return done(False, code="no_identity", error="신원이 없다", detail="포털 PAT(이메일이 든 것)로 게이트웨이에 붙어야 한다")
+    if not isinstance(files, list) or not isinstance(raw_items, list) or bool(session_id) == bool(project_id) \
+            or bool(session_id) != bool(files) or bool(project_id) != bool(raw_items):
+        return done(False, code="bad_args", error="출처를 하나만 준다 — DynaForge 면 session_id + files, StepForge 면 project_id + items")
+    if len(files) > CLUSTER_IN_MAX or len(raw_items) > CLUSTER_IN_MAX:
+        return done(False, code="bad_args", error=f"한 번에 {CLUSTER_IN_MAX}개까지 넣는다")
+    if session_id and not _DF_ID.fullmatch(session_id):
+        return done(False, code="bad_args", error="session_id 꼴이 아니다", detail="DynaForge list_sessions 의 id")
+    names = list(dict.fromkeys(str(x or "").strip() for x in files))
+    items: list[dict] = []
+    for it in raw_items:
+        kind = str(it.get("kind") or "").strip() if isinstance(it, dict) else ""
+        fn = str(it.get("filename") or "").strip() if kind else ""
+        if not kind or (fn and not _DF_SEG.fullmatch(fn)):
+            return done(False, code="bad_args", error="items 의 줄마다 kind 가 필요하고 filename 은 영숫자로 시작하는 64자 안의 이름이다")
+        items.append({"kind": kind, "ref": str(it.get("ref") or "").strip(), "name": fn})
+    # 기저 머리는 짝 변위장 없이는 쓰지 못한다 — 빠뜨렸으면 허브가 더한다
+    fields = {i["ref"] for i in items if i["kind"] == "morph_basis_field"}
+    items += [{"kind": "morph_basis_field", "ref": i["ref"], "name": ""} for i in items if i["kind"] == "morph_basis" and i["ref"] not in fields]
+    if not _cluster_in_on() or not _smarttwin_rest_base():
+        return done(False, code="not_configured", error="SmartTwin 사람별 위임이 설정되지 않았다",
+                    detail=f"게이트웨이 heax_registry.per_user_sso.{CHAIN_SMARTTWIN} — provision.env 의 PER_USER_SSO_APPS 에 {CHAIN_SMARTTWIN}:SMARTTWIN, 그리고 SMARTTWIN_SSO_*")
+    source = DF_XFER_SITE if session_id else STE_UPLOAD_SOURCE
+    for site in (source, CHAIN_SMARTTWIN):
+        if not _backend_allowed(site, groups):
+            return done(False, code="forbidden", error=f"forbidden: {site}", detail=_deny_text(site, groups))
+    tmps: list = []
+    try:
+        with anyio.fail_after(DF_XFER_TIMEOUT_S):
+            if session_id:
+                conf = REST.get(DF_XFER_SITE)
+                if not conf or credential_mode(conf) != "per_user" or str(conf.get("per_user")) not in PER_USER_SSO:
+                    return done(False, code="not_configured", error="DynaForge 사람별 REST 가 설정되지 않았다", detail=f"게이트웨이 rest.{DF_XFER_SITE}(per_user)")
+                staged = await _df_stage(_ChainIO(caller, groups), session_id, names, tmps)
+            else:
+                dl = _rt_exposed(STE_UPLOAD_SOURCE, "download_artifact")
+                if dl is None:
+                    return done(False, code="upstream", retry=True, error="StepForge 가 이 게이트웨이에 붙어 있지 않다")
+                staged = await _sf_stage(dl, project_id, items, tmps)
+            heads, incs = await anyio.to_thread.run_sync(_cluster_set_check, staged)
+            folder = "" if len(staged) == 1 else hashlib.sha256("\n".join(sorted(f"{s['name']}:{s['sha256']}" for s in staged)).encode()).hexdigest()[:12]
+            put = await _cluster_put(staged, caller, folder)
+    except _SteUploadAbort as e:
+        return done(False, code="refused", error=str(e.args[0]), **({"detail": e.args[1]} if len(e.args) > 1 else {}))
+    except _dc.Refused as e:
+        return done(False, code=e.code, error=e.why)
+    except _dc.Later as e:
+        return done(False, code="upstream", retry=True, error=str(e))
+    except TimeoutError:
+        return done(False, code="upstream", retry=True, error=f"{DF_XFER_TIMEOUT_S:g}초 안에 옮기지 못했다(GATEWAY_DF_XFER_TIMEOUT_S)")
+    except httpx.HTTPError as e:
+        return done(False, code="upstream", retry=True, error=f"DynaForge · SmartTwin 에 닿지 않았다 — {_clip(e, 200) or type(e).__name__}")
+    finally:
+        for f in tmps:
+            try:
+                f.close()
+            except Exception:  # noqa: BLE001 — 임시 파일 닫기 실패가 답을 바꾸지 않는다
+                pass
+    create = _rt_exposed(CHAIN_SMARTTWIN, "study_create") or "study_create"
+    if heads:
+        paths = [p["path"] for p in put if p["name"] in heads]
+        nxt = f"{create} 의 evaluator(kind dynaforge_kcr) 에 bases: {json.dumps(paths, ensure_ascii=False)} — 기준 덱(deck)도 이 도구로 넣는다"
+    else:
+        nxt = f"덱이면 {create} 의 evaluator(kind dynaforge_kcr) deck 에 path 를 그대로 준다" + (" — 인클루드가 있어 flatten_includes: true" if incs else "")
+    return done(True, files=put, **({"folder": folder} if folder else {}), bytes=sum(p["bytes"] for p in put), next=nxt)
 
 
 # ── 설계 후보 → 설계안 → 이월 → DynaForge 덱 → 해석 → 연구 원장(HWAXPortal docs/cad-revision-loop/hb-rl4-design.md · 결정 RL-D41) ──────────
@@ -13513,6 +13775,8 @@ def _local_tools() -> list[types.Tool]:
         local.append(ARTIFACT_TO_DF_TOOL)
     if DF_XFER_SITE in REST and SF_REST_SITE in REST:      # 두 REST 다리가 다 있을 때만(HB-RL1b — 단언 설정은 부를 때 까닭과 함께 막는다)
         local += [DF_DECK_TO_SF_TOOL, DF_HOTSPOTS_TO_SF_TOOL, *CHAIN_TOOLS]
+    if _cluster_in_on():                       # SmartTwin 사람별 위임이 켜진 박스에서만(RL-D46)
+        local.append(TO_CLUSTER_TOOL)
     return local
 
 
@@ -16545,7 +16809,8 @@ _LOCAL_READ = frozenset({SEARCH_CONV_TOOL.name, LIST_APPS_TOOL.name, SEARCH_TOOL
                          # 이벤트 받기(MCP 현대화 M4) — 안쪽 원천 호출은 그 이름으로 다시 판정된다. 끈 박스에서는 이 이름이 게이트웨이 도구가 아니라 넣지 않는다
                          *([EVENTS_POLL_TOOL.name] if EVENTS_ON and EVENTS_TOOL_ON else [])})
 _ROUTINE_NAMES = frozenset(t.name for t in ROUTINE_TOOLS)
-_LOCAL_XFER = frozenset(t.name for t in (ARTIFACT_TO_STE_TOOL, ARTIFACT_TO_DF_TOOL, DF_DECK_TO_SF_TOOL, CARRY_TO_DF_TOOL, *CHAIN_TOOLS))
+_LOCAL_XFER = frozenset(t.name for t in (ARTIFACT_TO_STE_TOOL, ARTIFACT_TO_DF_TOOL, DF_DECK_TO_SF_TOOL, CARRY_TO_DF_TOOL, TO_CLUSTER_TOOL,
+                                              *CHAIN_TOOLS))
 
 
 # 진행 중인 CallTool 수 — 재기동 때 이것이 0 이 될 때까지 짧게 기다린다(_GracefulServer, HG-11).
@@ -16771,6 +17036,8 @@ async def _call_tool_body(name: str, arguments: dict):
         return await _dynaforge_hotspots_to_step_forge(arguments or {})
     if name == CARRY_TO_DF_TOOL.name:
         return await _carryover_to_dynaforge(arguments or {})
+    if name == TO_CLUSTER_TOOL.name:
+        return await _artifact_to_cluster_input(arguments or {})
     if name == CHAIN_DECKS_TOOL.name:
         return await _design_candidates_to_decks(arguments or {})
     if name == CHAIN_EVAL_TOOL.name:
@@ -17242,7 +17509,8 @@ def _bearer_gate(app, pat_verifier=None):
                         GAS_TRANSPORT_TOOL, RELIAB_TOOL, RA_REPORT_FORMAT_TOOL, *PROCEDURE_TOOLS, *_res_tools(), *_ix_tools(),
                         *([ARTIFACT_TO_STE_TOOL] if STE_UPLOAD_SITE in REST else []),
                         *([ARTIFACT_TO_DF_TOOL] if DF_XFER_SITE in REST else []),
-                        *([DF_DECK_TO_SF_TOOL, DF_HOTSPOTS_TO_SF_TOOL, *CHAIN_TOOLS] if DF_XFER_SITE in REST and SF_REST_SITE in REST else [])):
+                        *([DF_DECK_TO_SF_TOOL, DF_HOTSPOTS_TO_SF_TOOL, *CHAIN_TOOLS] if DF_XFER_SITE in REST and SF_REST_SITE in REST else []),
+                        *([TO_CLUSTER_TOOL] if _cluster_in_on() else [])):
                 _map.setdefault(_lt.name, "_gateway")
             if ARG_SCORE_NESTED:
                 # 도구 수 맞추기(M0) — tools/list 가 내는 로컬 도구 전부(_local_tools — REST 다리 rest_catalog · rest_call 포함)를 싣는다. 손 목록에서

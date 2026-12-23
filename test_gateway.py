@@ -6,6 +6,7 @@ import mcp.types as types
 import pytest
 
 import gateway as gw
+import test_design_chain as tdc      # 세 앱의 가짜를 배선 시험이 함께 쓴다
 
 
 @pytest.fixture(autouse=True)
@@ -45,6 +46,9 @@ def _no_prod_audit(monkeypatch, tmp_path):
     monkeypatch.setattr(gw, "_FIG_SWEEP", {"on": False, "added": set(), "dropped": set()})
     monkeypatch.setattr(gw, "_FIG_LIMITER", {"lim": None})
     # 결과 손잡이 원문 폴더도 같다 — 안 걸면 시험이 박스의 데이터 루트(/data/svc/mcp-gateway/results)나 리포 옆 폴더에 원문을 쌓는다. 표도 시험마다 새것이다
+    # 설계 후보 사슬의 표도 같다 — 안 걸면 시험의 사슬이 박스의 데이터 루트(design-chains.sqlite)에 남는다
+    monkeypatch.setattr(gw, "CHAIN_DB", tmp_path / "design-chains.sqlite")
+    monkeypatch.setattr(gw, "_CHAIN_TASKS", {})
     monkeypatch.setattr(gw, "RES_DIR", tmp_path / "results")
     monkeypatch.setattr(gw, "_RES_META", {})
     monkeypatch.setattr(gw, "_RES_KEY", {})
@@ -185,7 +189,7 @@ def test_visible_tools(monkeypatch):
                               gw.BROWSE_EXPERTS_TOOL, gw.USE_EXPERTS_TOOL, gw.VERIFY_TOOL,
                               gw.REST_CATALOG_TOOL, gw.REST_CALL_TOOL, *gw.ROUTINE_TOOLS, *gw.INSIGHT_TOOLS,
                               *gw.FIGURE_TOOLS, gw.KIT_GET_TOOL, gw.ONTO_LOOKUP_TOOL, gw.ARTIFACT_TO_STE_TOOL, gw.ARTIFACT_TO_DF_TOOL,
-                              gw.DF_DECK_TO_SF_TOOL, gw.DF_HOTSPOTS_TO_SF_TOOL,
+                              gw.DF_DECK_TO_SF_TOOL, gw.DF_HOTSPOTS_TO_SF_TOOL, *gw.CHAIN_TOOLS,
                               gw.GAS_TRANSPORT_TOOL, gw.RELIAB_TOOL, gw.RA_REPORT_FORMAT_TOOL, *gw.PROCEDURE_TOOLS)}
 
     def seen(groups):
@@ -3543,6 +3547,7 @@ async def _no_send(self, request, **kw):
 httpx.AsyncClient.send = _no_send
 httpx2.AsyncClient.send = _no_send
 import gateway as gw
+import test_design_chain as tdc      # 세 앱의 가짜를 배선 시험이 함께 쓴다
 import rest_proxy
 at_import = len(made)
 urls = json.loads(sys.argv[1])
@@ -3848,6 +3853,7 @@ def test_포털이_거두었다고_알린_뒤의_불통은_거두기_전_권한�
 _LIMITS_PROBE = r'''
 import json
 import gateway as gw
+import test_design_chain as tdc      # 세 앱의 가짜를 배선 시험이 함께 쓴다
 out = {n: getattr(gw, n) for n in dir(gw)
        if n.isupper() and isinstance(getattr(gw, n), (int, float)) and not isinstance(getattr(gw, n), bool)}
 out["_line"] = gw._limits_line()
@@ -4899,6 +4905,7 @@ _HG24_GW_PROBE = """
 import json, os, sys
 sys.path.insert(0, os.environ["HG24_REAL_GW"])
 import gateway as gw
+import test_design_chain as tdc      # 세 앱의 가짜를 배선 시험이 함께 쓴다
 print("HG24=" + json.dumps({"line": gw._limits_line(), "rat": os.environ.get("RAT_TOKEN"), "jwks": os.environ.get("GATEWAY_JWKS_TIMEOUT")}))
 """
 
@@ -18888,6 +18895,7 @@ def _p_search(monkeypatch, tmp_path, submit_desc="잡을 낸다."):
     route = {("zz_guide" if n == "guide" else n): v for n, v in gw.route.items()}
     monkeypatch.setattr(gw, "exposed_tools", tools + [extra])
     monkeypatch.setattr(gw, "route", {**route, "drop_report": ("st", "drop_report")})
+    monkeypatch.setattr(gw, "REST", {})                    # 박스 설정의 REST 다리에 딸린 로컬 도구(낙하 해석 사슬 등)가 이 작은 카탈로그에 끼지 않게
     monkeypatch.setattr(gw, "DISCOVERED_META", {"sf": {"label": "StepForge", "description": ""}, "ra": {"label": "Report Archive", "description": ""}})
     _no_embed(monkeypatch)
 
@@ -21257,7 +21265,14 @@ def test_HB_RL3_목적_표에_설계_반복_묶음_둘이_있다():
              (DF, "deck_variants"), (DF, "promote_variant")]
     assert [vs.index(x) for x in order] == sorted(vs.index(x) for x in order), vs
     assert {tuple(x) for x in v["confirm_writes"]} == {x for x in vs if x[1] in ("save_design_space", "run_job", "artifact_to_dynaforge_session",
-                                                                                  "deck_variants", "promote_variant")}
+                                                                                  "deck_variants", "promote_variant", *(t.name for t in gw.CHAIN_TOOLS))}
+    # 후보 → 덱 → 해석 → 연구 원장 사슬(RL-D41) — 세 묶음이 같은 도구 둘로 닫힌다
+    decks, evals = (("_gateway", t.name) for t in gw.CHAIN_TOOLS)
+    assert fs[-1] == decks and vs.index((SF, "save_design_space")) < vs.index(decks) < vs.index((SF, "run_job")) and vs[-1] == evals, (fs, vs)
+    u = P["design-study"]
+    us = [(s["backend"], s["tool"]) for s in u["steps"]]
+    assert us.index(("smart-twin-mcp", "study_create")) < us.index(decks) < us.index(evals) < us.index(("smart-twin-mcp", "study_result")), us
+    assert {tuple(x) for x in u["confirm_writes"]} == {x for x in us if x[1] in ("study_create", "study_tick")} | {decks, evals}
 
 
 # ── DynaForge 세션 덱 → StepForge 덱 등록 dynaforge_deck_to_step_forge(HWAXPortal docs/cad-revision-loop HB-RL1b) ─────────────────────────
@@ -21959,11 +21974,434 @@ def test_HB_RL1b_StepForge_OpenAPI_를_못_받으면_모름이라_그대로_넣�
     assert err is False and out["deck_id"].startswith("d-") and len(rec["openapi"]) == 3, out
 
 
-def test_읽기_전용_토큰은_서버끼리_옮기는_쓰기_도구를_부르지_못한다():
-    """로컬 도구라 경로가 없어 읽기 판정이 「없는 도구」 로 지나쳤다 — 안쪽은 앱의 REST 로 바로 쓴다(ste 업로드 · DynaForge 세션 · StepForge 등록)."""
-    for name in ("artifact_to_ste_upload", "artifact_to_dynaforge_session", "dynaforge_deck_to_step_forge", gw.CARRY_TO_DF_TOOL.name):
-        assert gw._readonly_denial(name, {}).startswith("read_only:"), name
+# ── 설계 후보 사슬 design_candidates_to_decks · design_decks_evaluate(HWAXPortal docs/cad-revision-loop/hb-rl4-design.md · RL-D41) ──────────
+# 표 · 걸음은 test_design_chain.py 가 본다. 여기는 배선이다 — 앱 부르기 · 신원 · REST 파생 · 뒤에서 돌리기 · 답의 꼴.
+class _ChainApps(tdc.Apps):
+    """세 앱의 가짜 — 이월 묶음은 진짜 바이트로 두고(plan_key = plan.json 의 지문) DynaForge 세션 · 파생은 REST 로 답한다."""
+
+    def __init__(self):
+        super().__init__()
+        self.http, self.derives, self.derive_answer, self.http_answer, self.hold, self.tool_answer = [], [], None, None, None, {}
+
+    def plan(self, vid: str) -> bytes:
+        frag = b"*KEYWORD\n*NODE\n1,0.,0.,0.\n*END\n" + vid.encode()
+        return json.dumps({"format": "stepforge-carryover-plan", "version": 2, "cad": {"new": {"project_id": f"v{vid[:6]}"}}, "added": [{"path": "x"}],
+                           "files": {"fragment_3.k": {"sha256": hashlib.sha256(frag).hexdigest(), "bytes": len(frag)}}}).encode()
+
+    def vid(self, project: str) -> str:
+        return next(i for i in tdc.dc_ids(self) if f"v{i[:6]}" == project)
+
+    async def sf_variant_batch_result(self, a):
+        got = await super().sf_variant_batch_result(a)
+        for r in got["rows"]:
+            for c in r["carryover"]:
+                if c.get("plan_key") == r["candidate"]:
+                    c["plan_key"] = hashlib.sha256(self.plan(r["candidate"])).hexdigest()[:12]
+        return got
+
+    async def sf_carryover_report(self, a):
+        assert a["project_id"] == "p1" and a["limit"] == 1
+        return {"build": {"plan": f"{self.vid(a['other_project_id'])}aa"}}
+
+    async def sf_download_artifact(self, a):
+        assert a["project_id"] == "p1", "묶음은 바탕 과제 밑에 있다"
+        vid = a["ref"][:12]
+        data = self.plan(vid) if a["kind"] == "carryover_plan" else b"*KEYWORD\n*NODE\n1,0.,0.,0.\n*END\n" + vid.encode()
+        off = int(a.get("offset") or 0)
+        return {"kind": a["kind"], "ref": a["ref"], "filename": "plan.json" if a["kind"] == "carryover_plan" else "fragment_3.k", "bytes": len(data), "offset": off,
+                "chunk_bytes": len(data) - off, "more_after": 0, "file_sha256": hashlib.sha256(data).hexdigest(), "data_base64": base64.b64encode(data[off:]).decode()}
+
+    async def handle(self, req: httpx.Request) -> httpx.Response:
+        path = req.url.path.removeprefix("/api/v1/sessions/")
+        self.http.append((req.method, path, dict(req.headers)))
+        if self.http_answer and (r := self.http_answer(req, len(self.http))) is not None:
+            return r
+        if req.method == "POST" and path == "PRIOR/derive":
+            parts = _d2s_parse(req, await req.aread())
+            self.derives.append(parts)
+            if self.derive_answer and (r := self.derive_answer(len(self.derives))) is not None:
+                return r
+            pk = hashlib.sha256(next(c for n, _f, c in parts if n == "plan")).hexdigest()[:12]
+            self.sessions[f"S{pk[:6]}"] = {"mine": True, "files": [{"id": 1, "kind": "input", "filename": "main.k", "sha256": "a" * 64}]}
+            return httpx.Response(201, json={"data": {"session_id": f"S{pk[:6]}", "created": True, "state": "final", "job_state": "queued"}})
+        if req.method == "GET" and "/files/" in path:
+            return httpx.Response(200, json=self.reports[int(path.split("/")[2])])
+        s = self.sessions.get(path) if req.method == "GET" else None
+        return httpx.Response(200, json={"data": s}) if s else httpx.Response(404, json={"message": "없다"})
+
+
+def _stmc_wrap(inner, *, code=None, stderr=""):
+    """SmartTwin MCP 답의 꼴 — runner.RunResult.to_dict() 에 도구 이름을 얹은 것(그 리포 server._DirectTool)."""
+    ok = isinstance(inner, dict) and inner.get("ok") is True
+    return {"tool": "study@1.0.0", "ok": ok, "exit_code": (0 if ok else 1) if code is None else (code if code != "none" else None),
+            "stdout": json.dumps(inner, ensure_ascii=False) if inner else "", "stderr": stderr, "result": inner, "transport": "local", "command": "bash script.sh"}
+
+
+_CHAIN_APP = {"heax-step_forge": "sf", "heax-kooremapper_mcp": "df", "smart-twin-mcp": "st"}
+
+
+def _chain_kit(monkeypatch, *, user="a@x.com", service=None, allowed=lambda k: True):
+    app = _ChainApps()
+    monkeypatch.setitem(gw.REST, "dyna-forge", {"base": "http://df.test", "per_user": "kooremapper_mcp"})
+    monkeypatch.setitem(gw.REST, "step-forge", {"base": "http://hub.test", "inject": {"header": "authorization", "value": "x"}})
+    monkeypatch.setitem(gw.PER_USER_SSO, "kooremapper_mcp", {})
+    names = [(b, m[3:]) for b, pre in _CHAIN_APP.items() for m in dir(app) if m.startswith(pre + "_")]
+    monkeypatch.setattr(gw, "route", {f"{b[-4:]}__{t}": (b, t) for b, t in names})
+    monkeypatch.setattr(gw, "_request_user", lambda: user)
+    monkeypatch.setattr(gw, "_request_groups", lambda: [])
+    monkeypatch.setattr(gw, "_request_service", lambda: service)
+    monkeypatch.setattr(gw, "_backend_allowed", lambda k, g: allowed(k))
+    monkeypatch.setattr(gw, "CHAIN_POLL_S", 0.0)
+    app.mints = []
+
+    async def mint(app_id, email):
+        app.mints.append((app_id, email))
+        return "tok-1", None
+
+    async def user_pat(app_id, email, *, stale=None, notes=None):
+        app.mints.append((app_id, email, stale))
+        return "tok-2"
+    monkeypatch.setattr(gw, "_rest_mint", mint)
+    monkeypatch.setattr(gw, "_user_pat", user_pat)
+    monkeypatch.setattr(gw, "_forget_user_pat", lambda *a: None)
+
+    async def body(name, args):
+        backend, tool = gw.route[name]
+        if app.hold and tool in app.hold[0]:
+            await app.hold[1].wait()
+        raw = app.tool_answer.get(tool)
+        if raw is not None:
+            text, err = raw
+            return types.CallToolResult(content=[types.TextContent(type="text", text=text)], isError=err)
+        try:
+            out, err = await getattr(app, f"{_CHAIN_APP[backend]}_{tool}")(json.loads(json.dumps(args))), False
+            app.calls.append((tool, args))
+        except tdc.Refused as e:
+            out, err = {"error": e.code, "detail": e.why}, True
+        if backend == "smart-twin-mcp":                       # 진짜 실행기는 스크립트 답을 봉투에 싼다(실패도 isError 없이)
+            out, err = _stmc_wrap(out), False
+        return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps(out, ensure_ascii=False))], isError=err)
+    monkeypatch.setattr(gw, "_call_tool_body", body)
+
+    class _H(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request):
+            return await app.handle(request)
+    monkeypatch.setattr(gw.httpx, "AsyncClient", lambda **kw: _REAL_ASYNC_CLIENT(transport=_H(), **kw))
+    return app
+
+
+async def _chain_tool(fn, **a):
+    res = await fn(a)
+    out = json.loads(res.content[0].text)
+    assert out["ok"] is (not res.is_error)
+    return out
+
+
+def _decks(**a):
+    return asyncio.run(_chain_tool(gw._design_candidates_to_decks, **a))
+
+
+def _evals(**a):
+    return asyncio.run(_chain_tool(gw._design_decks_evaluate, **a))
+
+
+_CHAIN_ARGS = {"project_id": "p1", "space": "main", "candidates": [{"values": {"rib_t": 1.2, "n_rib": 4}}, {"values": {"rib_t": 0.8, "n_rib": 4}}]}
+
+
+def test_RL_D41_후보에서_덱까지_한_부름에_잇고_파생은_그_사람_자격으로_설계안_과제에_묶는다(monkeypatch):
+    open(gw.AUDIT_PATH, "w").close()
+    app = _chain_kit(monkeypatch)
+    out = _decks(**_CHAIN_ARGS)
+    assert out["settled"] is True and out["counts"] == {"ready": 2} and "working" not in out and "stopped" not in out, out
+    assert gw.CHAIN_EVAL_TOOL.name in out["next"] and len(app.derives) == 2
+    for parts in app.derives:
+        form = {n: c.decode() for n, f, c in parts if n not in ("plan", "files")}
+        plan = json.loads(next(c for n, _f, c in parts if n == "plan"))
+        assert json.loads(form["linked_cad"]) == plan["cad"]["new"] and form["rebind"] == "geometric" and form["name"].startswith("[설계안] main-"), form
+        assert "dev_rev" not in form, "개발 단계는 앞 세션 것을 물려받는다"
+        assert [f for n, f, _c in parts if n == "files"] == ["fragment_3.k"]
+    assert all(h["authorization"] == "Bearer tok-1" and h["x-forwarded-user"] == "a@x.com" for _m, _p, h in app.http)
+    assert all(m[:2] == ("kooremapper_mcp", "a@x.com") for m in app.mints)
+    again = _decks(chain_id=out["chain_id"])
+    assert again["rows"] == out["rows"] and app.n("run_job") == 1 and len(app.derives) == 2, "다 된 사슬은 앱을 다시 부르지 않는다"
+    assert '"design_candidates_to_decks"' in open(gw.AUDIT_PATH, encoding="utf-8").read()
+
+
+def test_RL_D41_남의_사슬은_없는_사슬이고_인자_없이_부르면_내_최근_사슬을_준다(monkeypatch):
+    _chain_kit(monkeypatch)
+    cid = _decks(**_CHAIN_ARGS)["chain_id"]
+    assert [r["chain_id"] for r in _decks()["recent"]] == [cid]
+    _chain_kit(monkeypatch, user="b@x.com")
+    for out in (_decks(chain_id=cid), _evals(chain_id=cid, profile="p"), _decks(chain_id="../x"), _decks(chain_id="dc_zz")):
+        assert out["code"] == "no_chain" and out["recent"] == [], out
+    assert _decks()["recent"] == []
+
+
+@pytest.mark.parametrize("kw, code", [
+    ({"service": {"job": "auto-pipeline"}}, "forbidden"), ({"user": ""}, "no_identity"), ({"allowed": lambda k: k != "heax-step_forge"}, "forbidden"),
+    ({"allowed": lambda k: k != "dyna-forge"}, "forbidden")])
+def test_RL_D41_서비스_신원_없음_권한_없음은_앱을_부르기_전에_막는다(monkeypatch, kw, code):
+    app = _chain_kit(monkeypatch, **kw)
+    for out in (_decks(**_CHAIN_ARGS), _evals(chain_id="dc_" + "0" * 20, profile="p")):
+        assert out["code"] == code, out
+    assert app.calls == [] and app.http == []
+
+
+@pytest.mark.parametrize("kw", [
+    {"project_id": "p1"}, {"project_id": "../p", "space": "main", "candidates": [{"values": {}}]}, {"project_id": "p1", "space": "main"},
+    {**_CHAIN_ARGS, "study_dir": "/s"}, {**_CHAIN_ARGS, "confirm": "best"}, {**_CHAIN_ARGS, "deck_id": "zz"}, {**_CHAIN_ARGS, "wait_s": "많이"},
+    {**_CHAIN_ARGS, "candidates": {"values": {}}}, {"project_id": "p1", "space": "main", "study_dir": "/s", "deck_variables": [{"name": "t"}]}])
+def test_RL_D41_시작_인자가_틀리면_아무_앱도_부르지_않는다(monkeypatch, kw):
+    app = _chain_kit(monkeypatch)
+    out = _decks(**kw)
+    assert out["code"] == "bad_args" and app.calls == [] and app.http == [], out
+
+
+def test_RL_D41_앞_세션의_주인이_아니면_설계안을_짓지_않는다(monkeypatch):
+    app = _chain_kit(monkeypatch)
+    app.sessions["PRIOR"]["mine"] = False
+    out = _decks(**_CHAIN_ARGS)
+    assert out["code"] == "prior_not_mine" and out["session_id"] == "PRIOR" and app.n("run_job") == 0
+    del app.sessions["PRIOR"]
+    assert _decks(**_CHAIN_ARGS)["code"] == "no_session" and app.n("run_job") == 0
+
+
+def test_RL_D41_토큰이_거절되면_한_번_새로_받고_결과를_모르는_실패는_다시_하라고_말한다(monkeypatch):
+    app = _chain_kit(monkeypatch)
+    app.http_answer = lambda req, n: httpx.Response(401) if req.headers["authorization"] == "Bearer tok-1" else None
+    assert _decks(**_CHAIN_ARGS)["settled"] is True and ("kooremapper_mcp", "a@x.com", "tok-1") in app.mints
+    app = _chain_kit(monkeypatch)
+    for status in (429, 503):
+        app.http_answer = lambda req, n, s=status: httpx.Response(s)
+        out = _decks(**{**_CHAIN_ARGS, "candidates": [{"values": {"rib_t": 1.9}}]})
+        assert (out["code"], out["retry"]) == ("upstream", True) and app.n("run_job") == 0, out
+
+
+def test_RL_D41_앱의_거절과_불통을_가른다(monkeypatch):
+    app = _chain_kit(monkeypatch)
+    for text, code in (("backend heax-step_forge unavailable: x", "upstream"), ("backend heax-step_forge: design_space 이 600초 안에 답하지 않았다", "upstream"),
+                       ("Error executing tool design_space: Backend returned HTTP 502 (non-JSON)", "upstream"),
+                       ("Error executing tool design_space: 설계 공간 main 이 없다", "refused"),
+                       ('{"error": "no_space", "detail": "그 공간이 없다"}', "no_space"), ("forbidden: design_space — 권한", "refused")):
+        app.tool_answer["design_space"] = (text, True)
+        out = _decks(**_CHAIN_ARGS)
+        assert out["code"] == code and out.get("retry", False) is (code == "upstream") and "Error executing" not in out["error"], (text, out)
+    del app.tool_answer["design_space"]
+    monkeypatch.setattr(gw, "route", {k: v for k, v in gw.route.items() if v[1] != "design_space"})
+    assert _decks(**_CHAIN_ARGS)["code"] == "tool_missing"
+    monkeypatch.setitem(gw.backends, "heax-step_forge", type("B", (), {"session": None})())
+    assert _decks(**_CHAIN_ARGS)["code"] == "upstream", "연결이 끊긴 앱은 판이 낡은 것이 아니다"
+
+
+@pytest.mark.parametrize("wrapped, code, again", [
+    (_stmc_wrap({"ok": False, "rc": 2, "result": {"error": "no_study", "why": "연구가 없다"}, "next_tool": None}), "no_study", False),
+    (_stmc_wrap({"ok": False, "reason": "연구 폴더는 작업 영역 안이어야 한다"}), "study_failed", False),
+    (_stmc_wrap({"ok": False, "reason": "KooChainRun study 가 300초 안에 끝나지 않았다 — 다음 tick 이 멈춘 후보부터 잇는다"}), "upstream", True),
+    (_stmc_wrap(None, code="none", stderr="timeout after 310s"), "upstream", True),
+    (_stmc_wrap(None, code=255, stderr="ssh: connect to host h port 22"), "upstream", True),
+    (_stmc_wrap(None, code="none", stderr="missing env vars: STMC_X"), "tool_failed", False),
+    (_stmc_wrap(None, code=127, stderr="KooChainRun: not found"), "tool_failed", False),
+    ({"ok": False, "error": "'view' is not one of ['summary', 'full']", "tool": "study_status@1.0.0"}, "study_failed", False)])
+def test_RL_D41_연구_도구의_실패는_봉투를_벗겨_까닭째_말한다(monkeypatch, wrapped, code, again):
+    app = _chain_kit(monkeypatch)
+    app.tool_answer["study_status"] = (json.dumps(wrapped, ensure_ascii=False), False)
+    out = _decks(project_id="p1", space="main", study_dir="/s/one", n=2)
+    inner = wrapped.get("result") or {}
+    want = (inner.get("result") or {}).get("why") or inner.get("reason") or wrapped.get("stderr") or wrapped["error"]
+    assert (out["code"], out.get("retry", False)) == (code, again) and want[:20] in out["error"] and app.n("variant_batch") == 0, out
+
+
+def test_RL_D41_파생의_거절은_줄에_적고_계획이_바뀌면_이월_줄을_다시_읽는다(monkeypatch):
+    app = _chain_kit(monkeypatch)
+    app.derive_answer = lambda n: httpx.Response(409, json={"message": "덱이 없다", "data": {"error": "deck_not_found"}})
+    out = _decks(**_CHAIN_ARGS)
+    assert out["counts"] == {"failed": 2} and out["rows"][0]["fault"] == "system" and "덱이 없다" in out["rows"][0]["why"], out
+    app.derive_answer = lambda n: httpx.Response(503) if n == 3 else None
+    out = _decks(chain_id=out["chain_id"], retry_failed=True)
+    assert out["counts"] == {"ready": 2} and app.n("run_job") == 1, "파생부터 다시 — 설계안은 다시 짓지 않는다"
+    app = _chain_kit(monkeypatch, user="c@x.com")
+    real, first = app.plan, []
+    app.plan = lambda vid: real(vid)[:-1] + b', "note": 1}' if first else real(vid)       # 줄을 읽은 뒤 계획을 다시 지었다
+    orig = app.sf_carryover_report
+
+    async def report(a):
+        first.append(1)
+        return await orig(a)
+    app.sf_carryover_report = report
+    out = _decks(**_CHAIN_ARGS)
+    assert out["counts"] == {"ready": 2} and len(app.derives) == 2, "옛 계획으로는 넘기지 않고 새 열쇠로 넘긴다"
+
+
+def test_RL_D41_부른_쪽은_wait_s_만_기다리고_걸음은_뒤에서_끝난다(monkeypatch):
+    app = _chain_kit(monkeypatch)
+
+    async def go():
+        app.hold = ({"job_status"}, asyncio.Event())
+        first = await _chain_tool(gw._design_candidates_to_decks, **_CHAIN_ARGS, wait_s=0)
+        cid = first["chain_id"]
+        assert first["working"] is True and first["counts"] == {"queued": 2} and first["settled"] is False and cid in first["next"], first
+        both = await _chain_tool(gw._design_candidates_to_decks, chain_id=cid, wait_s=0)
+        assert both["working"] is True and len(gw._CHAIN_TASKS) == 1, "같은 사슬에 걸음은 하나뿐이다"
+        busy = await _chain_tool(gw._design_candidates_to_decks, chain_id=cid, wait_s=0, retry_failed=True)
+        assert (busy["code"], busy["retry"]) == ("busy", True)
+        assert (await _chain_tool(gw._design_decks_evaluate, chain_id=cid, profile="fast", wait_s=0))["code"] == "busy" and app.n("auto_submit") == 0
+        app.hold[1].set()
+        await asyncio.gather(*gw._CHAIN_TASKS.values())
+        await asyncio.sleep(0)
+        assert gw._CHAIN_TASKS == {}
+        done = gw._dc.Store(gw.CHAIN_DB).get(cid, "a@x.com")
+        assert all(v["state"] != "queued" for v in done["variants"].values()), "부른 쪽이 떠난 뒤에도 표에 남는다"
+        return cid
+    cid = asyncio.run(go())
+    assert _decks(chain_id=cid)["counts"] == {"ready": 2}
+
+
+def test_RL_D41_뒤에서_끝난_실패도_다음_부름이_본다(monkeypatch, caplog):
+    app = _chain_kit(monkeypatch)
+    app.tool_answer["job_status"] = ("backend heax-step_forge unavailable: x", True)
+    out = _decks(**_CHAIN_ARGS, view="state")
+    assert out["stopped"]["code"] == "upstream" and out["stopped"]["retry"] is True and len(out["state"]) <= 300 and "rows" not in out, out
+    del app.tool_answer["job_status"]
+
+    async def boom(a):
+        raise KeyError("x")
+    app.sf_job_status = boom
+    out = _decks(chain_id=out["chain_id"])
+    assert out["stopped"] == {"code": "internal", "why": "게이트웨이 안쪽 오류(KeyError)"}
+    del app.sf_job_status
+    out = _decks(chain_id=out["chain_id"])
+    assert out["counts"] == {"ready": 2} and "stopped" not in out
+
+
+def test_RL_D41_덱을_해석으로_내고_KPI_를_거둬_연구_원장에_적는다(monkeypatch):
+    app = _chain_kit(monkeypatch)
+    app.study["objectives"] = [{"kpi": "stress_part7", "sense": "min"}, {"kpi": "mass_delta_g", "sense": "min"}]
+    app.ask = [tdc.cand(app.study, {"rib_t": 1.2, "n_rib": 4}), tdc.cand(app.study, {"rib_t": 0.8, "n_rib": 4})]
+    cid = _decks(project_id="p1", space="main", study_dir="/s/one", n=2)["chain_id"]
+    assert _evals(chain_id=cid)["code"] == "need_profile" and app.n("auto_check") == 0
+    assert _evals(chain_id=cid, profile="fast", candidates=["zz"])["code"] == "bad_args"
+    assert _evals(chain_id=cid, profile="빠른 것")["code"] == "bad_args" and app.n("auto_check") == 0
+    out = _evals(chain_id=cid, profile="fast", campaign_id="C1", limit=1)
+    assert (out["submitted"], out["left"], out["running"]) == (1, 1, 1) and "1" in out["next"], out
+    out = _evals(chain_id=cid, profile="fast", campaign_id="C1")
+    assert (out["submitted"], out["left"], out["running"]) == (1, 0, 2) and app.told == [], out
+    for r in app.runs.values():
+        r["state"] = "done"
+    out = _evals(chain_id=cid)
+    assert out["told"] == 2 and out["running"] == 0 and "study_result" in out["next"] and app.n("auto_submit") == 2, out
+    kpis = app.told[0][0]["evaluation"]["kpis"]
+    assert kpis["mass_delta_g"]["value"] == 0.25 and kpis["stress_part7"]["criterion"] == {"op": "<", "value": 200}
+    assert app.runs["r1"]["session"].startswith("S") and "submitted" not in out, "상태만 물으면 새로 내지 않는다"
+
+
+def test_RL_D41_갖추지_못한_것이_있으면_내지_않고_말한다(monkeypatch):
+    app = _chain_kit(monkeypatch)
+    cid = _decks(**_CHAIN_ARGS)["chain_id"]
+    app.ready = False
+    out = _evals(chain_id=cid, profile="fast")
+    assert out["submitted"] == 0 and out["missing"][0]["why"] == "stcx 가 꺼져 있다" and "missing" in out["next"] and app.n("auto_submit") == 0, out
+
+
+def test_RL_D41_파생을_넣은_뒤_DynaForge_캐시를_비우고_묶음을_받는_사이_죽은_토큰은_넣기_앞에서_새로_받는다(monkeypatch):
+    app = _chain_kit(monkeypatch)
+    flushed = []
+    monkeypatch.setattr(gw, "_cache_flush_backend", flushed.append)
+    app.http_answer = lambda req, n: httpx.Response(401) if n > 1 and req.headers["authorization"] == "Bearer tok-1" else None
+    out = _decks(**_CHAIN_ARGS)
+    assert out["counts"] == {"ready": 2} and flushed == ["heax-kooremapper_mcp"] * 2, out
+
+
+def test_RL_D41_초안_덱과_실패_적기는_청할_때만이고_한_번에_내는_수는_위끝이_있다(monkeypatch):
+    app = _chain_kit(monkeypatch)
+    app.ask = [tdc.cand(app.study, {"rib_t": x / 100, "n_rib": 4}) for x in range(100, 125)]
+    app.study["objectives"] = [{"kpi": "stress_part7", "sense": "min"}]
+
+    async def lineage(a):
+        return {"job": {"state": "done"}, "derived_from": {"state": "draft"}, "summary": {}}
+    app.df_session_lineage = lineage
+    cid = _decks(project_id="p1", space="main", study_dir="/s/one", n=25, wait_s=10 ** 9)["chain_id"]
+    out = _decks(chain_id=cid)
+    assert out["counts"] == {"draft": 25} and len(out["rows"]) == 20 and len(_decks(chain_id=cid, cursor=out["next_cursor"])["rows"]) == 5, out["counts"]
+    assert _evals(chain_id=cid, profile="fast")["submitted"] == 0, "초안은 저절로 내지 않는다"
+    out = _evals(chain_id=cid, profile="fast", include_draft=True, limit=10 ** 6)
+    assert (out["submitted"], out["left"]) == (gw._dc.SUBMIT_MAX, 5)
+    for r in app.runs.values():
+        r["state"] = "failed"
+    assert _evals(chain_id=cid)["held"] == {"run_failed": 20} and app.told == []
+    assert _evals(chain_id=cid, tell_failed=True)["told"] == 20 and app.told[0][0]["evaluation"]["status"] == "failed"
+
+
+def test_RL_D41_같은_걸음을_기다리던_둘_가운데_하나만_이어서_돈다(monkeypatch):
+    app = _chain_kit(monkeypatch)
+
+    async def go():
+        cid = (await _chain_tool(gw._design_candidates_to_decks, **_CHAIN_ARGS))["chain_id"]
+        app.hold = ({"auto_check"}, asyncio.Event())
+        first = asyncio.create_task(_chain_tool(gw._design_decks_evaluate, chain_id=cid, profile="fast", limit=1, wait_s=30))
+        await asyncio.sleep(0.05)
+        app.hold[1].set()
+        rest = [asyncio.create_task(_chain_tool(gw._design_decks_evaluate, chain_id=cid, profile="fast", limit=1, wait_s=30)) for _ in range(2)]
+        await asyncio.sleep(0)
+        outs = [await first, *[await t for t in rest]]
+        assert sum(o.get("submitted") or 0 for o in outs) == 2 and app.n("auto_submit") == 2 and [o.get("code") for o in outs].count("busy") == 1, outs
+
+        # 끝난 걸음의 뒤처리가 그 사이 선 새 걸음의 자리를 지우지 않는다
+        doc, ended, hold = gw._dc.Store(gw.CHAIN_DB).get(cid, "a@x.com"), asyncio.Event(), asyncio.Event()
+
+        async def quick(save):
+            ended.set()
+
+        async def slow(save):
+            await hold.wait()
+
+        async def next_one():
+            await ended.wait()
+            return await gw._chain_step(cid, doc, slow, 0)
+        waiter = asyncio.create_task(next_one())
+        await asyncio.sleep(0)
+        await gw._chain_step(cid, doc, quick, 0.05)
+        assert await waiter is True and not gw._CHAIN_TASKS[cid].done()
+        hold.set()
+        await gw._CHAIN_TASKS[cid]
+    asyncio.run(go())
+
+
+def test_RL_D41_두_REST_다리가_있을_때만_목록에_있고_목록_지도_점수판이_같다(monkeypatch):
+    monkeypatch.setitem(gw.REST, "dyna-forge", {"base": "http://df.test", "per_user": "kooremapper_mcp"})
+    monkeypatch.setitem(gw.REST, "step-forge", {"base": "http://hub.test"})
+    names = {t.name for t in gw.CHAIN_TOOLS}
+    tools = {t.name: t for t in gw._local_tools()}
+    assert names <= set(tools) and names <= set(_gate_call(monkeypatch, "/tools-map")[1]["map"])
+    apps = json.loads(asyncio.run(gw._list_tool_apps({"app": "_gateway", "include_tools": True})).content[0].text)
+    assert names <= set(re.findall(r"design_\w+", json.dumps(apps)))
+    for t in gw.CHAIN_TOOLS:
+        assert t.annotations.read_only_hint is False and t.annotations.idempotent_hint is True
+        assert all(p.get("description") for p in t.input_schema["properties"].values())
+        assert not t.name.startswith(("get_", "list_", "search_", "find_", "query_", "part_", "report_")), "심의 좌석의 자유 조회 접두를 피한다(D-18)"
+    monkeypatch.delitem(gw.REST, "step-forge")
+    assert not names & {t.name for t in gw._local_tools()}
+
+
+def test_RL_D41_읽기_전용_토큰은_서버끼리_옮기는_쓰기_도구를_부르지_못한다():
+    """옮기기 도구는 안쪽에서 앱 REST 로 바로 넣어 도구 판정을 다시 지나지 않는다 — 들머리에서 막지 않으면 읽기 전용 토큰이 쓴다(12-23 에 찾은 구멍)."""
+    for n in ("artifact_to_ste_upload", "artifact_to_dynaforge_session", "dynaforge_deck_to_step_forge", "design_candidates_to_decks", "design_decks_evaluate"):
+        assert gw._readonly_denial(n, {}).startswith("read_only: "), n
     assert gw._readonly_denial("dynaforge_hotspots_to_step_forge", {}) == ""
+    # 읽기도 막힘도 아닌 로컬 도구가 남지 않게 — 새 로컬 쓰기 도구를 더하면 여기서 걸린다
+    for t in gw._local_tools():
+        if gw._readonly_denial(t.name, {}) == "" and t.name not in gw._LOCAL_READ:
+            assert t.annotations and t.annotations.read_only_hint is True or t.name in ("invoke_tool", "rest_call"), t.name
+
+
+def test_RL_D41_사슬_표는_체크아웃_밖에_둔다(monkeypatch, tmp_path):
+    monkeypatch.delenv("GATEWAY_DESIGN_CHAIN_DB", raising=False)
+    repo = gw.Path(gw.__file__).resolve().parent
+    monkeypatch.setattr(gw, "AUDIT_PATH", str(repo / "audit.jsonl") if not (repo / "audit.jsonl").is_symlink() else str(repo / "없는-원장.jsonl"))
+    assert gw._chain_db_setting() == repo.with_name(repo.name + "-design-chains") / "design-chains.sqlite"
+    monkeypatch.setattr(gw, "AUDIT_PATH", str(tmp_path / "audit.jsonl"))
+    assert gw._chain_db_setting() == tmp_path / "design-chains.sqlite"
+    monkeypatch.setenv("GATEWAY_DESIGN_CHAIN_DB", str(tmp_path / "y" / "c.sqlite"))
+    assert gw._chain_db_setting() == tmp_path / "y" / "c.sqlite"
 
 
 # ── DynaForge 리포트 핫스폿 → StepForge 수정안 dynaforge_hotspots_to_step_forge(HWAXPortal docs/cad-revision-loop HB-RL4 · RL-D39) ──────────

@@ -46,6 +46,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 # (rest_proxy 는 gateway 를 import 하지 않으므로 이 방향은 순환이 아니다.)
 from rest_proxy import (EXPIRED_BODY, JWKS_TIMEOUT_S, REST_PROXY_UPSTREAM_TIMEOUT_S, PatExpired, allowed_methods, credential_mode,
                         is_read_only)
+import design_chain as _dc                # 설계 후보 사슬의 표와 걸음(HWAXPortal docs/cad-revision-loop HB-RL4) — 표준 라이브러리만 읽는다
 import usage_rollup as _usage_rollup    # 이용 통계 창구의 셈(/usage-rollup) — 표준 라이브러리만 읽는 모듈이다(이 파일을 읽지 않는다)
 
 # 쿼리에 실린 비밀(…/mcp?token=…)이 로그에 평문으로 남지 않게 한다. ODB 는 토큰을 주소 쿼리로 받았고(10-27 에 헤더로 옮겼다 —
@@ -5912,7 +5913,7 @@ async def _list_tool_apps(arguments: dict) -> types.CallToolResult:
     if DF_XFER_SITE in REST:                   # _local_tools 와 같은 조건(HB-RL1a)
         by_app["_gateway"].append(ARTIFACT_TO_DF_TOOL)
     if DF_XFER_SITE in REST and SF_REST_SITE in REST:      # _local_tools 와 같은 조건(HB-RL1b)
-        by_app["_gateway"].extend([DF_DECK_TO_SF_TOOL, DF_HOTSPOTS_TO_SF_TOOL])
+        by_app["_gateway"].extend([DF_DECK_TO_SF_TOOL, DF_HOTSPOTS_TO_SF_TOOL, *CHAIN_TOOLS])
     # 연결이 끊긴 백엔드는 도구가 집계되지 않아 목록에서 통째로 사라진다 — 접근성 점검이
     # 목적이므로 '앱은 있는데 지금 불통'을 보이게 빈 항목으로 채운다.
     for _k in backends:
@@ -9216,6 +9217,59 @@ async def _sf_json(original: str, args: dict) -> dict:
     return await _app_json(STE_UPLOAD_SOURCE, original, args, "StepForge")
 
 
+class _CoPlanChanged(Exception):
+    """받은 이월 계획이 부른 쪽이 본 것이 아니다 — 넘기지 않는다."""
+
+
+class _DeriveRefused(Exception):
+    """DynaForge 가 파생을 받지 않았다 — code(upstream 은 잠시 뒤 다시 · 그 밖은 앱의 낱말) · status · detail."""
+
+    def __init__(self, code: str, status: int, detail: str):
+        super().__init__(f"{code}: {detail}")
+        self.code, self.status, self.detail = code, status, detail
+
+
+async def _co_bundle(dl: str, prev: str, deck_id: str, project_id: str, want_key: str, tmps: list) -> tuple[dict, list[dict]]:
+    """앞 판 과제 prev 의 이월 묶음(새 과제 project_id 것)을 받아 지문을 맞춘다 → (계획, 받은 줄 — 첫 줄이 plan.json). 개정 따라가기(서비스)와
+    설계안 사슬(사람)이 함께 쓴다. 부른 쪽이 본 plan_key 의 계획이 아니면 _CoPlanChanged."""
+    rep = await _sf_json("carryover_report", {"project_id": prev, "deck_id": deck_id, "other_project_id": project_id, "limit": 1})
+    key = str((rep.get("build") or {}).get("plan") or "") if isinstance(rep.get("build"), dict) else ""
+    if not re.fullmatch(r"[A-Za-z0-9]{6,64}", key):
+        raise _CoPlanChanged("이월 보고서에 계획이 없다")
+    plan, staged = await _co_stage(dl, prev, key, tmps)
+    cad = plan.get("cad") if isinstance(plan.get("cad"), dict) else {}
+    new = cad.get("new") if isinstance(cad.get("new"), dict) else {}
+    if staged[0]["sha256"][:12] != want_key or str(new.get("project_id") or "") != project_id:
+        raise _CoPlanChanged("받은 계획이 부른 때의 것이 아니다")
+    return plan, staged
+
+
+async def _co_derive(cli, sess_url: str, headers: dict, staged: list[dict], project_id: str, **extra) -> dict:
+    """받은 묶음을 앞 세션의 파생 연산에 한 요청으로 넘긴다 → 답의 data. linked_cad 는 늘 준다(묶이지 않은 새 세션은 서비스 계정이 못 읽어 다음
+    개정에서 끊긴다 — 계약 §5). extra 는 값이 있는 것만 싣는다(dev_rev · name)."""
+    for s in staged:
+        s["file"].seek(0)
+    form = {"linked_cad": json.dumps({"project_id": project_id}), "rebind": "geometric", **{k: v for k, v in extra.items() if v}}
+    files = [("plan", ("plan.json", staged[0]["file"], "application/json"))]
+    files += [("files", (s["name"], s["file"], "application/octet-stream")) for s in staged[1:]]
+    r = await cli.post(f"{sess_url}/derive", headers=headers, data=form, files=files)
+    try:
+        body = r.json()
+    except ValueError:
+        body = {}
+    got = body.get("data") if isinstance(body, dict) and isinstance(body.get("data"), dict) else {}
+    if r.status_code not in (200, 201) or not got.get("session_id"):
+        word = str(got.get("error") or "")
+        code = "upstream" if _http_again(r.status_code) else (word if re.fullmatch(r"[a-z_]{3,40}", word) else "refused")
+        raise _DeriveRefused(code, r.status_code, _df_detail(r))
+    return got
+
+
+def _http_again(status: int) -> bool:
+    """잠시 뒤 같은 요청이 될 수 있는 상태인가."""
+    return status >= 500 or status in (408, 425, 429)
+
+
 async def _carryover_to_dynaforge(a: dict) -> types.CallToolResult:
     t0 = time.monotonic()
     svc = _request_service()
@@ -9278,36 +9332,17 @@ async def _carryover_to_dynaforge(a: dict) -> types.CallToolResult:
                 if no:
                     return done(False, code=no[0], error=no[1], prior_session_id=prior, **({"status": no[2]} if no[2] else {}))
                 # ③ 묶음 받기 — 전부 받아 지문을 맞춘 뒤에야 넘긴다
-                rep = await _sf_json("carryover_report", {"project_id": prev, "deck_id": deck_id, "other_project_id": project_id, "limit": 1})
-                key = str((rep.get("build") or {}).get("plan") or "") if isinstance(rep.get("build"), dict) else ""
-                if not re.fullmatch(r"[A-Za-z0-9]{6,64}", key):
-                    return done(False, code="plan_changed", error="이월 보고서에 계획이 없다")
-                plan, staged = await _co_stage(dl, prev, key, tmps)
-                cad = plan.get("cad") if isinstance(plan.get("cad"), dict) else {}
-                new = cad.get("new") if isinstance(cad.get("new"), dict) else {}
-                if staged[0]["sha256"][:12] != want_key or str(new.get("project_id") or "") != project_id:
-                    return done(False, code="plan_changed", error="받은 계획이 부른 때의 것이 아니다")
+                plan, staged = await _co_bundle(dl, prev, deck_id, project_id, want_key, tmps)
                 total = sum(s["bytes"] for s in staged)
                 no = await _deck_service_gate(cli, sess_url, dh, prev, derive=True)      # 받는 동안 바뀌었을 수 있다
                 if no:
                     return done(False, code=no[0], error=no[1], prior_session_id=prior, **({"status": no[2]} if no[2] else {}))
-                # ④ 넘기기 — linked_cad 는 늘 준다(묶이지 않은 새 세션은 서비스 계정이 못 읽어 다음 개정에서 끊긴다 — 계약 §5)
-                for s in staged:
-                    s["file"].seek(0)
-                form = {"linked_cad": json.dumps({"project_id": project_id}), "rebind": "geometric", **({"dev_rev": dev_rev} if dev_rev else {})}
-                files = [("plan", ("plan.json", staged[0]["file"], "application/json"))]
-                files += [("files", (s["name"], s["file"], "application/octet-stream")) for s in staged[1:]]
-                r = await cli.post(f"{sess_url}/derive", headers=dh, data=form, files=files)
-                try:
-                    body = r.json()
-                except ValueError:
-                    body = {}
-                got = body.get("data") if isinstance(body, dict) and isinstance(body.get("data"), dict) else {}
-                if r.status_code not in (200, 201) or not got.get("session_id"):
-                    again = r.status_code >= 500 or r.status_code in (408, 425, 429)
-                    word = str(got.get("error") or "")
-                    return done(False, code="upstream" if again else (word if re.fullmatch(r"[a-z_]{3,40}", word) else "refused"),
-                                error="DynaForge 가 파생을 받지 않았다", status=r.status_code, detail=_df_detail(r), prior_session_id=prior)
+                # ④ 넘기기
+                got = await _co_derive(cli, sess_url, dh, staged, project_id, dev_rev=dev_rev)
+    except _CoPlanChanged as e:
+        return done(False, code="plan_changed", error=str(e))
+    except _DeriveRefused as e:
+        return done(False, code=e.code, error="DynaForge 가 파생을 받지 않았다", status=e.status, detail=e.detail, prior_session_id=prior)
     except TimeoutError:
         return done(False, code="upstream", error=f"{DF_XFER_TIMEOUT_S:g}초 안에 옮기지 못했다(GATEWAY_DF_XFER_TIMEOUT_S)")
     except _SteUploadAbort as e:
@@ -9325,6 +9360,436 @@ async def _carryover_to_dynaforge(a: dict) -> types.CallToolResult:
     added = plan.get("added")
     return done(True, session_id=str(got["session_id"]), prior_session_id=prior, created=bool(got.get("created")), state=got.get("state"),
                 job_state=got.get("job_state"), new_parts=len(added) if isinstance(added, list) else 0, files_count=len(staged), bytes=total)
+
+
+# ── 설계 후보 → 설계안 → 이월 → DynaForge 덱 → 해석 → 연구 원장(HWAXPortal docs/cad-revision-loop/hb-rl4-design.md · 결정 RL-D41) ──────────
+# 연구(pyKooCAE)나 사람이 고른 후보 값을 StepForge 설계안 · 이월 · DynaForge 파생 세션으로 잇고(도구 하나), 그 덱을 전각도 낙하로 내 KPI 를 연구 원장에
+# 적는다(도구 하나 — 무거운 해석이라 가른다). 표 · id 셈 · 걸음은 design_chain.py 이고 여기는 배선이다 — 앱 부르기 · 신원 · 뒤에서 돌리기.
+#  · **사람만** 부른다. 새 세션은 앞 세션 주인의 것이고 해석도 그 사람 이름으로 낸다. 자동 사슬(서비스)은 개정만 따라간다.
+#  · 앱의 도구는 _call_tool_body 로 부른다 — 권한 · 사람별 자격 · 감사가 한 번씩 그대로 걸린다. 파생만 REST 다(묶음 바이트를 서버끼리 옮긴다 — W2 와 같은 함수).
+#  · 걸음은 떼어 낸 작업으로 돈다. 부른 쪽은 wait_s 만 기다리고 지금 표를 받는다. 걸음마다 표를 저장하므로 재기동 · 끊김 뒤에는 다음 부름이 잇는다 — 앱 쪽이
+#    모두 같은 일을 두 번 하지 않는다(설계안 = 값의 지문 · 파생 = (앞 세션, 계획, 옵션) · 해석 = idem_key).
+CHAIN_WAIT_S, CHAIN_WAIT_MAX = 20, 50       # 부른 쪽이 기다리는 초 — 클라이언트의 도구 호출 한도(60초) 안쪽이다
+CHAIN_POLL_S = 5.0                          # 기다리는 동안 다시 보는 간격
+CHAIN_SMARTTWIN = "smart-twin-mcp"
+CHAIN_DECKS_TOOL = types.Tool(
+    name="design_candidates_to_decks",
+    description=(
+        "설계 후보(변수 값)마다 CAD 설계안을 짓고 기존 해석 모델을 이어 붙여 DynaForge 의 새 세션 · 덱까지 만든다 — StepForge 설계안 · 이월 · DynaForge 적용을 "
+        "서버가 표 하나로 잇는다. 후보 여럿을 한 번에 넣고 chain_id 로 이어 본다.\n언제 쓰나 — 「이 치수들로 바꿔 덱까지」 「연구가 낸 후보를 CAD 로」 「모프로 고른 값을 CAD 로 확인」. "
+        "앞서 필요한 것은 StepForge 설계 공간(save_design_space)과 등록된 덱(list_decks — DynaForge 세션에서 온 것, 내가 주인).\n시작은 셋 가운데 하나 — candidates "
+        "(고른 값) · study_dir(평가기 없는 연구에 물어 받는다) · study_dir + confirm(연구가 고른 값 확인). 그 뒤로는 chain_id 만 준다. 설계안 하나에 몇 분이 걸린다. "
+        "앞 세션과 CAD 원본은 바꾸지 않는다. 해석은 design_decks_evaluate."
+    ),
+    inputSchema={
+        "type": "object",
+        "properties": {
+            "chain_id": {"type": "string", "description": "이어 볼 사슬(dc_…). 주면 나머지 시작 인자는 보지 않는다. 아무 인자도 없으면 최근 사슬을 준다"},
+            "project_id": {"type": "string", "description": "StepForge 과제 id — 설계 공간이 저장된 CAD 개정"},
+            "space": {"type": "string", "description": "설계 공간 이름(design_space)"},
+            "edition": {"type": "integer", "minimum": 1, "description": "설계 공간의 판 — 비우면 지금 판"},
+            "deck_id": {"type": "string", "description": "이월할 덱 등록 id(16진 12자 — list_decks). 등록이 하나면 비운다"},
+            "candidates": {
+                "type": "array", "maxItems": _dc.CANDIDATES_MAX,
+                "items": {"type": "object", "properties": {
+                    "values": {"type": "object", "description": "{변수 이름: 값} — 주지 않은 변수는 기준값"},
+                    "id": {"type": "string", "description": "연구가 준 후보 id — 비우면 허브가 센다"}}, "required": ["values"]},
+                "description": f"고른 후보(1 ~ {_dc.CANDIDATES_MAX}). study_dir 와 함께 주지 않는다",
+            },
+            "study_dir": {"type": "string", "description": "연구 폴더(study_create 의 답). 평가기 없이 만든 연구라야 후보를 받아 온다"},
+            "n": {"type": "integer", "minimum": 1, "maximum": _dc.CANDIDATES_MAX, "default": 4, "description": "study_dir 에 물을 후보 수"},
+            "confirm": {"type": "string", "description": "study_dir 와 함께 — best 나 후보 id. 연구가 이미 푼 후보를 CAD 로 다시 지어 견준다(원장에는 적지 않는다)"},
+            "deck_variables": {"type": "array", "maxItems": 20, "items": {"type": "object"},
+                               "description": "덱에서 바꿀 변수 정의(두께 · 재료값 — {name, target, param, bounds 나 choices, baseline}, DynaForge variant_candidates 의 줄). study_dir 면 연구의 정의를 쓴다"},
+            "retry_failed": {"type": "boolean", "default": False, "description": "실패한 줄을 다시 연다(디스크 · 연결 · 권한을 고친 뒤)"},
+            "view": {"type": "string", "enum": ["rows", "state"], "default": "rows", "description": "rows — 후보마다 한 줄(20줄씩) · state — 한 줄 상태"},
+            "cursor": {"type": "integer", "minimum": 0, "description": "rows 의 다음 쪽 — 앞 답의 next_cursor"},
+            "wait_s": {"type": "integer", "minimum": 0, "maximum": CHAIN_WAIT_MAX, "default": CHAIN_WAIT_S, "description": "이 부름이 기다릴 초 — 다 되면 먼저 답한다. 0 이면 걸어만 둔다"},
+        },
+    },
+    annotations=types.ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True),
+)
+CHAIN_EVAL_TOOL = types.Tool(
+    name="design_decks_evaluate",
+    description=(
+        "design_candidates_to_decks 가 지은 덱을 DynaForge 전각도 낙하 해석으로 내고, 끝난 것의 KPI 를 거둬 연구 원장에 적는다.\n언제 쓰나 — 사슬의 덱이 ready 일 때 profile 을 주어 "
+        "낸다. 그 뒤로는 chain_id 만 주어 상태 · KPI 를 본다(새로 내지 않는다). **무거운 해석이다** — 후보 하나가 여러 방향의 낙하이고 몇 시간이 걸린다. 한 번에 낼 수는 limit 로 막는다. "
+        "KPI 는 기준값을 둔 campaign_id 가 있어야 나온다. 질량 차는 mass_delta_g 로 함께 적는다."
+    ),
+    inputSchema={
+        "type": "object",
+        "properties": {
+            "chain_id": {"type": "string", "description": "사슬 id(dc_… — design_candidates_to_decks 의 답)"},
+            "profile": {"type": "string", "description": "낼 해석 프로필(DynaForge auto_profiles). 비우면 새로 내지 않고 상태 · KPI 만 거둔다"},
+            "campaign_id": {"type": "string", "description": "기준값(KPI)을 정한 DynaForge 캠페인 — 연구의 목적 · 제약 이름이 여기서 나온다"},
+            "candidates": {"type": "array", "maxItems": _dc.CANDIDATES_MAX, "items": {"type": "string"}, "description": "이 후보 id 만 낸다(비우면 준비된 것 전부)"},
+            "include_draft": {"type": "boolean", "default": False, "description": "이월 계획에 사람이 볼 줄이 남은 덱(draft)도 낸다"},
+            "limit": {"type": "integer", "minimum": 1, "maximum": _dc.SUBMIT_MAX, "default": _dc.SUBMIT_DEFAULT, "description": "이번에 새로 낼 해석 수"},
+            "retry_failed": {"type": "boolean", "default": False, "description": "실패 · 취소된 해석을 다시 낸다"},
+            "tell_failed": {"type": "boolean", "default": False, "description": "해석 실패 · 체계 고장도 연구 원장에 실패로 적는다 — 그 값이 정말 나쁜 때만 켠다"},
+            "view": {"type": "string", "enum": ["rows", "state"], "default": "rows", "description": "rows — 해석마다 한 줄(20줄씩) · state — 한 줄 상태"},
+            "cursor": {"type": "integer", "minimum": 0, "description": "rows 의 다음 쪽 — 앞 답의 next_cursor"},
+            "wait_s": {"type": "integer", "minimum": 0, "maximum": CHAIN_WAIT_MAX, "default": CHAIN_WAIT_S, "description": "이 부름이 기다릴 초"},
+        },
+        "required": ["chain_id"],
+    },
+    annotations=types.ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True),
+)
+CHAIN_TOOLS = (CHAIN_DECKS_TOOL, CHAIN_EVAL_TOOL)
+_CHAIN_ID = re.compile(r"dc_[0-9a-f]{20}")
+_CHAIN_TASKS: dict[str, asyncio.Task] = {}      # 사슬 → 도는 걸음 — 한 사슬에 하나뿐이다(표를 두 손이 고치지 않는다)
+# 결과를 모르는 실패 — 게이트웨이가 낸 불통 · 시간 초과 글(머리 backend …)과 앱이 옮긴 5xx · 기한 글. 그 밖의 오류는 앱의 거절로 읽는다
+_CHAIN_LATER = re.compile(r"^backend \S+ ?(?:unavailable|:|가 )|HTTP (?:408|425|429|5\d\d)|초 안에 답하지|[Tt]imed? ?out|[Cc]onnect(?:ion)? ?(?:error|refused|reset)")
+
+
+def _chain_db_setting() -> Path:
+    """사슬 표 — 감사 원장이 사는 데이터 루트에 둔다. 원장이 리포 안이면(데이터 루트 없는 박스) 리포 옆 <리포>-design-chains 다(git stash -u 가 치우지
+    않게 — 그림 · 결과 폴더와 같은 까닭). GATEWAY_DESIGN_CHAIN_DB 가 덮는다(상대 경로는 리포 루트 기준)."""
+    repo = Path(__file__).resolve().parent
+    raw = (os.environ.get("GATEWAY_DESIGN_CHAIN_DB") or "").strip()
+    if raw:
+        p = Path(raw).expanduser()
+        return p if p.is_absolute() else repo / p
+    root = Path(AUDIT_PATH).expanduser().resolve().parent
+    if root == repo or repo in root.parents:
+        root = repo.with_name(repo.name + "-design-chains")
+    return root / "design-chains.sqlite"
+
+
+CHAIN_DB = _chain_db_setting()
+
+
+class _ChainIO:
+    """design_chain 이 쓰는 앱 셋 — 부르는 사람 명의다. 결과를 모르는 실패는 Later, 앱의 거절은 Refused."""
+
+    def __init__(self, caller: str, groups: list[str]):
+        self.caller, self.groups, self.tok, self.hdrs = caller, groups, None, None
+        self.app_id = str((REST.get(DF_XFER_SITE) or {}).get("per_user") or "")
+        self.base = f"{str((REST.get(DF_XFER_SITE) or {}).get('base') or '').rstrip('/')}/api/v1/sessions"
+
+    async def sf(self, tool: str, args: dict) -> dict:
+        return await self._tool(STE_UPLOAD_SOURCE, "StepForge", tool, args)
+
+    async def df(self, tool: str, args: dict) -> dict:
+        return await self._tool(DF_XFER_BACKEND, "DynaForge", tool, args)
+
+    async def stmc(self, tool: str, args: dict) -> dict:
+        """그 앱의 실행기는 스크립트 답 {ok, rc, result} | {ok:false, reason} 을 봉투 {exit_code, stdout, stderr, result} 에 싼다 — 벗겨서 준다."""
+        got = await self._tool(CHAIN_SMARTTWIN, "SmartTwin MCP", tool, args)
+        inner = got.get("result") if "exit_code" in got else got
+        if not isinstance(inner, dict):                          # 스크립트가 답을 못 냈다 — 시간 넘김 · ssh 끊김은 결과를 모른다
+            tail = f"SmartTwin MCP {tool} — {_clip(got.get('stderr') or got.get('stdout') or '답이 없다', 300)}"
+            raise _dc.Later(tail) if got.get("exit_code") == 255 or "timeout" in tail else _dc.Refused("tool_failed", tail)
+        if "초 안에 끝나지 않았다" in str(inner.get("reason") or ""):
+            raise _dc.Later(f"SmartTwin MCP {tool} — {_clip(inner['reason'], 200)}")
+        return inner
+
+    @staticmethod
+    async def _tool(backend: str, label: str, tool: str, args: dict) -> dict:
+        name = _rt_exposed(backend, tool)
+        if name is None:
+            b = backends.get(backend)
+            if b is not None and b.session is None:
+                raise _dc.Later(f"{label} 연결이 끊겨 있다")
+            raise _dc.Refused("tool_missing", f"{label} 도구 {tool} 이 이 게이트웨이에 없다(그 앱의 판이 낡았거나 붙어 있지 않다)")
+        res = await _call_tool_body(name, args)
+        text = _rt_text(res)
+        try:
+            got = json.loads(text)
+        except ValueError:
+            got = None
+        if isinstance(got, dict) and not getattr(res, "is_error", False):
+            return got
+        why = re.sub(r"^Error executing tool \S+: ", "", text)
+        if _CHAIN_LATER.search(why[:600]):
+            raise _dc.Later(f"{label} {tool} — {_clip(why, 200)}")
+        got = got if isinstance(got, dict) else {}
+        word = str(got.get("error") or "")
+        raise _dc.Refused(word if re.fullmatch(r"[a-z_]{3,40}", word) else "refused",
+                          f"{label} {tool} — {_clip(got.get('detail') or got.get('message') or word or why or '답이 없다', 300)}", got)
+
+    # DynaForge 세션 REST — 그 사람의 자격. 서비스 자격으로 조용히 내려가지 않는다
+    async def _headers(self, stale: bool = False) -> dict:
+        if self.hdrs is None or stale:
+            try:
+                tok, hdr = await _rest_mint(self.app_id, self.caller)
+                if stale and tok == self.tok:
+                    _forget_user_pat(self.app_id, self.caller, tok)
+                    tok = await _user_pat(self.app_id, self.caller, stale=tok)
+            except Exception as e:  # noqa: BLE001
+                raise _dc.Later(f"DynaForge 자격을 받지 못했다 — {_clip(e, 200)}") from None
+            self.tok = tok
+            plain = [g for g in self.groups if not _is_synthetic(g) and g != ADMIN_GROUP]
+            self.hdrs = {"accept": "application/json", "x-forwarded-user": self.caller,
+                         **({hdr: tok} if hdr else {"Authorization": f"Bearer {tok}"}), **await _proof_headers(self.app_id, self.caller, self.groups, plain)}
+        return self.hdrs
+
+    async def _get(self, path: str) -> httpx.Response:
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=10.0), follow_redirects=False) as cli:
+                r = await cli.get(f"{self.base}/{path}", headers=await self._headers())
+                if r.status_code == 401:
+                    r = await cli.get(f"{self.base}/{path}", headers=await self._headers(stale=True))
+        except httpx.HTTPError as e:
+            raise _dc.Later(f"DynaForge 에 닿지 않았다 — {_clip(e, 200) or type(e).__name__}") from None
+        if _http_again(r.status_code):
+            raise _dc.Later(f"DynaForge 가 HTTP {r.status_code} 로 답했다")
+        if r.status_code != 200:
+            raise _dc.Refused("no_session" if r.status_code == 404 else "refused", f"DynaForge 세션을 읽지 못했다(HTTP {r.status_code}) — {_df_detail(r)}")
+        return r
+
+    async def session(self, sid: str) -> dict:
+        if not _DF_ID.fullmatch(str(sid)):
+            raise _dc.Refused("no_session", "세션 id 꼴이 아니다")
+        try:
+            got = (await self._get(quote(str(sid), safe=""))).json()
+        except ValueError:
+            got = None
+        if not isinstance(got, dict) or not isinstance(got.get("data"), dict):
+            raise _dc.Later("DynaForge 세션 답이 꼴 밖이다")
+        return got["data"]
+
+    async def file_json(self, sid: str, fid) -> dict:
+        r = await self._get(f"{quote(str(sid), safe='')}/files/{int(fid)}/download")
+        try:
+            got = r.json()
+        except ValueError:
+            got = None
+        if not isinstance(got, dict):
+            raise _dc.Refused("bad_report", "덱 변수 보고가 JSON 이 아니다")
+        return got
+
+    async def derive(self, *, prior: str, project_id: str, variant_project: str, deck_id: str, plan_key: str, name: str) -> dict:
+        dl = _rt_exposed(STE_UPLOAD_SOURCE, "download_artifact")
+        if dl is None:
+            raise _dc.Later("StepForge 연결이 끊겨 있다")
+        tmps: list = []
+        try:
+            with anyio.fail_after(DF_XFER_TIMEOUT_S):
+                plan, staged = await _co_bundle(dl, project_id, deck_id, variant_project, plan_key, tmps)
+                await self.session(prior)                       # 자격이 살아 있나 — 묶음을 실은 요청이 401 로 끝나면 바이트를 다시 보내야 한다
+                async with httpx.AsyncClient(timeout=httpx.Timeout(DF_XFER_TIMEOUT_S, connect=10.0), follow_redirects=False) as cli:
+                    got = await _co_derive(cli, f"{self.base}/{quote(prior, safe='')}", await self._headers(), staged, variant_project, name=name)
+        except _CoPlanChanged as e:
+            raise _dc.Refused("plan_changed", str(e)) from None
+        except _DeriveRefused as e:
+            if e.code == "upstream":
+                raise _dc.Later(f"DynaForge 가 HTTP {e.status} 로 답했다") from None
+            raise _dc.Refused(e.code, f"DynaForge 가 파생을 받지 않았다 — {e.detail}") from None
+        except _SteUploadAbort as e:
+            raise _dc.Later(" — ".join(str(x) for x in e.args)) from None
+        except (TimeoutError, httpx.HTTPError) as e:
+            raise _dc.Later(f"파생을 끝내지 못했다 — {_clip(e, 200) or type(e).__name__}") from None
+        finally:
+            for f in tmps:
+                try:
+                    f.close()
+                except Exception:  # noqa: BLE001 — 임시 파일 닫기 실패가 답을 바꾸지 않는다
+                    pass
+        _cache_flush_backend(DF_XFER_BACKEND)
+        return {"session_id": str(got["session_id"]), "created": bool(got.get("created")), "state": got.get("state"),
+                "new_parts": len(plan["added"]) if isinstance(plan.get("added"), list) else 0}
+
+
+def _chain_int(a: dict, key: str, default: int, lo: int, hi: int) -> int:
+    """정수 인자 하나 — 비면 기본값, 범위 밖은 끝으로 당긴다. 정수가 아니면 ValueError(칸 이름)."""
+    v = a.get(key)
+    if v is None or v == "":
+        return default
+    try:
+        return min(max(int(v), lo), hi)
+    except (TypeError, ValueError):
+        raise ValueError(key) from None
+
+
+def _chain_start_args(a: dict) -> dict:
+    """시작 인자 → design_chain.start 의 꼴. 틀리면 ChainError(bad_args)."""
+    def no(why: str):
+        raise _dc.ChainError("bad_args", why)
+    pid, space, deck_id = (str(a.get(k) or "").strip() for k in ("project_id", "space", "deck_id"))
+    study, confirm = str(a.get("study_dir") or "").strip(), str(a.get("confirm") or "").strip()
+    cands, deck_vars = a.get("candidates") or [], a.get("deck_variables") or []
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", pid) or not space or len(space) > 80:
+        no("project_id 와 space(설계 공간 이름)가 필요하다 — 이어 볼 때는 chain_id")
+    if deck_id and not re.fullmatch(r"[0-9a-f]{12}", deck_id):
+        no("deck_id 는 16진 12자다(list_decks)")
+    if not isinstance(cands, list) or not isinstance(deck_vars, list):
+        no("candidates · deck_variables 는 목록이다")
+    if bool(cands) == bool(study):
+        no("candidates 와 study_dir 가운데 하나를 준다")
+    if confirm and not study:
+        no("confirm 은 study_dir 와 함께 준다")
+    if study and deck_vars:
+        no("study_dir 를 주면 덱 변수도 연구의 정의를 쓴다 — deck_variables 를 뺀다")
+    return {"project_id": pid, "space": space, "deck_id": deck_id, "edition": _chain_int(a, "edition", 0, 0, 10 ** 6) or None, "candidates": cands,
+            "study_dir": study, "confirm": confirm, "deck_variables": deck_vars, "n": _chain_int(a, "n", 4, 1, _dc.CANDIDATES_MAX)}
+
+
+def _chain_person(tool: types.Tool, a: dict) -> tuple:
+    """두 도구의 들머리 — 신원 · 설정 · 권한을 본다 → (done, 부르는 사람, io 나 None(이미 답했다), 답)."""
+    t0 = time.monotonic()
+    caller, groups = _request_user(), _request_groups()
+
+    def done(ok: bool, **kw) -> types.CallToolResult:
+        out = {"ok": ok, **kw}
+        _audit(tool.name, "_gateway", ok, None if ok else str(kw.get("error") or "")[:200], round((time.monotonic() - t0) * 1000), caller=caller or None,
+               note=str(kw.get("chain_id") or a.get("chain_id") or a.get("project_id") or "")[:80])
+        return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps(out, ensure_ascii=False))], isError=not ok)
+
+    bad = None
+    conf = REST.get(DF_XFER_SITE)
+    if _request_service() is not None:
+        bad = done(False, code="forbidden", error="서비스 PAT 로는 부르지 않는다 — 설계안의 새 세션은 사람의 것이다")
+    elif not caller:
+        bad = done(False, code="no_identity", error="신원이 없다", detail="포털 PAT(이메일이 든 것)로 게이트웨이에 붙어야 한다")
+    elif not conf or credential_mode(conf) != "per_user" or str(conf.get("per_user")) not in PER_USER_SSO:
+        bad = done(False, code="not_configured", error="DynaForge 사람별 REST 가 설정되지 않았다",
+                   detail=f"게이트웨이 rest.{DF_XFER_SITE}(per_user) · heax_registry.per_user_sso")
+    else:
+        site = next((s for s in (STE_UPLOAD_SOURCE, DF_XFER_BACKEND, DF_XFER_SITE) if not _backend_allowed(s, groups)), None)
+        if site:
+            bad = done(False, code="forbidden", error=f"forbidden: {site}", detail=_deny_text(site, groups))
+    return done, caller, None if bad else _ChainIO(caller, groups), bad
+
+
+async def _chain_step(chain_id: str, doc: dict, work, wait_s: float) -> bool:
+    """걸음 하나를 떼어 낸 작업으로 걸고 wait_s 만 기다린다 → 아직 도나. 걸음의 실패는 표의 stopped 에 적는다 — 부른 쪽이 떠난 뒤에 끝나도 다음 부름이 본다."""
+    store = _dc.Store(CHAIN_DB)
+
+    async def run() -> None:
+        stopped = None
+        try:
+            await work(store.save)
+        except _dc.Later as e:
+            stopped = {"code": "upstream", "why": _dc.one_line(e), "retry": True}
+        except _dc.Refused as e:
+            stopped = {"code": e.code, "why": e.why}
+        except Exception as e:  # noqa: BLE001 — 떼어 낸 작업이라 올릴 곳이 없다
+            log.exception("설계 후보 사슬 %s 의 걸음이 예외로 끝났다", chain_id)
+            stopped = {"code": "internal", "why": f"게이트웨이 안쪽 오류({type(e).__name__})"}
+        doc.pop("stopped", None)
+        if stopped:
+            doc["stopped"] = stopped
+        store.save(doc)
+
+    task = asyncio.create_task(run())
+    _CHAIN_TASKS[chain_id] = task
+    task.add_done_callback(lambda t: _CHAIN_TASKS.pop(chain_id) if _CHAIN_TASKS.get(chain_id) is t else None)
+    return await _chain_wait(chain_id, wait_s)
+
+
+async def _chain_wait(chain_id: str, wait_s: float) -> bool:
+    """도는 걸음을 wait_s 만 기다린다 → 지금 도는 걸음이 있나(기다리는 사이 남이 새로 건 것도 센다 — 둘이 같은 표를 고치지 않게)."""
+    task = _CHAIN_TASKS.get(chain_id)
+    if task is not None:
+        await asyncio.wait({task}, timeout=max(wait_s, 0.01))
+        task = _CHAIN_TASKS.get(chain_id)
+    return task is not None and not task.done()
+
+
+async def _design_candidates_to_decks(a: dict) -> types.CallToolResult:
+    done, caller, io, bad = _chain_person(CHAIN_DECKS_TOOL, a)
+    if bad is not None:
+        return bad
+    store = _dc.Store(CHAIN_DB)
+    chain_id = str(a.get("chain_id") or "").strip()
+    if not any(a.get(k) for k in ("chain_id", "project_id", "space", "candidates", "study_dir")):
+        return done(True, recent=store.recent(caller), next="chain_id 로 이어 보거나 project_id · space 와 candidates(나 study_dir)로 새로 시작한다")
+    try:
+        wait_s = _chain_int(a, "wait_s", CHAIN_WAIT_S, 0, CHAIN_WAIT_MAX)
+        cursor = _chain_int(a, "cursor", 0, 0, 10 ** 6)
+        until = time.monotonic() + wait_s
+        if chain_id:
+            doc = store.get(chain_id, caller) if _CHAIN_ID.fullmatch(chain_id) else None
+            if doc is None:
+                return done(False, code="no_chain", error="그 사슬이 없다(내 사슬만 본다)", recent=store.recent(caller))
+        else:
+            doc, _new = await _dc.start(io, store, caller, _chain_start_args(a))
+            chain_id = doc["id"]
+    except ValueError as e:
+        return done(False, code="bad_args", error=f"{e.args[0]} 는 정수다")
+    except _dc.Later as e:
+        return done(False, code="upstream", error=_dc.one_line(e, 300), retry=True)
+    except _dc.Refused as e:
+        extra = {k: v for k, v in e.data.items() if k in ("decks", "session_id")} if isinstance(e, _dc.ChainError) else {}
+        return done(False, code=e.code, error=_dc.one_line(e.why, 400), **extra)
+
+    if chain_id in _CHAIN_TASKS:
+        working = await _chain_wait(chain_id, wait_s)
+        if a.get("retry_failed") is True:
+            return done(False, code="busy", error="이 사슬의 걸음이 아직 돈다 — 끝난 뒤 다시 연다", chain_id=chain_id, retry=True)
+    else:
+        async def work(save) -> None:
+            if a.get("retry_failed") is True:
+                await _dc.retry(io, doc, save)
+            while True:
+                await _dc.advance(io, doc, save)
+                if _dc.settled(doc) or time.monotonic() + CHAIN_POLL_S > until:
+                    return
+                await asyncio.sleep(CHAIN_POLL_S)
+        working = await _chain_step(chain_id, doc, work, until - time.monotonic())
+    doc = store.get(chain_id, caller) or doc
+    view = _dc.view_decks(doc, view="state" if a.get("view") == "state" else "rows", cursor=cursor)
+    n = _dc.counts(doc)
+    if not view["settled"]:
+        nxt = f"{CHAIN_DECKS_TOOL.name}(chain_id='{chain_id}', view='state') — 다 될 때까지 이어 부른다(부르지 않으면 다음 걸음으로 가지 않는다)"
+    elif n.get("ready") or n.get("draft"):
+        nxt = f"{CHAIN_EVAL_TOOL.name}(chain_id='{chain_id}', profile=<DynaForge auto_profiles 의 것>) — 무거운 해석이라 사람에게 묻고 낸다"
+    else:
+        nxt = "덱이 선 후보가 없다 — why 를 고친 뒤 retry_failed 로 다시 열거나 값을 바꿔 새로 시작한다"
+    return done(True, **view, **({"working": True} if working else {}), **({"stopped": doc["stopped"]} if doc.get("stopped") and not working else {}), next=nxt)
+
+
+async def _design_decks_evaluate(a: dict) -> types.CallToolResult:
+    done, caller, io, bad = _chain_person(CHAIN_EVAL_TOOL, a)
+    if bad is not None:
+        return bad
+    store = _dc.Store(CHAIN_DB)
+    chain_id = str(a.get("chain_id") or "").strip()
+    profile, campaign = str(a.get("profile") or "").strip(), str(a.get("campaign_id") or "").strip()
+    only = a.get("candidates") or []
+    try:
+        wait_s = _chain_int(a, "wait_s", CHAIN_WAIT_S, 0, CHAIN_WAIT_MAX)
+        cursor = _chain_int(a, "cursor", 0, 0, 10 ** 6)
+        limit = _chain_int(a, "limit", _dc.SUBMIT_DEFAULT, 1, _dc.SUBMIT_MAX)
+    except ValueError as e:
+        return done(False, code="bad_args", error=f"{e.args[0]} 는 정수다")
+    if any(x and not re.fullmatch(r"[A-Za-z0-9_.:-]{1,80}", x) for x in (profile, campaign)) or not isinstance(only, list):
+        return done(False, code="bad_args", error="profile · campaign_id 는 DynaForge 의 id 그대로, candidates 는 후보 id 목록이다")
+    doc = store.get(chain_id, caller) if _CHAIN_ID.fullmatch(chain_id) else None
+    if doc is None:
+        return done(False, code="no_chain", error="그 사슬이 없다(내 사슬만 본다)", recent=store.recent(caller))
+    stray = [str(x)[:20] for x in only if str(x) not in {c["id"] for c in doc["candidates"]}]
+    if stray:
+        return done(False, code="bad_args", error=f"이 사슬에 없는 후보 {stray[:5]}")
+    if not profile and not doc["runs"]:
+        return done(False, code="need_profile", error="낼 해석 profile 이 필요하다", detail="DynaForge auto_profiles 에서 고르고, 몇 방향 · 얼마나 걸리는지 사람에게 말한 뒤 낸다")
+    if await _chain_wait(chain_id, wait_s):
+        return done(False, code="busy", error="이 사슬의 걸음이 아직 돈다 — 잠시 뒤 다시 부른다", chain_id=chain_id, retry=True)
+    doc = store.get(chain_id, caller) or doc              # 기다리는 동안 앞 걸음이 표를 고쳤을 수 있다
+
+    async def work(save) -> None:
+        sent = await _dc.submit(io, doc, save, profile=profile, campaign=campaign or None, only=[str(x) for x in only], include_draft=a.get("include_draft") is True,
+                                limit=limit, retry_failed=a.get("retry_failed") is True) if profile else {}
+        doc["eval"]["last"] = sent
+        save(doc)
+        await _dc.poll(io, doc, save)
+        doc["eval"]["last"] = {**sent, **(await _dc.tell(io, doc, save, tell_failed=a.get("tell_failed") is True) or {})}
+    working = await _chain_step(chain_id, doc, work, wait_s)
+    doc = store.get(chain_id, caller) or doc
+    view = _dc.view_eval(doc, view="state" if a.get("view") == "state" else "rows", cursor=cursor)
+    last = (doc.get("eval") or {}).get("last") or {}
+    if last.get("missing"):
+        nxt = "missing 을 갖춘 뒤 같은 인자로 다시 낸다"
+    elif last.get("left"):
+        nxt = f"아직 내지 않은 후보 {last['left']} — 같은 인자로 다시 부르면 이어 낸다"
+    elif view["running"]:
+        nxt = f"{CHAIN_EVAL_TOOL.name}(chain_id='{chain_id}', view='state') — 해석은 몇 시간이다. 자주 묻지 않는다"
+    elif doc.get("study") and not doc.get("confirm"):
+        nxt = "원장에 적은 결과는 study_result 로 본다. 다음 후보는 같은 study_dir 로 design_candidates_to_decks"
+    else:
+        nxt = "KPI 와 리포트(report_id)로 고른다"
+    return done(True, **view, **last, **({"working": True} if working else {}), **({"stopped": doc["stopped"]} if doc.get("stopped") and not working else {}), next=nxt)
 
 
 # ── 층 재료의 가스 투과 물성(HWAXPortal docs/ste-stepforge-1117 PT-R1) ───────────────────────────────────────────────────────────────
@@ -13014,7 +13479,7 @@ def _local_tools() -> list[types.Tool]:
     if DF_XFER_SITE in REST:                   # DynaForge 사람별 REST 가 있을 때만 — 같은 까닭(HB-RL1a)
         local.append(ARTIFACT_TO_DF_TOOL)
     if DF_XFER_SITE in REST and SF_REST_SITE in REST:      # 두 REST 다리가 다 있을 때만(HB-RL1b — 단언 설정은 부를 때 까닭과 함께 막는다)
-        local += [DF_DECK_TO_SF_TOOL, DF_HOTSPOTS_TO_SF_TOOL]
+        local += [DF_DECK_TO_SF_TOOL, DF_HOTSPOTS_TO_SF_TOOL, *CHAIN_TOOLS]
     return local
 
 
@@ -16047,7 +16512,7 @@ _LOCAL_READ = frozenset({SEARCH_CONV_TOOL.name, LIST_APPS_TOOL.name, SEARCH_TOOL
                          # 이벤트 받기(MCP 현대화 M4) — 안쪽 원천 호출은 그 이름으로 다시 판정된다. 끈 박스에서는 이 이름이 게이트웨이 도구가 아니라 넣지 않는다
                          *([EVENTS_POLL_TOOL.name] if EVENTS_ON and EVENTS_TOOL_ON else [])})
 _ROUTINE_NAMES = frozenset(t.name for t in ROUTINE_TOOLS)
-_LOCAL_XFER = frozenset(t.name for t in (ARTIFACT_TO_STE_TOOL, ARTIFACT_TO_DF_TOOL, DF_DECK_TO_SF_TOOL, CARRY_TO_DF_TOOL))
+_LOCAL_XFER = frozenset(t.name for t in (ARTIFACT_TO_STE_TOOL, ARTIFACT_TO_DF_TOOL, DF_DECK_TO_SF_TOOL, CARRY_TO_DF_TOOL, *CHAIN_TOOLS))
 
 
 # 진행 중인 CallTool 수 — 재기동 때 이것이 0 이 될 때까지 짧게 기다린다(_GracefulServer, HG-11).
@@ -16273,6 +16738,10 @@ async def _call_tool_body(name: str, arguments: dict):
         return await _dynaforge_hotspots_to_step_forge(arguments or {})
     if name == CARRY_TO_DF_TOOL.name:
         return await _carryover_to_dynaforge(arguments or {})
+    if name == CHAIN_DECKS_TOOL.name:
+        return await _design_candidates_to_decks(arguments or {})
+    if name == CHAIN_EVAL_TOOL.name:
+        return await _design_decks_evaluate(arguments or {})
     if name == GAS_TRANSPORT_TOOL.name:
         return await _gas_transport(arguments or {})
     if name == RELIAB_TOOL.name:
@@ -16740,7 +17209,7 @@ def _bearer_gate(app, pat_verifier=None):
                         GAS_TRANSPORT_TOOL, RELIAB_TOOL, RA_REPORT_FORMAT_TOOL, *PROCEDURE_TOOLS, *_res_tools(), *_ix_tools(),
                         *([ARTIFACT_TO_STE_TOOL] if STE_UPLOAD_SITE in REST else []),
                         *([ARTIFACT_TO_DF_TOOL] if DF_XFER_SITE in REST else []),
-                        *([DF_DECK_TO_SF_TOOL, DF_HOTSPOTS_TO_SF_TOOL] if DF_XFER_SITE in REST and SF_REST_SITE in REST else [])):
+                        *([DF_DECK_TO_SF_TOOL, DF_HOTSPOTS_TO_SF_TOOL, *CHAIN_TOOLS] if DF_XFER_SITE in REST and SF_REST_SITE in REST else [])):
                 _map.setdefault(_lt.name, "_gateway")
             if ARG_SCORE_NESTED:
                 # 도구 수 맞추기(M0) — tools/list 가 내는 로컬 도구 전부(_local_tools — REST 다리 rest_catalog · rest_call 포함)를 싣는다. 손 목록에서

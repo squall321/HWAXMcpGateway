@@ -126,6 +126,8 @@ def _install(gw, cat: dict) -> dict:
     gw.REST = {"(eval)": {}} if any(n.startswith("rest_") for n in cat.get("local_tools") or []) else {}
     if gw.REST and "artifact_to_ste_upload" in (cat.get("local_tools") or []):
         gw.REST[gw.STE_UPLOAD_SITE] = {}                                 # ste 사람별 REST 가 있던 박스 — 그 로컬 도구(P-1)도 서게 한다
+    if gw.REST and "dynaforge_deck_to_step_forge" in (cat.get("local_tools") or []):
+        gw.REST.update({gw.DF_XFER_SITE: {}, gw.SF_REST_SITE: {}})       # StepForge · DynaForge 다리가 있던 박스 — 옮기기 · 설계 반복 사슬(RL-D41)도 서게 한다
     gw.POLICY = {}
     gw._ACCESS_POLICY = {}
     keys = {r["name"]: f'{r["app"]}:{r["original"]}' for r in cat["tools"]}

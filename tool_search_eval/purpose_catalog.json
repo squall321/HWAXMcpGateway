@@ -811,6 +811,8 @@
   "artifact_to_dynaforge_session",
   "artifact_to_ste_upload",
   "browse_experts",
+  "design_candidates_to_decks",
+  "design_decks_evaluate",
   "dynaforge_deck_to_step_forge",
   "dynaforge_hotspots_to_step_forge",
   "figure_get",
@@ -900,9 +902,13 @@
    ]
   },
   "smart-twin-mcp": {
-   "why": "KooSlurm main b9afc047(12-03)의 결과 질의 도구(후처리 이미지 v57 의 brief_query 를 감싼다) — 이 이름표는 11-27 판이라 없다(dev 게이트웨이는 smarttwin-mcp 재시작 뒤 이미 본다)",
+   "why": "KooSlurm main b9afc047(12-03)의 결과 질의 도구(후처리 이미지 v57 의 brief_query 를 감싼다) · main 698deef9(12-24)의 설계 연구 도구(전처리 이미지 v145 의 KooChainRun study) — 이 이름표는 11-27 판이라 없다(게이트웨이는 smarttwin-mcp 재시작 뒤 본다)",
    "tools": [
-    "result_brief"
+    "result_brief",
+    "study_create",
+    "study_result",
+    "study_status",
+    "study_tick"
    ]
   }
  }

@@ -533,12 +533,13 @@
         {"backend": "_gateway", "tool": "dynaforge_deck_to_step_forge", "why": "등록이 없을 때만 — DynaForge 세션 덱을 그 CAD 개정에 서버끼리 등록한다(쓰기)"},
         {"backend": "heax-step_forge", "tool": "hotspot_proposals", "why": "줄 1 ~ 20 을 CAD 피처에 잇고 수정안을 낸다 — 처음이면 잡을 걸고 wait_s 를 준다. 끝난 뒤 같은 호출이 보고서를 준다(view=rows 로 사실 · 까닭)"},
         {"backend": "heax-step_forge", "tool": "list_proposal_rules", "why": "수정안이 왜 그 연산 · 범위인지 볼 때 — 규칙의 조건 · 범위 배수(사람 값)를 본다"},
-        {"backend": "heax-step_forge", "tool": "save_design_space", "why": "고른 수정안의 variable(+ binding)로 설계 공간을 남긴다(쓰기 · 기본 미리 보기)"}
+        {"backend": "heax-step_forge", "tool": "save_design_space", "why": "고른 수정안의 variable(+ binding)로 설계 공간을 남긴다(쓰기 · 기본 미리 보기)"},
+        {"backend": "_gateway", "tool": "design_candidates_to_decks", "why": "그 공간에서 고른 값을 설계안 → 이월 → DynaForge 새 세션 덱까지 한 번에 짓는다(쓰기 — 후보마다 몇 분 · 앞 세션과 CAD 원본은 그대로)"}
       ],
-      "confirm_writes": [["_gateway", "dynaforge_deck_to_step_forge"], ["heax-step_forge", "save_design_space"]],
+      "confirm_writes": [["_gateway", "dynaforge_deck_to_step_forge"], ["heax-step_forge", "save_design_space"], ["_gateway", "design_candidates_to_decks"]],
       "samples": ["이 낙하 리포트의 핫스폿에 CAD 수정안 내줘", "응력 집중 자리가 어느 필렛인지 찾고 수정안 보여줘"],
       "apps": ["heax-step_forge", "heax-kooremapper_mcp"],
-      "source": "HWAXPortal docs/cad-revision-loop(계약 §9 · HB-RL3 · RL-D29) · StepForge D-723 핫스폿 → 피처 → 수정안 · DynaForge 12-20 report_hotspots(view=contract)"
+      "source": "HWAXPortal docs/cad-revision-loop(계약 §9 · HB-RL3 · RL-D29 · RL-D41) · StepForge D-723 핫스폿 → 피처 → 수정안 · DynaForge 12-20 report_hotspots(view=contract)"
     },
     "design-variants": {
       "title": "설계 변수로 설계안 여럿 한 번에 짓기",
@@ -549,18 +550,40 @@
         {"backend": "heax-step_forge", "tool": "design_variables", "why": "파트 하나에서 치수로 고칠 수 있는 변수(지금 값 · 신원 주소)를 본다"},
         {"backend": "heax-step_forge", "tool": "save_design_space", "why": "고른 변수에 범위를 붙여 설계 공간으로 남긴다(쓰기 · 기본 미리 보기 — 범위는 사람 · 연구가 정한다)"},
         {"backend": "heax-step_forge", "tool": "design_space", "why": "남긴 공간을 본다 — full=true 면 변수마다 모프 기저를 짓는 호출(basis.call)도 준다"},
+        {"backend": "_gateway", "tool": "design_candidates_to_decks", "why": "CAD 길을 한 번에 — 후보마다 설계안 · 이월 · DynaForge 새 세션 덱까지 서버가 표 하나로 잇는다(쓰기 · chain_id 로 이어 본다). DynaForge 세션에서 등록된 덱이 있을 때이고, 없거나 설계안 CAD 만 필요하면 아래 run_job 으로 간다"},
         {"backend": "heax-step_forge", "tool": "run_job", "why": "CAD 길은 kind variant_batch(설계안 일괄), 빠른 길은 kind morph_basis(변수마다 기저)로 건다(쓰기 — 잡)"},
         {"backend": "heax-step_forge", "tool": "variant_batch_result", "why": "CAD 길의 후보 줄 — 설계안 과제 · 질량 차 · 이월 상태를 본다"},
         {"backend": "heax-kooremapper_mcp", "tool": "variant_candidates", "why": "빠른 길에서 덱 변수로 받을 수 있는 것(셸 두께 · 마찰 · 재질 · 옮김 · 질량)을 본다"},
         {"backend": "_gateway", "tool": "artifact_to_dynaforge_session", "why": "빠른 길에서 기저 파일(morph_basis 머리 · 변위장)을 기준 덱 세션으로 서버끼리 옮긴다(쓰기)"},
         {"backend": "heax-kooremapper_mcp", "tool": "deck_variants", "why": "기준 덱에서 후보 덱을 한 번에 짓는다(쓰기 — 잡 · 번호는 그대로 · 거절된 후보만 빠진다)"},
         {"backend": "heax-kooremapper_mcp", "tool": "get_job", "why": "일괄 덱 잡의 상태를 본다 — 후보마다 built · existing · refused 는 보고 deck_variants.json"},
-        {"backend": "heax-kooremapper_mcp", "tool": "promote_variant", "why": "고른 후보 덱 하나를 해석 세션으로 올린다(쓰기)"}
+        {"backend": "heax-kooremapper_mcp", "tool": "promote_variant", "why": "고른 후보 덱 하나를 해석 세션으로 올린다(쓰기)"},
+        {"backend": "_gateway", "tool": "design_decks_evaluate", "why": "design_candidates_to_decks 가 지은 덱을 전각도 낙하로 내고 KPI 를 거둔다(쓰기 — 무거운 해석이라 확인 뒤 · profile 없이 부르면 상태만)"}
       ],
-      "confirm_writes": [["heax-step_forge", "save_design_space"], ["heax-step_forge", "run_job"], ["_gateway", "artifact_to_dynaforge_session"], ["heax-kooremapper_mcp", "deck_variants"], ["heax-kooremapper_mcp", "promote_variant"]],
+      "confirm_writes": [["heax-step_forge", "save_design_space"], ["_gateway", "design_candidates_to_decks"], ["heax-step_forge", "run_job"], ["_gateway", "artifact_to_dynaforge_session"], ["heax-kooremapper_mcp", "deck_variants"], ["heax-kooremapper_mcp", "promote_variant"], ["_gateway", "design_decks_evaluate"]],
       "samples": ["리브 두께와 필렛 반경을 설계 변수로 잡아 설계안 일괄로 지어줘", "셸 두께를 0.6 ~ 1.0 으로 바꾼 후보 덱 다섯 개 만들어줘"],
       "apps": ["heax-step_forge", "heax-kooremapper_mcp"],
-      "source": "HWAXPortal docs/cad-revision-loop(계약 §7 · §8 · HB-RL3 · RL-D29) · StepForge D-723 설계 공간 · 설계안 일괄 · 모프 기저 · DynaForge 12-20 deck_variants"
+      "source": "HWAXPortal docs/cad-revision-loop(계약 §7 · §8 · HB-RL3 · RL-D29 · RL-D41) · StepForge D-723 설계 공간 · 설계안 일괄 · 모프 기저 · DynaForge 12-20 deck_variants"
+    },
+    "design-study": {
+      "title": "목표를 정해 최적 설계 찾기(설계 연구)",
+      "summary": "변수 범위 · 목적 · 제약 · 평가 예산을 정하면 연구가 다음에 해석할 후보를 고르고, 끝난 해석의 KPI 를 배워 되풀이한다. CAD 치수면 후보마다 설계안 → 이월 → 덱 → 전각도 낙하로 잇고, 덱 변수 · KMM 레시피면 연구가 스스로 돌린다.",
+      "triggers": ["설계 연구", "설계 최적화", "최적 설계", "형상 최적화", "치수 최적화", "후보 추천 해석", "파레토 후보"],
+      "entry": ["smart-twin-mcp", "study_status"],
+      "steps": [
+        {"backend": "smart-twin-mcp", "tool": "study_status", "why": "이미 만든 연구면 여기서 시작 — 진행 · 남은 예산 · 지금까지 가장 좋은 후보를 1,500자 안으로 본다"},
+        {"backend": "heax-step_forge", "tool": "design_space", "why": "CAD 치수를 바꿀 때 — 연구의 변수 이름 · 범위는 이 설계 공간과 같아야 한다(없으면 save_design_space 부터)"},
+        {"backend": "heax-kooremapper_mcp", "tool": "variant_candidates", "why": "덱 변수를 바꿀 때 — 받을 수 있는 변수(셸 두께 · 재질 · 마찰 · 옮김 · 질량)와 지금 값을 본다"},
+        {"backend": "smart-twin-mcp", "tool": "study_create", "why": "변수 · 목적 · 제약 · 예산으로 연구를 만든다(쓰기). CAD 변수(cad_op)는 평가기를 비우고, 덱 변수 · 모프 기저만이면 dynaforge_kcr, KMM 레시피면 kmm_recipe_kcr"},
+        {"backend": "_gateway", "tool": "design_candidates_to_decks", "why": "평가기 없는 연구에서 — study_dir 를 주면 다음 후보를 받아 설계안 · 이월 · DynaForge 덱까지 짓는다(쓰기)"},
+        {"backend": "_gateway", "tool": "design_decks_evaluate", "why": "그 덱을 전각도 낙하로 내고 끝난 KPI 를 연구 원장에 적는다(쓰기 — 무거운 해석 · 다시 후보를 받으면 연구가 배운 뒤다)"},
+        {"backend": "smart-twin-mcp", "tool": "study_tick", "why": "평가기가 있는 연구에서만 — 박자 한 번이 끝난 것을 거두고 다음 후보를 낸다(쓰기 — 잡 · 답의 wait_s 뒤에 다시)"},
+        {"backend": "smart-twin-mcp", "tool": "study_result", "why": "평가 목록을 좋은 순(sort=best)으로 본다 — 모프 기저로 고른 값은 design_candidates_to_decks 의 confirm=best 로 CAD 에서 확인한다"}
+      ],
+      "confirm_writes": [["smart-twin-mcp", "study_create"], ["_gateway", "design_candidates_to_decks"], ["_gateway", "design_decks_evaluate"], ["smart-twin-mcp", "study_tick"]],
+      "samples": ["리브 두께와 필렛으로 응력이 가장 낮은 설계 찾는 연구 만들어줘", "설계 연구에서 지금까지 제일 좋은 후보 보여줘"],
+      "apps": ["smart-twin-mcp", "heax-step_forge", "heax-kooremapper_mcp"],
+      "source": "HWAXPortal docs/cad-revision-loop(계약 §7 · §10 · HB-RL3 · HB-RL4 · RL-D41) · KooSlurm 698deef9 study_* · pyKooCAE docs/manual/01_KooChainRun/commands/study.md"
     },
     "cad-ontology": {
       "title": "StepForge 온톨로지 탐색",

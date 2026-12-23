@@ -603,6 +603,19 @@ svg 만). 감사 줄에는 그 결과의 `images` · `image_bytes` 가 붙는다
 | `GATEWAY_FIG_SWEEP_S` | 3600 | 청소 주기(기동 때 한 번 디스크에서 표를 짓는다). 상한은 쓸 때마다 지킨다 |
 | `GATEWAY_ROUTINE_REPORT_FIGS` | 켬 | 분석 루틴 RA 초안(`routine_report_submit`)에 단계가 받은 그림을 싣는다(HWAXPortal docs/report-figures RF-44) — 포털이 준 `ra.figures` 가운데 부른 사람의 래스터 그림(8 MB · 40장까지)만 포털 `/agent/figures/upload` 로 그 사람 명의로 올려 같은 만들기 호출의 `extra_blocks` 에 싣고, 결과 블록 끝에 그림마다 한 줄 · 답에 `ra_figures` 셈. `0` 이면 종전처럼 글만 |
 
+## 설계 반복 사슬 — `design_candidates_to_decks` · `design_decks_evaluate`(HWAXPortal docs/cad-revision-loop RL-D41)
+
+설계 후보(변수 값) → StepForge 설계안 · 이월 → DynaForge 새 세션 덱(도구 하나), 그 덱 → 전각도 낙하 → KPI → 연구 원장(도구 하나)을 서버가 표 하나로 잇는다.
+표 · 걸음은 `design_chain.py`(표준 라이브러리만), 앱 부르기 · 신원 · 뒤에서 돌리기는 `gateway.py` 다.
+
+- **사람만** 부른다(서비스 신원은 막는다) · 읽기 전용 토큰은 못 부른다 — 서버끼리 바이트를 옮기는 다른 로컬 도구(`_LOCAL_XFER`)와 같다. 사슬은 만든 사람에게만 보인다.
+- StepForge · DynaForge REST 다리(`rest.step-forge` · `rest.dyna-forge`)가 둘 다 있어야 목록에 뜬다. 연구(`study_dir`)는 `smart-twin-mcp` 의 study 도구(전처리 이미지 v145)가 있어야 한다.
+- 걸음은 떼어 낸 작업으로 돌고 걸음마다 표를 저장한다. 재기동 · 끊김 뒤에는 `chain_id` 로 다시 부르면 잇는다 — 앱 쪽이 모두 같은 일을 두 번 하지 않는다.
+
+| env | 기본 | 뜻 |
+|---|---|---|
+| `GATEWAY_DESIGN_CHAIN_DB` | 데이터 루트의 `design-chains.sqlite` | 사슬 표(후보 값 · 앱의 id · KPI — 덱이나 CAD 는 없다). 자리 규칙은 `GATEWAY_FIG_DIR` 과 같다(체크아웃 밖) |
+
 ## 결과 손잡이 — 큰 도구 결과를 머리 + 손잡이로(선택, 기본 꺼짐 — HWAXPortal docs/token-saving offload-v2 §3-2 B · TS-3 · TS-6)
 
 개인 Claude 의 토큰은 도구 결과가 문맥에 그대로 쌓이는 양에서 나온다. 켜면 큰 결과의 원문을 주인만 보는 저장소에 두고 Claude 에는 앞머리와 손잡이만

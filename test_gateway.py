@@ -22664,6 +22664,9 @@ def test_RL_D46_REST_주소는_MCP_주소에서_셈하고_rest_표에는_두지_
         assert gw._smarttwin_rest_base() == want
     monkeypatch.setenv("GATEWAY_SMARTTWIN_REST_BASE", "http://h:1/z/")
     assert gw._smarttwin_rest_base() == "http://h:1/z"
+    monkeypatch.delenv("GATEWAY_SMARTTWIN_REST_BASE")
+    monkeypatch.setattr(gw, "_provision_env_value", lambda k, path=None: {"GATEWAY_SMARTTWIN_REST_BASE": "http://box:2/q", "GATEWAY_DESIGN_CHAIN_DB": "/data/c.db"}.get(k, ""))
+    assert gw._smarttwin_rest_base() == "http://box:2/q" and str(gw._chain_db_setting()) == "/data/c.db", "박스 파일 provision.env 에 적어도 듣는다"
     assert "smart-twin-mcp" not in gw.REST
 
 

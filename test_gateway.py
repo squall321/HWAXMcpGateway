@@ -21838,8 +21838,8 @@ def test_RL_D43_덱에_넣지_않은_새_파트를_넣은_것과_가른다(monke
     out, err = run()
     assert err is False and out["new_parts"] == 1 and out["state"] == "final"
     rows = out["left_out_parts"]
-    assert out["left_out"] == 2 and rows[0] == {"name": "보스", "why": skip["why"]} and rows[1]["name"] == "ASM/CLIP" and len(rows) == 2
-    assert len(rows[1]["why"]) < 190
+    assert out["left_out"] == 2 and rows[1] == {"name": "보스", "why": skip["why"], "by": "deck"} and rows[0]["name"] == "ASM/CLIP" and len(rows) == 2, "사람이 정할 줄이 먼저다"
+    assert (out["left_out_open"], out["left_out_proposed"]) == (1, 0) and len(rows[0]["why"]) < 190
     run, _rec, _want = _c2d_kit(monkeypatch, plan={"added": [skip] * 300})
     got = run()[0]
     assert (got["new_parts"], got["left_out"], len(got["left_out_parts"])) == (0, 300, 10)
@@ -21847,6 +21847,19 @@ def test_RL_D43_덱에_넣지_않은_새_파트를_넣은_것과_가른다(monke
         run, _rec, _want = _c2d_kit(monkeypatch, plan=body)
         got = run()[0]
         assert (got["new_parts"], got["left_out"], got["left_out_parts"]) == (0, 0, []), body
+
+
+def test_RL_D44_빼기로_정한_새_파트는_사람과_앞_덱의_것만_끝난_줄로_센다():
+    """StepForge 가 정한 꼴(12-24) — added[].suggestion.decided. LLM · 규칙의 제안은 사람이 확인할 줄로 남는다(DynaForge 의 초안 규칙과 같다)."""
+    def row(name, sug): return {"path": name, "action": "add", "fragment": None, "why": "w", "suggestion": sug}
+    def dec(by, action="leave_out"): return {"removed_in_deck": False, "decided": {"action": action, "by": by, "reason": "r"}}
+    rows = [row("사람", dec("human")), row("덱", {"removed_in_deck": True}), row("LLM", dec("llm")), row("규칙", dec("rule")), row("없음", {"removed_in_deck": False}), row("빈", None)]
+    got = gw._co_new_parts({"added": rows})
+    assert (got["left_out"], got["left_out_open"], got["left_out_proposed"]) == (6, 4, 2)
+    assert [(r["name"], r.get("by")) for r in got["left_out_parts"]] == [("LLM", "llm"), ("규칙", "rule"), ("없음", None), ("빈", None), ("사람", "human"), ("덱", "deck")]
+    odd = [row("a", dec("robot")), row("b", dec("human", "drop")), row("c", {"decided": "leave_out"}), row("d", {"removed_in_deck": "yes"})]
+    got = gw._co_new_parts({"added": odd})
+    assert (got["left_out_open"], got["left_out_proposed"]) == (4, 0), "모르는 꼴은 정한 것으로 세지 않는다"
 
 
 def test_RL_D38_계획_묶음을_앞_세션의_파생_연산에_한_요청으로_넘긴다(monkeypatch):

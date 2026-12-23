@@ -657,7 +657,7 @@ def view_decks(doc: dict, *, view: str = "rows", cursor=None) -> dict:
     if any(v.get("new_parts") for v in doc["variants"].values()):
         note.append("new_parts 가 있는 덱은 새 파트의 접촉을 사람이 본다")
     left = list(dict.fromkeys(f"{x['name']}({x['why']})" for v in doc["variants"].values() for x in v.get("left_out_parts") or []))
-    if left:                                                 # 덱은 확정(final)으로 선다 — 말하지 않으면 빠진 채 해석한다
+    if left:                                                 # 확정(final)으로 설 수도 있다(DynaForge 판에 따라 다름) — 말하지 않으면 빠진 채 해석한다
         note.append(f"left_out 은 덱에 넣지 않은 새 파트다 — 그 파트 없이 해석된다: {' / '.join(left[:3])}" + (f" 외 {len(left) - 3}" if len(left) > 3 else ""))
     if n.get("draft"):
         note.append("draft 는 이월 계획에 사람이 볼 줄이 남은 덱이다 — 해석은 include_draft 를 줄 때만 낸다")

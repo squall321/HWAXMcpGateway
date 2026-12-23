@@ -9232,13 +9232,25 @@ class _DeriveRefused(Exception):
         self.code, self.status, self.detail = code, status, detail
 
 
+def _left_out_by(row: dict) -> str | None:
+    """넣지 않은 새 파트 한 줄을 누가 정했나 — "deck"(앞 덱이 일부러 지운 꼴) · "human" · "llm" · "rule", 아무도 안 정했으면 None. 자리는 added[].suggestion 안이다(계약 §6)."""
+    sug = row.get("suggestion") if isinstance(row.get("suggestion"), dict) else {}
+    done = sug.get("decided") if isinstance(sug.get("decided"), dict) else {}
+    if done.get("action") == "leave_out" and done.get("by") in ("human", "llm", "rule"):
+        return done["by"]
+    return "deck" if sug.get("removed_in_deck") is True else None
+
+
 def _co_new_parts(plan: dict) -> dict:
-    """계획의 새 파트(added[]) → {new_parts: 덱에 넣은 수, left_out: 넣지 않은 수, left_out_parts: 그 앞 10 줄 [{name, why}]}. StepForge 는 닮은 옛 파트가 덱에 없거나 덱에서 지워졌으면
-    조각(fragment)을 비우고 까닭만 적는다 — DynaForge 는 그 파트 없이 덱을 짓고 상태는 확정(final)이라, 세어 주지 않으면 빠진 것을 아무도 모른다."""
+    """계획의 새 파트(added[]) → {new_parts: 덱에 넣은 수, left_out: 넣지 않은 수, left_out_open: 그 가운데 사람이 아직 정해야 하는 수, left_out_proposed: 그 가운데 LLM · 규칙이
+    빼자고 제안한 수, left_out_parts: 앞 10 줄 [{name, why, by?}] — 정할 줄이 먼저다}. StepForge 는 닮은 옛 파트가 덱에 없거나 덱에서 지워졌으면 조각(fragment)을 비우고 까닭만
+    적는다 — DynaForge 는 그 파트 없이 덱을 짓는다. 세어 주지 않으면 빠진 것을 아무도 모른다. 확정으로 세는 결정은 사람과 앞 덱의 것뿐이다(DynaForge 의 초안 규칙과 같다)."""
     rows = [r for r in plan.get("added") or [] if isinstance(r, dict)] if isinstance(plan.get("added"), list) else []
-    out = [r for r in rows if not (isinstance(r.get("fragment"), dict) and r["fragment"].get("ok") is not False)]
-    return {"new_parts": len(rows) - len(out), "left_out": len(out),
-            "left_out_parts": [{"name": _clip(r.get("name") or r.get("path"), 80), "why": _clip(r.get("why") or "까닭을 받지 못했다", 160)} for r in out[:10]]}
+    out = [(r, _left_out_by(r)) for r in rows if not (isinstance(r.get("fragment"), dict) and r["fragment"].get("ok") is not False)]
+    out.sort(key=lambda x: x[1] in ("human", "deck"))
+    by = [x[1] for x in out]
+    return {"new_parts": len(rows) - len(out), "left_out": len(out), "left_out_open": sum(b not in ("human", "deck") for b in by), "left_out_proposed": sum(b in ("llm", "rule") for b in by),
+            "left_out_parts": [{"name": _clip(r.get("name") or r.get("path"), 80), "why": _clip(r.get("why") or "까닭을 받지 못했다", 160), **({"by": b} if b else {})} for r, b in out[:10]]}
 
 
 async def _co_bundle(dl: str, prev: str, deck_id: str, project_id: str, want_key: str, tmps: list) -> tuple[dict, list[dict]]:

@@ -371,6 +371,28 @@ def test_confirm_best_and_by_id(kit):
     assert e.value.code == "no_candidate"
 
 
+def test_confirm_tells_whether_the_rebuilt_deck_is_the_one_the_study_solved(kit):
+    """실물 시험(12-24) — StepForge 기저로 만든 덱과 같은 값의 CAD 설계안에서 이월한 덱이 바이트까지 같았다. 같으면 확인 해석은 헛돈다."""
+    io, store = kit
+    io.study["variables"][0]["kind"] = "morph_basis"
+    io.study["evaluator"] = {"kind": "dynaforge_kcr"}
+    a = cand(io.study, {"rib_t": 0.7, "n_rib": 2})
+    ask = args(candidates=None, study_dir="/s", confirm="best")
+    io.results = [{**a, "kpis": {"stress_part7": 100.0}}]
+    doc = go(io, store, ask, steps=6)
+    assert dc.settled(doc) and dc.same_deck(doc) is None and "same_deck" not in dc.view_decks(doc), "연구가 덱 지문을 남기지 않았으면 말하지 않는다"
+    sha = dc.row_of(doc, doc["candidates"][0])["deck"]["sha256"]
+    for ref, want in ((sha.upper(), True), ("f" * 64, False)):
+        io.results = [{**a, "kpis": {"stress_part7": 100.0}, "deck_sha256": ref}]
+        fresh, _ = run(dc.start(io, store, "me" + ref[:3], ask))
+        assert dc.same_deck(fresh) is None and "same_deck" not in dc.view_decks(fresh), "덱이 아직 없다"
+        for _ in range(6):
+            run(dc.advance(io, fresh, store.save))
+        got = dc.view_decks(fresh)
+        assert dc.settled(fresh) and got["same_deck"] is want and ("다시 낼 것이 없다" in got["note"][-1]) is want
+        assert ("연구가 푼 덱과 같다" in dc.view_decks(fresh, view="state")["state"]) is want
+
+
 # ── 걸음 ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 def many(n):
     return [{"values": {"rib_t": round(0.5 + i * 0.01, 3), "n_rib": 2}} for i in range(n)]

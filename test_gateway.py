@@ -22162,6 +22162,20 @@ def test_RL_D41_후보에서_덱까지_한_부름에_잇고_파생은_그_사람
     assert '"design_candidates_to_decks"' in open(gw.AUDIT_PATH, encoding="utf-8").read()
 
 
+def test_RL_D44_확인한_덱이_연구가_푼_덱과_같으면_해석을_다시_권하지_않는다(monkeypatch):
+    app = _chain_kit(monkeypatch)
+    app.study["variables"][0]["kind"], app.study["evaluator"] = "morph_basis", {"kind": "dynaforge_kcr"}
+    a = {**tdc.cand(app.study, {"rib_t": 0.7, "n_rib": 2}), "kpis": {"stress_part7": 100.0}}
+    ask = {"project_id": "p1", "space": "main", "study_dir": "/s", "confirm": "best"}
+    app.results = [{**a, "deck_sha256": "a" * 64}]                  # 가짜 DynaForge 가 내는 파생 덱의 지문
+    out = _decks(**ask)
+    assert out["settled"] and out["same_deck"] is True and gw.CHAIN_EVAL_TOOL.name not in out["next"] and "사람이 정한다" in out["next"], out
+    app.results = [{**a, "deck_sha256": "b" * 64}]
+    monkeypatch.setattr(gw, "_request_user", lambda: "b@x.com")     # 다른 사람의 사슬 — 같은 인자라도 새로 선다
+    out = _decks(**ask)
+    assert out["settled"] and out["same_deck"] is False and gw.CHAIN_EVAL_TOOL.name in out["next"], out
+
+
 def test_RL_D41_남의_사슬은_없는_사슬이고_인자_없이_부르면_내_최근_사슬을_준다(monkeypatch):
     _chain_kit(monkeypatch)
     cid = _decks(**_CHAIN_ARGS)["chain_id"]

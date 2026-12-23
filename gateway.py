@@ -9749,6 +9749,8 @@ async def _design_candidates_to_decks(a: dict) -> types.CallToolResult:
         nxt = _CHAIN_HALT_NEXT
     elif not view["settled"]:
         nxt = f"{CHAIN_DECKS_TOOL.name}(chain_id='{chain_id}', view='state') — 다 될 때까지 이어 부른다(부르지 않으면 다음 걸음으로 가지 않는다)"
+    elif n.get("ready") and _dc.same_deck(doc):
+        nxt = "고른 값을 CAD 로 확인했다(해석을 다시 낼 것이 없다) — 설계안 과제(rows 의 variant_project)를 StepForge 에서 보고, 공식 개정으로 올릴지는 사람이 정한다"
     elif n.get("ready") or n.get("draft"):
         nxt = f"{CHAIN_EVAL_TOOL.name}(chain_id='{chain_id}', profile=<DynaForge auto_profiles 의 것>) — 무거운 해석이라 사람에게 묻고 낸다"
     else:

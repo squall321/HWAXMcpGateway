@@ -179,7 +179,8 @@ def _split_study(study: dict, cad_names: set, *, confirm: bool) -> list[dict]:
         elif kind == "morph_basis" and not confirm:
             raise ChainError("morph_basis_study", f"변수 {v['name']} 은 모프 기저다 — 그 연구는 study_tick 이 돌린다. 고른 값을 CAD 로 확인할 때는 confirm 을 준다")
         elif v["name"] not in cad_names:
-            raise ChainError("variable_not_in_space", f"연구의 변수 {v['name']} 이 설계 공간에 없다 — 두 정의의 이름이 같아야 한다")
+            raise ChainError("variable_not_in_space", f"연구의 변수 {v['name']} 이 설계 공간에 없다 — 두 정의의 이름이 같아야 한다. 같은 치수인데 이름만 다르면, "
+                             f"그 변수의 이름을 {v['name']} 으로 둔 설계 공간을 save_design_space 로 하나 더 저장해 space 에 준다(연구를 다시 돌리지 않는다)")
     return deck
 
 
@@ -242,7 +243,7 @@ async def start(io, store: Store, owner: str, a: dict) -> tuple[dict, bool]:
         if a.get("confirm"):
             deck_vars = _split_study(study, cad_names, confirm=True)
             row = await _confirm_row(io, study, a["confirm"])
-            confirm = {"id": row.get("id"), "kpis": row.get("kpis") or {}}
+            confirm = {"id": row.get("id"), "kpis": row.get("kpis") or {}, "deck_sha256": str(row.get("deck_sha256") or "").lower()}
             raw = [{"id": row.get("id"), "values": row.get("values"), "source": row.get("source")}]
         else:
             if study["evaluator"]:
@@ -607,6 +608,13 @@ def settled(doc: dict) -> bool:
     return all(row_of(doc, c)["state"] in ("ready", "draft", "failed") for c in doc["candidates"])
 
 
+def same_deck(doc: dict) -> bool | None:
+    """확인 길 — CAD 로 다시 지은 덱이 연구가 푼 덱과 바이트까지 같은가. 연구가 덱 지문을 남기지 않았거나 덱이 아직 없으면 None(모른다)."""
+    ref = (doc.get("confirm") or {}).get("deck_sha256")
+    deck = row_of(doc, doc["candidates"][0])["deck"] if ref else None
+    return deck["sha256"] == ref if deck and deck.get("sha256") else None
+
+
 def _page(items: list, cursor) -> tuple[list, int | None]:
     at = cursor if isinstance(cursor, int) and cursor >= 0 else 0
     return items[at:at + PAGE], (at + PAGE if at + PAGE < len(items) else None)
@@ -615,7 +623,7 @@ def _page(items: list, cursor) -> tuple[list, int | None]:
 def view_decks(doc: dict, *, view: str = "rows", cursor=None) -> dict:
     n = counts(doc)
     if view == "state":
-        words = " · ".join(f"{WORD[k]} {n[k]}" for k in WORD if n.get(k))
+        words = " · ".join(f"{WORD[k]} {n[k]}" for k in WORD if n.get(k)) + (" · 연구가 푼 덱과 같다" if same_deck(doc) else "")
         return {"chain_id": doc["id"], "settled": settled(doc), "state": f"{doc['space']} — 후보 {len(doc['candidates'])}: {words}"[:STATE_CHARS]}
     page, nxt = _page(doc["candidates"], cursor)
     rows = []
@@ -632,6 +640,11 @@ def view_decks(doc: dict, *, view: str = "rows", cursor=None) -> dict:
     out = {"chain_id": doc["id"], "project_id": doc["project_id"], "space": doc["space"], "deck_id": doc["deck"]["deck_id"], "settled": settled(doc),
            "counts": n, "total": len(doc["candidates"]), "rows": rows, "next_cursor": nxt}
     note = []
+    same = same_deck(doc)
+    if same is not None:
+        out["same_deck"] = same
+        note.append("CAD 로 다시 지은 덱이 연구가 푼 덱과 바이트까지 같다 — 연구의 KPI 가 그대로 이 CAD 의 값이라 확인 해석을 다시 낼 것이 없다" if same
+                    else "CAD 로 다시 지은 덱이 연구가 푼 덱과 다르다 — design_decks_evaluate 로 풀어 연구의 KPI 와 견준다")
     if doc.get("filled"):
         note.append(f"값을 주지 않은 변수 {doc['filled']} 는 기준값으로 채웠다")
     if doc.get("short"):

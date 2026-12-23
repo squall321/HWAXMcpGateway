@@ -8520,6 +8520,7 @@ async def _artifact_to_dynaforge(a: dict) -> types.CallToolResult:
                         r = await cli.post(base, headers=hdrs, files=[("files", (t, s["file"], "application/octet-stream")) for s, t in uploaded])
                         if r.status_code not in (200, 201):
                             return done(False, error="DynaForge 가 파일을 받지 않았다", status=r.status_code, detail=_df_detail(r))
+                        _cache_flush_backend(DF_XFER_BACKEND)      # REST 로 바로 넣었다 — get_session 이 옮기기 전 파일 목록을 주지 않게(RL-D39)
                         made = (r.json() or {}).get("data")
                         by_name = {str(x.get("filename")): x for x in made if isinstance(x, dict)} if isinstance(made, list) else {}
                         for s, t in uploaded:
@@ -9020,6 +9021,7 @@ async def _dynaforge_deck_to_step_forge(a: dict) -> types.CallToolResult:
                 pass
     if not isinstance(got, dict) or not got.get("deck_id"):
         return done(False, code="refused", error="StepForge 답에 deck_id 가 없다 — 받는 쪽 꼴이 바뀌었을 수 있다", detail=str(got)[:200])
+    _cache_flush_backend(STE_UPLOAD_SOURCE)      # REST 로 바로 넣었다 — 비우지 않으면 list_decks 가 TTL 동안 등록 전 목록을 준다(RL-D39)
     incs = [rel for rel, _f, _n, _s in staged[1:]]
     sent = sum(n for _rel, _f, n, _s in staged)
     # 덱 등록은 StepForge 자동 이월의 걸기 자리 셋 가운데 하나다(D-720 — 새 판 파싱 끝 · set_revision supersedes · 덱 등록). 이 개정을 앞 판으로 둔 새 개정이
@@ -9189,6 +9191,7 @@ async def _carryover_to_dynaforge(a: dict) -> types.CallToolResult:
                 f.close()
             except Exception:  # noqa: BLE001 — 임시 파일 닫기 실패가 답을 바꾸지 않는다
                 pass
+    _cache_flush_backend(DF_XFER_BACKEND)
     added = plan.get("added")
     return done(True, session_id=str(got["session_id"]), prior_session_id=prior, created=bool(got.get("created")), state=got.get("state"),
                 job_state=got.get("job_state"), new_parts=len(added) if isinstance(added, list) else 0, files_count=len(staged), bytes=total)

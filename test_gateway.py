@@ -21953,3 +21953,21 @@ def test_HB_RL1b_StepForge_OpenAPI_를_못_받으면_모름이라_그대로_넣�
     run, rec, _f = _d2s_kit(monkeypatch, openapi=None)
     out, err = run()
     assert err is False and out["deck_id"].startswith("d-") and len(rec["openapi"]) == 3, out
+
+
+@pytest.mark.parametrize("which", ["deck", "derive", "artifact"])
+def test_RL_D39_REST_로_바로_넣은_뒤에는_그_앱의_응답_캐시를_비운다(monkeypatch, which):
+    """비우지 않으면 list_decks · get_session 이 TTL(300초) 동안 넣기 전 목록을 준다 — 등록하고 곧바로 다시 부르면 「등록 안 됨」 이 된다."""
+    seen = []
+    monkeypatch.setattr(gw, "_cache_flush_backend", seen.append)
+    if which == "deck":
+        run, _rec, _f = _d2s_kit(monkeypatch)
+        want = "heax-step_forge"
+    elif which == "derive":
+        run, _rec, _w = _c2d_kit(monkeypatch)
+        want = "heax-kooremapper_mcp"
+    else:
+        kit, _rec, _w = _a2d_kit(monkeypatch)
+        run, want = (lambda: kit(carryover_key=_A2D_KEY)), "heax-kooremapper_mcp"
+    out, err = run()
+    assert err is False and seen == [want], (out, seen)

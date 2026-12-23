@@ -9046,7 +9046,8 @@ async def _dynaforge_deck_to_step_forge(a: dict) -> types.CallToolResult:
 #  · 앞 세션은 짐작하지 않는다 — StepForge 덱 등록의 출처(source.session_id)다. 그 세션이 지금도 앞 판 과제에 묶여 있고 주인이 StepForge 를 쓸 수 있을
 #    때만 넘긴다(받기 전 · 넣기 바로 앞 두 번). 덱 바이트가 그 세션에 없으면 DynaForge 가 deck_not_found 로 거절한다.
 #  · 받은 plan.json 의 sha256 앞 12 가 부른 쪽이 본 plan_key 와 같아야 한다 — 그 사이 계획이 바뀌었으면 넘기지 않는다(plan_changed — 새 줄이 다시 온다).
-#  · 옵션은 주지 않는다(DynaForge 기본값 — 접촉 물려받기 inherit 를 켜지 않는다 · RL-D34). 같은 (앞 세션, 계획)이면 DynaForge 가 앞 파생을 돌려준다.
+#  · 옵션은 `rebind=geometric`(바뀐 파트의 접촉 · 구속 · 하중을 자리로 다시 잇기 — 자동 사슬만 켠다, 계약 §6) 하나만 준다. 나머지는 DynaForge 기본값이고
+#    새 파트의 접촉 물려받기(inherit)는 켜지 않는다(RL-D34). 같은 (앞 세션, 계획, 옵션)이면 DynaForge 가 앞 파생을 돌려준다.
 CARRY_TO_DF_TOOL = types.Tool(
     name="step_forge_carryover_to_dynaforge",
     description="(자동 사슬 전용) StepForge 새 개정의 이월 계획 묶음을 DynaForge 파생 연산에 서버끼리 넘겨 새 세션을 짓는다.",
@@ -9161,7 +9162,7 @@ async def _carryover_to_dynaforge(a: dict) -> types.CallToolResult:
                 # ④ 넘기기 — linked_cad 는 늘 준다(묶이지 않은 새 세션은 서비스 계정이 못 읽어 다음 개정에서 끊긴다 — 계약 §5)
                 for s in staged:
                     s["file"].seek(0)
-                form = {"linked_cad": json.dumps({"project_id": project_id}), **({"dev_rev": dev_rev} if dev_rev else {})}
+                form = {"linked_cad": json.dumps({"project_id": project_id}), "rebind": "geometric", **({"dev_rev": dev_rev} if dev_rev else {})}
                 files = [("plan", ("plan.json", staged[0]["file"], "application/json"))]
                 files += [("files", (s["name"], s["file"], "application/octet-stream")) for s in staged[1:]]
                 r = await cli.post(f"{sess_url}/derive", headers=dh, data=form, files=files)

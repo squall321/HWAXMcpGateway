@@ -21804,7 +21804,8 @@ def test_RL_D38_계획_묶음을_앞_세션의_파생_연산에_한_요청으로
     parts = rec["derived"][0]
     assert {f: c for n, f, c in parts if n in ("plan", "files")} == want and [f for n, f, _c in parts if n == "plan"] == ["plan.json"]
     form = {n: c.decode() for n, f, c in parts if n not in ("plan", "files")}
-    assert json.loads(form.pop("linked_cad")) == {"project_id": "P2"} and form == {"dev_rev": "dv2"}, "옵션은 주지 않는다(접촉 물려받기를 켜지 않는다)"
+    assert json.loads(form.pop("linked_cad")) == {"project_id": "P2"} and form == {"dev_rev": "dv2", "rebind": "geometric"}, \
+        "자리로 다시 잇기만 켠다(계약 §6) — 새 파트의 접촉 물려받기는 켜지 않는다"
     assert all(h["authorization"] == "Bearer svc-df-token" and "x-forwarded-user" not in h for _m, _p, h in rec["df"])
     assert rec["asked"] == [(_D2S_OWNER, ["plat:stepforge"])] * 2 and rec["owner_reads"] == 2, "받기 전과 넣기 바로 앞"
     assert [a for n, a in rec["sf"] if n == "carryover_report"] == [{"project_id": "P1", "deck_id": "d1", "other_project_id": "P2", "limit": 1}]

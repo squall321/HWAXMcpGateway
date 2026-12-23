@@ -13617,6 +13617,9 @@ def _readonly_denial(name: str, arguments: dict) -> str:
         if name == FIG_DOC_TOOL.name:
             return f"read_only: figure_to_doc — {_RO_WHY}은 MX 백서 문서에 그림을 넣지 못한다. figure_get · figure_list 만 된다."
         return f"read_only: figure_to_report — {_RO_WHY}은 보고서에 그림을 넣지 못한다. figure_get · figure_list 만 된다."
+    if name in _LOCAL_XFER:
+        # 서버끼리 옮기는 도구도 경로에 없는 로컬 도구다 — 안쪽은 앱의 REST 로 바로 넣어 이 판정을 다시 지나지 않으므로 여기서 막는다
+        return f"read_only: {name} — {_RO_WHY}은 앱 사이로 파일을 옮기거나 덱을 짓지 못한다(받는 앱에 쓴다)."
     resolved = route.get(name) or alias_route.get(name)
     if resolved is None:
         return ""      # 아래 'unknown tool' 로 끝난다 — 없는 도구를 읽기 전용 까닭으로 가리지 않는다
@@ -16044,6 +16047,7 @@ _LOCAL_READ = frozenset({SEARCH_CONV_TOOL.name, LIST_APPS_TOOL.name, SEARCH_TOOL
                          # 이벤트 받기(MCP 현대화 M4) — 안쪽 원천 호출은 그 이름으로 다시 판정된다. 끈 박스에서는 이 이름이 게이트웨이 도구가 아니라 넣지 않는다
                          *([EVENTS_POLL_TOOL.name] if EVENTS_ON and EVENTS_TOOL_ON else [])})
 _ROUTINE_NAMES = frozenset(t.name for t in ROUTINE_TOOLS)
+_LOCAL_XFER = frozenset(t.name for t in (ARTIFACT_TO_STE_TOOL, ARTIFACT_TO_DF_TOOL, DF_DECK_TO_SF_TOOL, CARRY_TO_DF_TOOL))
 
 
 # 진행 중인 CallTool 수 — 재기동 때 이것이 0 이 될 때까지 짧게 기다린다(_GracefulServer, HG-11).

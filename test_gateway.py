@@ -21959,6 +21959,13 @@ def test_HB_RL1b_StepForge_OpenAPI_를_못_받으면_모름이라_그대로_넣�
     assert err is False and out["deck_id"].startswith("d-") and len(rec["openapi"]) == 3, out
 
 
+def test_읽기_전용_토큰은_서버끼리_옮기는_쓰기_도구를_부르지_못한다():
+    """로컬 도구라 경로가 없어 읽기 판정이 「없는 도구」 로 지나쳤다 — 안쪽은 앱의 REST 로 바로 쓴다(ste 업로드 · DynaForge 세션 · StepForge 등록)."""
+    for name in ("artifact_to_ste_upload", "artifact_to_dynaforge_session", "dynaforge_deck_to_step_forge", gw.CARRY_TO_DF_TOOL.name):
+        assert gw._readonly_denial(name, {}).startswith("read_only:"), name
+    assert gw._readonly_denial("dynaforge_hotspots_to_step_forge", {}) == ""
+
+
 # ── DynaForge 리포트 핫스폿 → StepForge 수정안 dynaforge_hotspots_to_step_forge(HWAXPortal docs/cad-revision-loop HB-RL4 · RL-D39) ──────────
 _HS_SHA = "ab" * 32
 _HS_INC = [{"relpath": "mesh/a.k", "sha256": "cd" * 32, "bytes": 5}]

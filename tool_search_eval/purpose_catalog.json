@@ -864,7 +864,7 @@
    ]
   },
   "heax-step_forge": {
-   "why": "StepForge 새 판의 도구 — main de5a9ce1(12-02, D-714)의 section_compare · main 42a72dc1(12-14, D-720)의 덱 목록 · 이월 상태 · 판정 기억 · main a91db715(12-20, D-723 · D-724)의 설계 변수 · 설계 공간 · 일괄 · 수정안 — 이 이름표는 11-27 판이라 없다(dev 게이트웨이는 재배포 뒤 이미 본다)",
+   "why": "StepForge 새 판의 도구 — main de5a9ce1(12-02, D-714)의 section_compare · main 42a72dc1(12-14, D-720)의 덱 목록 · 이월 상태 · 판정 기억 · main a91db715(12-20, D-723 · D-724)의 설계 변수 · 설계 공간 · 일괄 · 수정안 · main cbbffc0a(12-23, D-728)의 간소화 CAD 잇기 — 이 이름표는 11-27 판이라 없다(dev 게이트웨이는 재배포 뒤 이미 본다)",
    "tools": [
     "section_compare",
     "list_decks",
@@ -875,7 +875,9 @@
     "save_design_space",
     "variant_batch_result",
     "hotspot_proposals",
-    "list_proposal_rules"
+    "list_proposal_rules",
+    "link_simplified_cad",
+    "simplify_report"
    ]
   },
   "reportarchive": {

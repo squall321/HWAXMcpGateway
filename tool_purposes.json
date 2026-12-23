@@ -483,6 +483,24 @@
       "apps": ["heax-step_forge", "heax-kooremapper_mcp"],
       "source": "HWAXPortal docs/cad-revision-loop(HB-RL1a · HB-RL1b · HB-RL3 — 개정 이월 사슬 · RL-D23 · RL-D29) · StepForge 이월 a87 ~ a89 · D-720 덱 등록 · 자동 이월 · DynaForge 12-20 파생 세션 · 계보"
     },
+    "cad-simplified-follow": {
+      "title": "새 상세 CAD 를 앞 간소화 CAD 와 같은 규칙으로 간소화",
+      "summary": "손으로 간소화한 CAD 를 그 상세 CAD 에 한 번 이어 두면, 상세 CAD 의 다음 개정이 설 때 StepForge 가 앞 간소화에서 읽은 규칙으로 새 간소화 CAD 를 짓고 등록한 해석 덱의 이월까지 스스로 건다. 규칙으로 정할 수 없는 파트가 있으면 멈추고(held) 사람에게 묻는다 — 상태와 사람이 볼 줄만 짧게 읽는다.",
+      "triggers": ["간소화 cad", "간소화 캐드", "간소화 규칙", "같은 규칙으로 간소화", "간소화 이어", "디피처링", "defeature", "간소화 보고서"],
+      "entry": ["heax-step_forge", "simplify_report"],
+      "steps": [
+        {"backend": "heax-step_forge", "tool": "link_simplified_cad", "why": "처음 한 번 간소화 CAD 과제를 상세 CAD 과제에 잇는다(쓰기 — detail_project 와 함께 · 아는 크기 기준은 rules). 멈춘(held) 판을 사람이 그대로 쓰기로 했을 때도 지은 과제만 주어 부른다 — 이월까지 이어진다"},
+        {"backend": "heax-step_forge", "tool": "run_job", "why": "새 상세 CAD 가 오기 전에 규칙부터 읽어 볼 때만 — 상세 CAD 과제에 kind simplify · params {simplified_project}(쓰기 — 잡)"},
+        {"backend": "heax-step_forge", "tool": "set_revision", "why": "새 상세 CAD 를 앞 상세 CAD 의 다음 개정으로 정한다(쓰기 — 사람이 정하는 칸). 여기서 앱이 짓기 잡을 스스로 건다(답의 simplify_jobs)"},
+        {"backend": "heax-step_forge", "tool": "get_project_meta", "why": "simplified.auto 줄의 state 를 본다 — queued · running · done · held · failed · blocked"},
+        {"backend": "heax-step_forge", "tool": "simplify_report", "why": "held 면 view=\"review\" 로 사람이 볼 줄과 까닭을 보여 준다(줄의 see = 짝 단면 호출 · next = 고쳐 다시 짓는 호출). 규칙만 읽었으면 reproduced · by_hand · rules.sizes 를 본다"},
+        {"backend": "heax-step_forge", "tool": "carryover_report", "why": "간소화 CAD 과제의 해석 덱 이월을 view=\"summary\" 로 본다 — 다음은 개정 이월 목적(cad-revision-carryover)의 묶음 옮기기부터다"}
+      ],
+      "confirm_writes": [["heax-step_forge", "link_simplified_cad"], ["heax-step_forge", "run_job"], ["heax-step_forge", "set_revision"]],
+      "samples": ["새 상세 CAD 를 지난번이랑 같은 규칙으로 간소화해줘", "간소화 CAD 가 왜 멈췄는지 보여줘"],
+      "apps": ["heax-step_forge"],
+      "source": "StepForge D-728(main cbbffc0a · docs/OPS-2026-12-22-simplified-cad.md) · HWAXPortal docs/cad-revision-loop RL-D36"
+    },
     "cad-design-edit": {
       "title": "CAD 설계안 편집을 해석 덱에 반영",
       "summary": "인식한 면 · 피처를 지목해 치수 고치기 · 필렛 · 모따기 · 피처 지우기와 더하기(구멍 · 보스 · 리브 · 창 · 살) · 옮기기 · 간격 맞추기 · 파트 바꾸기로 설계안 과제를 짓고(원본은 그대로 · 미리 보기가 기본), 원본 → 설계안 이월로 해석 덱에 옮긴다. 우리 메시 덱은 번호를 지키며 모프하고, DynaForge 세션 덱이면 계획 묶음을 서버끼리 옮겨 새 세션으로 파생한다.",

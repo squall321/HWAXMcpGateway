@@ -1,12 +1,30 @@
 # 게이트웨이 그룹 인가 순수 로직 단위 테스트 (네트워크·백엔드 불필요).
+import atexit
 import base64
 import json
+import shutil
+import tempfile
+from pathlib import Path
 
 import mcp.types as types
 import pytest
 
 import gateway as gw
 import test_design_chain as tdc      # 세 앱의 가짜를 배선 시험이 함께 쓴다
+
+# 아래 격리 픽스처는 **이 파일에서** 돌 때만 걸린다. 다른 파일이 `from test_gateway import *` 로 시험을 끌어가면 밑줄 픽스처는 따라오지 않아 시험 전부가 박스의
+# 실제 파일에 쓴다 — dev 감사 원장이 두 번(11-17 · 12-23) 잘렸다. 그래서 ① 별표로는 아무것도 내주지 않고 ② 이 모듈이 실리는 순간 게이트웨이가 쓰는 자리
+# (감사 원장 곁 · *.local.* 덧씌우기 · 점으로 시작하는 캐시)를 임시 폴더로 돌린다 — 픽스처가 빠져도 박스에는 닿지 않는다.
+__all__: list[str] = []
+_BOX_DATA = Path(gw.AUDIT_PATH).resolve().parent
+_BOX_TMP = Path(tempfile.mkdtemp(prefix="gw-test-box-"))
+atexit.register(shutil.rmtree, _BOX_TMP, ignore_errors=True)
+_BOX_WRITES = {"AUDIT_PATH", "TOOL_QUERY_LOG_DIR", "FIG_DIR", "RES_DIR", "IX_DIR", "CHAIN_DB", "USAGE_ROLLUP_PATH", "ADOPTION_PATH"}
+for _n, _v in list(vars(gw).items()):
+    if _n in _BOX_WRITES or isinstance(_v, Path) and (".local." in _v.name or _v.name.startswith(".")):
+        setattr(gw, _n, type(_v)(_BOX_TMP / Path(_v).name))
+_BOX_LEFT = [n for n, v in vars(gw).items() if isinstance(v, Path) and not Path(gw.__file__).resolve().is_relative_to(_BOX_DATA)
+             and v.resolve().is_relative_to(_BOX_DATA)]
 
 
 @pytest.fixture(autouse=True)
@@ -159,6 +177,14 @@ def _no_core_vocab(monkeypatch, tmp_path):
 
 def _tool(name: str) -> types.Tool:
     return types.Tool(name=name, description="", inputSchema={"type": "object"})
+
+
+def test_시험을_다른_파일이_끌어가도_박스의_원장과_덧씌우기에_닿지_않는다():
+    """11-17 · 12-23 사고 — 격리 픽스처가 빠진 채 시험 전부가 돌아 dev 감사 원장이 잘리고 박스 덧씌우기가 시험 내용으로 덮였다."""
+    ns: dict = {}
+    exec("from test_gateway import *", ns)
+    assert not [n for n in ns if n.startswith("test_")]
+    assert _BOX_LEFT == [], "데이터 루트를 가리키는 자리를 새로 만들었으면 _BOX_WRITES 에 더한다"
 
 
 def test_parse_groups():
@@ -19914,18 +19940,20 @@ def test_M4_start_sh_는_SDK_2x_가_없는_파이썬이면_띄우지_않고_떠_
         port = srv.getsockname()[1]
         env = {"PATH": os.environ["PATH"], "GATEWAY_PORT": str(port), "GATEWAY_CONFIG": str(tmp_path / "none.json")}
         for arg in ([], ["restart"]):
-            r = _m4_sp.run(["bash", str(d / "start.sh"), *arg], capture_output=True, text=True, timeout=60, env=env)
+            r = _m4_sp.run(["bash", str(d / "start.sh"), *arg], capture_output=True, text=True, errors="replace", timeout=60, env=env)
             assert r.returncode == 1 and "MCP SDK 2.x" in r.stderr and "1." in r.stderr, (arg, r.stdout, r.stderr)
             assert "tools/gateway-wheels/install.sh" in r.stderr and "종료" not in r.stdout, "떠 있는 게이트웨이를 내리지 않는다"
         venv = here / ".venv"
         if _m4_py_mcp_major(venv / "bin" / "python") != 2:
             pytest.skip("이 리포의 .venv(mcp 2.x)가 없다")
         (d / ".venv").symlink_to(venv)
-        r = _m4_sp.run(["bash", str(d / "start.sh")], capture_output=True, text=True, timeout=60, env=env)
+        r = _m4_sp.run(["bash", str(d / "start.sh")], capture_output=True, text=True, errors="replace", timeout=60, env=env)
         assert r.returncode == 1 and "MCP SDK 2.x" not in r.stderr and "점유" in r.stderr, (r.stdout, r.stderr)
-        r = _m4_sp.run(["bash", str(d / "start.sh"), "stop"], capture_output=True, text=True, timeout=60,
+        r = _m4_sp.run(["bash", str(d / "start.sh"), "stop"], capture_output=True, text=True, errors="replace", timeout=60,
                        env={**env, "PATH": os.environ["PATH"]})
         assert "MCP SDK 2.x" not in r.stderr, "stop 은 파이썬 판과 상관없이 돈다"
+        # 포트를 쥔 것은 이 pytest 다 — 명령줄에 test_gateway.py 가 있어도 게이트웨이로 보고 내리면 안 된다(12-23 에 회귀가 스스로 내려갔다)
+        assert r.returncode == 1 and "게이트웨이가 아니다" in r.stderr, (r.stdout, r.stderr)
 
 
 def test_M4_요구_판은_requirements_에_고정되고_이_venv_와_같다():

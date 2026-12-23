@@ -73,7 +73,7 @@ if [ "$STOP" != "0" ]; then
   if [ -n "$OWNER" ]; then
     OWNER_CMD="$(tr '\0' ' ' < "/proc/$OWNER/cmdline" 2>/dev/null || true)"
     case "$OWNER_CMD" in
-      *gateway.py*)
+      *[/\ ]gateway.py*)     # 이름 앞이 / 나 빈칸일 때만 — test_gateway.py 를 돌리는 pytest 를 게이트웨이로 보고 내린 적이 있다(12-23)
         echo "· :$PORT 게이트웨이 종료 (pid=$OWNER)"
         kill "$OWNER" 2>/dev/null || true
         for _ in $(seq 1 20); do
@@ -121,7 +121,7 @@ except Exception:
   OWNER="$(ss -tlnpH "sport = :$PORT" 2>/dev/null | grep -oE 'pid=[0-9]+' | head -1 | cut -d= -f2)"
   OWNER_CMD="$(tr '\0' ' ' < "/proc/${OWNER:-0}/cmdline" 2>/dev/null || true)"
   case "$OWNER_CMD" in
-    *gateway.py*)
+    *[/\ ]gateway.py*)
       # 우리 게이트웨이가 포트를 물고 있는데 헬스가 죽었다 = 먹통. 여기서 거부하면
       # update-all 5단계의 자동 복구(services.sh up)가 막혀 되살릴 방법이 없어진다.
       # 그래서 정리하고 새로 띄운다 — 이게 치유 경로다.

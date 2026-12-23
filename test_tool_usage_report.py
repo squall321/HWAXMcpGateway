@@ -82,5 +82,6 @@ def test_못_읽으면_2_로_끝나고_까닭을_말한다(tmp_path):
 
 
 def test_감사_경로는_게이트웨이와_같은_규칙이다():
-    import gateway  # noqa: PLC0415
-    assert tur.AUDIT_DEFAULT == gateway.AUDIT_PATH
+    # 새 파이썬에서 읽는다 — 같은 프로세스의 gateway 는 test_gateway 가 쓰는 자리를 임시 폴더로 돌려 두었을 수 있다
+    p = subprocess.run([sys.executable, "-c", "import gateway; print(gateway.AUDIT_PATH)"], cwd=str(HERE), capture_output=True, text=True, timeout=60)
+    assert p.returncode == 0 and tur.AUDIT_DEFAULT == p.stdout.strip().splitlines()[-1], p.stderr

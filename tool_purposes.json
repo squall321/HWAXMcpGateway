@@ -527,6 +527,7 @@
       "triggers": ["핫스폿 수정안", "핫스팟 수정안", "핫스폿 피처", "응력 집중 수정", "결과 수정안", "나쁜 자리 고치", "취약 부위 수정", "수정안 규칙"],
       "entry": ["heax-kooremapper_mcp", "report_hotspots"],
       "steps": [
+        {"backend": "_gateway", "tool": "dynaforge_hotspots_to_step_forge", "why": "한 번에 잇는 길 — 리포트 id 와 CAD 과제 id 만 주면 핫스폿 줄을 받아 덱을 바이트로 맞대고 수정안까지 받는다. deck_not_registered 면 아래 등록부터, 줄을 골라 넘기거나 이 도구가 없으면 아래 걸음으로 간다"},
         {"backend": "heax-kooremapper_mcp", "tool": "report_hotspots", "why": "view=\"contract\" 로 핫스폿 줄(덱 · 파트 · 요소 · 좌표 · 값 · 단위)을 받는다 — 요소 번호(elem)가 있는 줄만 그대로 다음 호출에 넘긴다. 없는 줄(전각도 압축 리포트)은 좌표가 각도 런의 틀이라 엉뚱한 면에 이어질 수 있어 넘기지 않고 그렇다고 말한다"},
         {"backend": "heax-step_forge", "tool": "list_decks", "why": "그 결과를 낸 덱이 어느 CAD 개정에 등록됐는지(deck_id) 본다"},
         {"backend": "_gateway", "tool": "dynaforge_deck_to_step_forge", "why": "등록이 없을 때만 — DynaForge 세션 덱을 그 CAD 개정에 서버끼리 등록한다(쓰기)"},

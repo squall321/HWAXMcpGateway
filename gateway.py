@@ -5912,7 +5912,7 @@ async def _list_tool_apps(arguments: dict) -> types.CallToolResult:
     if DF_XFER_SITE in REST:                   # _local_tools 와 같은 조건(HB-RL1a)
         by_app["_gateway"].append(ARTIFACT_TO_DF_TOOL)
     if DF_XFER_SITE in REST and SF_REST_SITE in REST:      # _local_tools 와 같은 조건(HB-RL1b)
-        by_app["_gateway"].append(DF_DECK_TO_SF_TOOL)
+        by_app["_gateway"].extend([DF_DECK_TO_SF_TOOL, DF_HOTSPOTS_TO_SF_TOOL])
     # 연결이 끊긴 백엔드는 도구가 집계되지 않아 목록에서 통째로 사라진다 — 접근성 점검이
     # 목적이므로 '앱은 있는데 지금 불통'을 보이게 빈 항목으로 채운다.
     for _k in backends:
@@ -9040,6 +9040,132 @@ async def _dynaforge_deck_to_step_forge(a: dict) -> types.CallToolResult:
                 **({"carryover_jobs": jobs[:DF_XFER_SHOW]} if jobs else {}), next=nxt)
 
 
+# ── DynaForge 리포트 핫스폿 → StepForge CAD 수정안(HWAXPortal docs/cad-revision-loop HB-RL4 · 계약 §9 · 결정 RL-D39) ─────────────────────
+# 두 앱은 덱을 서로 다른 이름으로 부른다 — DynaForge 줄의 deck 은 {session_id, file_id, sha256}, StepForge 가 받는 deck 은 {step_forge_project, deck_id}.
+# 그 자리를 허브가 채운다. LLM 이 줄 스무 개를 받아 고쳐 다시 넘기면 같은 글이 모델을 두 번 지나고 번호를 옮겨 적다 틀린다 — 서버끼리 잇는다.
+#  · 덱 맞대기는 이름이 아니라 바이트다 — StepForge 등록의 닫힘 지문(core/deck_registry.fingerprint)을 리포트 원본 K 파일의 sha256 으로 다시 세어 같은
+#    등록만 고른다. 인클루드 바이트는 등록 쪽 값을 쓰므로 주 덱이 같다는 것까지만 말한다(deck.includes_checked=false).
+#  · 요소 번호가 있는 줄만 넘긴다(RL-D30) — DynaForge 는 자리를 비우고(결과 틀), 자리는 StepForge 가 요소로 잰다. 없는 줄은 세어 말한다.
+#  · 읽기다 — 두 앱에서 부르는 셋(report_hotspots · list_decks · hotspot_proposals)이 모두 읽기 판정이다. 부르는 사람의 자격 그대로 _call_tool_body 를 탄다.
+DF_HOTSPOT_MAX = 20         # StepForge hotspot_proposals 가 한 번에 받는 줄(계약 §9)
+DF_HOTSPOTS_TO_SF_TOOL = types.Tool(
+    name="dynaforge_hotspots_to_step_forge",
+    description=(
+        "DynaForge 해석 리포트의 핫스폿(응력 · 변형이 몰린 자리)을 StepForge CAD 의 파트 · 면 · 피처에 잇고 수정안을 받는다 — 두 앱의 덱 이름을 서버가 바이트로 맞대어 "
+        "채우므로 줄을 받아 옮겨 적지 않아도 된다.\n언제 쓰나 — 「이 리포트의 나쁜 자리에 CAD 수정안」. 리포트를 낸 덱이 그 CAD 과제에 등록돼 있어야 한다(없으면 "
+        "deck_not_registered 와 등록하는 법을 준다).\n처음이면 StepForge 가 수정안 잡을 걸고 step_forge.wait_s 를 준다 — 그만큼 뒤 같은 인자로 다시 부르면 보고서가 온다. "
+        "요소 번호가 없는 줄(전각도 압축 리포트)은 넘기지 않고 skipped 로 센다 — 같은 런의 deep 리포트로 부른다. CAD · 덱은 바꾸지 않는다."
+    ),
+    inputSchema={
+        "type": "object",
+        "properties": {
+            "report_id": {"type": "string", "description": "DynaForge 리포트 id(list_reports)"},
+            "project_id": {"type": "string", "description": "StepForge 과제(CAD 개정) id — 그 덱이 등록된 과제"},
+            "deck_id": {"type": "string", "description": "StepForge 덱 등록 id(16진 12자 — list_decks). 비우면 리포트의 원본 덱과 바이트가 같은 등록을 찾는다. "
+                                                          "주면 그 등록을 쓰고, 원본 덱과 같은 바이트인지는 deck.verified 로 말한다"},
+            "criterion": {"type": "string", "description": "판정 기준 하나(von_mises · max_principal · eff_plastic_strain …) — 비우면 von_mises 먼저"},
+            "part_id": {"type": "integer", "description": "이 PID 의 핫스폿만(선택)"},
+            "top": {"type": "integer", "minimum": 1, "maximum": DF_HOTSPOT_MAX, "default": DF_HOTSPOT_MAX, "description": f"값이 큰 차례로 몇 줄(1~{DF_HOTSPOT_MAX})"},
+            "view": {"type": "string", "enum": ["summary", "rows"], "default": "summary",
+                     "description": "summary — 줄마다 한 줄 요약 · rows — 줄마다 파트 · 면 · 피처 · 사실 · 수정안(쪽으로)"},
+            "cursor": {"type": "integer", "minimum": 0, "description": "rows 의 다음 쪽 — 앞 답의 step_forge.next_cursor"},
+        },
+        "required": ["report_id", "project_id"],
+    },
+    annotations=types.ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True),
+)
+
+
+def _deck_fingerprint(main_name: str, main_sha: str, includes: list) -> str:
+    """StepForge 닫힘 지문(core/deck_registry.fingerprint — 계약 §1)과 같은 셈. 시험이 두 원문을 맞댄다."""
+    doc = {"main": {"name": main_name, "sha256": main_sha},
+           "includes": [{"relpath": f.get("relpath"), "sha256": f.get("sha256")} for f in includes if isinstance(f, dict)]}
+    return hashlib.sha256(json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+async def _dynaforge_hotspots_to_step_forge(a: dict) -> types.CallToolResult:
+    t0 = time.monotonic()
+    report_id, project_id = str(a.get("report_id") or "").strip(), str(a.get("project_id") or "").strip()
+    want = str(a.get("deck_id") or "").strip().lower()
+    src = {"report_id": report_id, "project_id": project_id}
+
+    def done(ok: bool, **kw) -> types.CallToolResult:
+        out = {"ok": ok, **kw, "source": src}
+        _audit(DF_HOTSPOTS_TO_SF_TOOL.name, "_gateway", ok, None if ok else str(kw.get("error") or "")[:200], round((time.monotonic() - t0) * 1000),
+               caller=_request_user() or None, note=f"{report_id}→{project_id}:{kw.get('sent', 0)}")
+        return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps(out, ensure_ascii=False))], isError=not ok)
+
+    if not all(re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", x) for x in (report_id, project_id)) or (want and not re.fullmatch(r"[0-9a-f]{12}", want)):
+        return done(False, code="bad_args", error="report_id · project_id 가 필요하다(deck_id 를 주면 16진 12자)")
+    try:
+        top = min(max(int(a.get("top") or DF_HOTSPOT_MAX), 1), DF_HOTSPOT_MAX)
+        q = {"report_id": report_id, "view": "contract", "top": top}
+        if a.get("criterion"):
+            q["criterion"] = str(a["criterion"])
+        if a.get("part_id") is not None:
+            q["part_id"] = int(a["part_id"])
+        view = "rows" if a.get("view") == "rows" else "summary"
+        cursor = None if a.get("cursor") is None else int(a["cursor"])
+    except (TypeError, ValueError):
+        return done(False, code="bad_args", error="top · part_id · cursor 는 정수다")
+    try:
+        # ① 핫스폿 — 계약 꼴
+        got = await _app_json(DF_XFER_BACKEND, "report_hotspots", q, "DynaForge")
+        rows = [r for r in got.get("hotspots") or [] if isinstance(r, dict)]
+        if got.get("view") != "contract":
+            return done(False, code="old_app", error="이 DynaForge 판은 핫스폿을 CAD 잇기 꼴(view=contract)로 내지 않는다")
+        send = [r for r in rows if r.get("elem") is not None]
+        told = {"quantity": got.get("quantity"), "quantities": got.get("quantities"), "total": got.get("total")}
+        if not send:
+            why = got.get("note") or next((r.get("reason") for r in rows if r.get("reason")), None) or "핫스폿이 없다"
+            return done(False, code="no_element" if rows else "no_hotspots", error=str(why)[:300], skipped=len(rows), **told,
+                        **({"detail": "자리를 확인할 요소 번호가 없는 줄은 CAD 에 잇지 않는다 — 같은 런의 deep 리포트로 다시 부른다"} if rows else {}))
+        # ② 덱 — 리포트의 원본 K 파일과 바이트가 같은 StepForge 등록
+        deck = send[0].get("deck") if isinstance(send[0].get("deck"), dict) else {}
+        sha, session = str(deck.get("sha256") or "").lower(), str(deck.get("session_id") or "")
+        if not sha and not want:
+            return done(False, code="deck_unknown", error="리포트에 묶인 원본 덱이 없어 어느 등록인지 가릴 수 없다", **told,
+                        detail="StepForge list_decks 에서 그 해석의 덱을 골라 deck_id 로 준다")
+        decks, off = [], 0
+        for _ in range(20):
+            page = await _app_json(STE_UPLOAD_SOURCE, "list_decks", {"project_id": project_id, "limit": 100, "offset": off}, "StepForge")
+            got_rows = [r for r in page.get("decks") or [] if isinstance(r, dict)]
+            decks += got_rows
+            off += len(got_rows)
+            if not got_rows or not page.get("more_after"):
+                break
+        same = [d for d in decks if sha and _deck_fingerprint(str(d.get("main_name") or ""), sha, d.get("includes") or []) == str(d.get("sha256") or "").lower()]
+        if want:
+            pick = next((d for d in decks if d.get("deck_id") == want), None)
+            if pick is None:
+                return done(False, code="deck_unknown", error=f"그 과제에 덱 등록 {want} 가 없다", registered=len(decks))
+        else:
+            same = [d for d in same if (d.get("source") or {}).get("session_id") == session] or same
+            if not same:
+                return done(False, code="deck_not_registered", error="리포트를 낸 덱이 그 CAD 과제에 등록돼 있지 않다", registered=len(decks),
+                            session_id=session or None, file_id=deck.get("file_id"),
+                            detail=f"{DF_DECK_TO_SF_TOOL.name}(session_id · deck · project_id)로 등록한 뒤 다시 부른다. 메시가 같은 다른 등록으로 볼 때만 deck_id 를 준다")
+            if len(same) > 1:
+                return done(False, code="deck_ambiguous", error="주 덱이 같은 등록이 여럿이다(인클루드가 다르다) — deck_id 를 골라 준다",
+                            decks=[{"deck_id": d.get("deck_id"), "main_name": d.get("main_name"), "registered_at": d.get("registered_at")} for d in same[:10]])
+            pick = same[0]
+        verified = any(d is pick or d.get("deck_id") == pick.get("deck_id") for d in same)
+        ref = {"step_forge_project": project_id, "deck_id": pick["deck_id"]}
+        # ③ 수정안
+        args = {"project_id": project_id, "deck_id": pick["deck_id"], "hotspots": [{**r, "deck": ref} for r in send], "view": view}
+        if cursor is not None:
+            args["cursor"] = cursor
+        ans = await _app_json(STE_UPLOAD_SOURCE, "hotspot_proposals", args, "StepForge")
+    except _SteUploadAbort as e:
+        return done(False, code="upstream", error=str(e.args[0]), **({"detail": e.args[1]} if len(e.args) > 1 else {}))
+    note = [] if verified else ["고른 덱이 리포트의 원본 덱과 같은 바이트인지 확인하지 못했다 — 요소 번호가 같은 메시일 때만 맞다"]
+    if len(rows) > len(send):
+        note.append(f"요소 번호가 없는 {len(rows) - len(send)}줄은 넘기지 않았다(자리 확인 안 됨)")
+    return done(True, sent=len(send), skipped=len(rows) - len(send), **told,
+                deck={**ref, "main_name": pick.get("main_name"), "verified": verified, **({"includes_checked": False} if pick.get("includes") else {})},
+                **({"note": note} if note else {}), step_forge=ans)
+
+
 # ── StepForge 이월 계획 → DynaForge 새 세션 파생(HWAXPortal docs/cad-revision-loop HB-RL2 W2 · 결정 RL-D38) ─────────────────────────────
 # 새 개정의 이월 계획이 서면 자동 사슬(포털 개정 따라가기)이 이 도구 하나를 부른다 — 계획 · 동반 파일을 서버끼리 받아 DynaForge 파생 연산
 # (POST /api/v1/sessions/{앞 세션}/derive multipart)에 한 요청으로 넘긴다. 앞 세션은 그대로 두고 새 세션이 선다.
@@ -9070,11 +9196,11 @@ _CARRY_READS = frozenset({f"{STE_UPLOAD_SOURCE}:{n}" for n in ("carryover_state"
 _SVC_INNER_READS: ContextVar[frozenset] = ContextVar("hwax_svc_inner_reads", default=frozenset())
 
 
-async def _sf_json(original: str, args: dict) -> dict:
-    """StepForge 읽기 도구 하나 → JSON 객체. 못 읽으면 _SteUploadAbort."""
-    name = _rt_exposed(STE_UPLOAD_SOURCE, original)
+async def _app_json(backend: str, original: str, args: dict, label: str) -> dict:
+    """백엔드 읽기 도구 하나 → JSON 객체. 못 읽으면 _SteUploadAbort."""
+    name = _rt_exposed(backend, original)
     if name is None:
-        raise _SteUploadAbort(f"StepForge 도구 {original} 이 이 게이트웨이에 없다")
+        raise _SteUploadAbort(f"{label} 도구 {original} 이 이 게이트웨이에 없다")
     res = await _call_tool_body(name, args)
     text = _rt_text(res)
     try:
@@ -9082,8 +9208,12 @@ async def _sf_json(original: str, args: dict) -> dict:
     except ValueError:
         got = None
     if not isinstance(got, dict):
-        raise _SteUploadAbort(f"StepForge {original} 을 읽지 못했다", text[:300])
+        raise _SteUploadAbort(f"{label} {original} 을 읽지 못했다", text[:300])
     return got
+
+
+async def _sf_json(original: str, args: dict) -> dict:
+    return await _app_json(STE_UPLOAD_SOURCE, original, args, "StepForge")
 
 
 async def _carryover_to_dynaforge(a: dict) -> types.CallToolResult:
@@ -12884,7 +13014,7 @@ def _local_tools() -> list[types.Tool]:
     if DF_XFER_SITE in REST:                   # DynaForge 사람별 REST 가 있을 때만 — 같은 까닭(HB-RL1a)
         local.append(ARTIFACT_TO_DF_TOOL)
     if DF_XFER_SITE in REST and SF_REST_SITE in REST:      # 두 REST 다리가 다 있을 때만(HB-RL1b — 단언 설정은 부를 때 까닭과 함께 막는다)
-        local.append(DF_DECK_TO_SF_TOOL)
+        local += [DF_DECK_TO_SF_TOOL, DF_HOTSPOTS_TO_SF_TOOL]
     return local
 
 
@@ -15908,6 +16038,7 @@ _LOCAL_READ = frozenset({SEARCH_CONV_TOOL.name, LIST_APPS_TOOL.name, SEARCH_TOOL
                          ONTO_LOOKUP_TOOL.name,                            # 온톨로지 조회 — 안쪽 허브 호출은 그 이름으로 다시 판정된다
                          GAS_TRANSPORT_TOOL.name,                          # 가스 투과 물성 — 안쪽 MaterialTwin 읽기도 그 이름으로 다시 판정된다
                          RELIAB_TOOL.name,                                 # 신뢰성 시험 조건 — 안쪽 TestScope 읽기는 그 사람 토큰으로 다시 판정된다
+                         DF_HOTSPOTS_TO_SF_TOOL.name,                      # 핫스폿 → 수정안 — 안쪽 셋이 그 이름으로 다시 판정된다
                          RA_REPORT_FORMAT_TOOL.name,                       # 심의 보고서 RA 형식 · 게시판 — 박스 파일을 읽기만 한다
                          READONLY_ALLOWLIST_TOOL.name,                     # 읽기 전용 허용 목록 보기(관리자) — 고치기는 REST PATCH 뿐이다
                          # 이벤트 받기(MCP 현대화 M4) — 안쪽 원천 호출은 그 이름으로 다시 판정된다. 끈 박스에서는 이 이름이 게이트웨이 도구가 아니라 넣지 않는다
@@ -16134,6 +16265,8 @@ async def _call_tool_body(name: str, arguments: dict):
         return await _artifact_to_dynaforge(arguments or {})
     if name == DF_DECK_TO_SF_TOOL.name:
         return await _dynaforge_deck_to_step_forge(arguments or {})
+    if name == DF_HOTSPOTS_TO_SF_TOOL.name:
+        return await _dynaforge_hotspots_to_step_forge(arguments or {})
     if name == CARRY_TO_DF_TOOL.name:
         return await _carryover_to_dynaforge(arguments or {})
     if name == GAS_TRANSPORT_TOOL.name:
@@ -16603,7 +16736,7 @@ def _bearer_gate(app, pat_verifier=None):
                         GAS_TRANSPORT_TOOL, RELIAB_TOOL, RA_REPORT_FORMAT_TOOL, *PROCEDURE_TOOLS, *_res_tools(), *_ix_tools(),
                         *([ARTIFACT_TO_STE_TOOL] if STE_UPLOAD_SITE in REST else []),
                         *([ARTIFACT_TO_DF_TOOL] if DF_XFER_SITE in REST else []),
-                        *([DF_DECK_TO_SF_TOOL] if DF_XFER_SITE in REST and SF_REST_SITE in REST else [])):
+                        *([DF_DECK_TO_SF_TOOL, DF_HOTSPOTS_TO_SF_TOOL] if DF_XFER_SITE in REST and SF_REST_SITE in REST else [])):
                 _map.setdefault(_lt.name, "_gateway")
             if ARG_SCORE_NESTED:
                 # 도구 수 맞추기(M0) — tools/list 가 내는 로컬 도구 전부(_local_tools — REST 다리 rest_catalog · rest_call 포함)를 싣는다. 손 목록에서

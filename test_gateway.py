@@ -21245,7 +21245,8 @@ def test_HB_RL3_목적_표에_설계_반복_묶음_둘이_있다():
     f = P["design-hotspot-fix"]
     fs = [(s["backend"], s["tool"]) for s in f["steps"]]
     assert fs.index((DF, "report_hotspots")) < fs.index((SF, "hotspot_proposals")) < fs.index((SF, "save_design_space")), fs
-    assert "contract" in f["steps"][0]["why"], "계약 꼴 보기로 받아야 줄을 그대로 넘긴다"
+    assert fs[0] == ("_gateway", "dynaforge_hotspots_to_step_forge"), "한 번에 잇는 길이 먼저다(RL-D39)"
+    assert "contract" in f["steps"][1]["why"], "계약 꼴 보기로 받아야 줄을 그대로 넘긴다"
     assert [SF, "hotspot_proposals"] not in f["confirm_writes"] and f"{SF}:hotspot_proposals" in gw.READ_OVERRIDE
     v = P["design-variants"]
     vs = [(s["backend"], s["tool"]) for s in v["steps"]]
@@ -21953,6 +21954,120 @@ def test_HB_RL1b_StepForge_OpenAPI_를_못_받으면_모름이라_그대로_넣�
     run, rec, _f = _d2s_kit(monkeypatch, openapi=None)
     out, err = run()
     assert err is False and out["deck_id"].startswith("d-") and len(rec["openapi"]) == 3, out
+
+
+# ── DynaForge 리포트 핫스폿 → StepForge 수정안 dynaforge_hotspots_to_step_forge(HWAXPortal docs/cad-revision-loop HB-RL4 · RL-D39) ──────────
+_HS_SHA = "ab" * 32
+_HS_INC = [{"relpath": "mesh/a.k", "sha256": "cd" * 32, "bytes": 5}]
+
+
+def _hs_row(elem=7, **kw):
+    return {"deck": {"session_id": "S1", "file_id": 3, "sha256": _HS_SHA}, "pid": 4, "elem": elem, "xyz_mm": None, "frame": "initial",
+            "quantity": "von_mises", "value": 310.0, "unit": "MPa", "time_ms": 1.2, "run": "r1", "reason": "자리를 비웠습니다", **kw}
+
+
+def _hs_deck(main="main.k", sha=_HS_SHA, includes=_HS_INC, session="S1", **kw):
+    fp = gw._deck_fingerprint(main, sha, includes)
+    return {"deck_id": fp[:12], "sha256": fp, "main_name": main, "includes": includes, "source": {"kind": "dynaforge_session", "session_id": session}, **kw}
+
+
+def _hs_kit(monkeypatch, *, rows=None, decks=None, got=None, ans=None, fail=()):
+    calls = []
+    decks = [_hs_deck()] if decks is None else decks
+    monkeypatch.setattr(gw, "route", {"df_report_hotspots": ("heax-kooremapper_mcp", "report_hotspots"),
+                                      **{n: ("heax-step_forge", n) for n in ("list_decks", "hotspot_proposals")}})
+
+    async def body(name, args):
+        calls.append((name, json.loads(json.dumps(args))))
+        if name in fail:
+            return types.CallToolResult(content=[types.TextContent(type="text", text="권한이 없다")], isError=True)
+        if name == "df_report_hotspots":
+            rr = [_hs_row()] if rows is None else rows
+            out = got if got is not None else {"view": "contract", "quantity": "von_mises", "quantities": ["von_mises"], "hotspots": rr, "total": len(rr)}
+        elif name == "list_decks":
+            off = args["offset"]
+            page = decks[off:off + 2]
+            out = {"decks": page, "more_after": max(0, len(decks) - off - len(page))}
+        else:
+            out = ans or {"state": "queued", "job_id": "J1", "wait_s": 20}
+        return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps(out))], isError=False)
+    monkeypatch.setattr(gw, "_call_tool_body", body)
+
+    def run(**kw):
+        res = asyncio.run(gw._dynaforge_hotspots_to_step_forge({"report_id": "R1", "project_id": "P1", **kw}))
+        return json.loads(res.content[0].text), res.is_error
+    return run, calls
+
+
+def test_RL_D39_덱을_바이트로_맞대어_채우고_요소가_있는_줄만_넘긴다(monkeypatch):
+    other = [_hs_deck(sha="ee" * 32), _hs_deck(main="other.k", sha="ff" * 32), _hs_deck()]
+    run, calls = _hs_kit(monkeypatch, rows=[_hs_row(7), _hs_row(None), _hs_row(9)], decks=other)
+    out, err = run(criterion="von_mises", part_id=4)
+    assert err is False and (out["sent"], out["skipped"], out["quantity"]) == (2, 1, "von_mises"), out
+    assert calls[0] == ("df_report_hotspots", {"report_id": "R1", "view": "contract", "top": 20, "criterion": "von_mises", "part_id": 4})
+    name, args = calls[-1]
+    want = {"step_forge_project": "P1", "deck_id": _hs_deck()["deck_id"]}
+    assert name == "hotspot_proposals" and args["deck_id"] == want["deck_id"] and args["view"] == "summary" and "cursor" not in args
+    assert [(h["elem"], h["deck"]) for h in args["hotspots"]] == [(7, want), (9, want)] and args["hotspots"][0]["reason"], "줄의 다른 칸은 그대로"
+    assert out["deck"] == {**want, "main_name": "main.k", "verified": True, "includes_checked": False}
+    assert out["step_forge"] == {"state": "queued", "job_id": "J1", "wait_s": 20} and "1줄은 넘기지 않았다" in out["note"][0]
+
+
+def test_RL_D39_쪽과_보기를_그대로_넘긴다(monkeypatch):
+    run, calls = _hs_kit(monkeypatch)
+    out, err = run(view="rows", cursor=0, top=99)
+    assert err is False and calls[-1][1]["view"] == "rows" and calls[-1][1]["cursor"] == 0 and calls[0][1]["top"] == 20 and "note" not in out
+
+
+@pytest.mark.parametrize("kit, args, code", [
+    ({"rows": [_hs_row(None)]}, {}, "no_element"), ({"rows": []}, {}, "no_hotspots"),
+    ({"got": {"clusters": []}}, {}, "old_app"), ({"rows": [_hs_row(deck=None)]}, {}, "deck_unknown"),
+    ({"decks": []}, {}, "deck_not_registered"), ({"decks": [_hs_deck(sha="ee" * 32)]}, {}, "deck_not_registered"),
+    ({"decks": [_hs_deck(), _hs_deck(includes=[])]}, {}, "deck_ambiguous"),
+    ({}, {"deck_id": "0" * 12}, "deck_unknown"), ({}, {"deck_id": "zz"}, "bad_args"), ({}, {"report_id": "../x"}, "bad_args"), ({}, {"top": "x"}, "bad_args"),
+    ({"fail": ("df_report_hotspots",)}, {}, "upstream"), ({"fail": ("list_decks",)}, {}, "upstream")])
+def test_RL_D39_모르면_까닭을_말하고_수정안을_부르지_않는다(monkeypatch, kit, args, code):
+    run, calls = _hs_kit(monkeypatch, **kit)
+    out, err = run(**args)
+    assert err is True and out["code"] == code and not [n for n, _a in calls if n == "hotspot_proposals"], out
+
+
+def test_RL_D39_사람이_준_덱은_쓰되_같은_바이트인지_말한다(monkeypatch):
+    far = _hs_deck(sha="ee" * 32)
+    run, calls = _hs_kit(monkeypatch, decks=[_hs_deck(), far])
+    out, err = run(deck_id=far["deck_id"])
+    assert err is False and out["deck"]["deck_id"] == far["deck_id"] and out["deck"]["verified"] is False and "확인하지 못했다" in out["note"][0]
+    out, _ = run(deck_id=_hs_deck()["deck_id"])
+    assert out["deck"]["verified"] is True and "note" not in out
+    run, _c = _hs_kit(monkeypatch, rows=[_hs_row(deck=None)], decks=[far])
+    out, err = run(deck_id=far["deck_id"])
+    assert err is False and out["deck"]["verified"] is False
+
+
+def test_RL_D39_같은_주_덱이_여럿이면_그_세션에서_온_등록을_고른다(monkeypatch):
+    mine, theirs = _hs_deck(includes=[], session="S1"), _hs_deck(session="S2")
+    run, _c = _hs_kit(monkeypatch, decks=[theirs, mine])
+    out, err = run()
+    assert err is False and out["deck"]["deck_id"] == mine["deck_id"], out
+
+
+def test_RL_D39_읽기_도구로_실리고_읽기_전용_토큰이_부른다(monkeypatch):
+    monkeypatch.setattr(gw, "REST", {"dyna-forge": {"base": "http://df.test"}, "step-forge": {"base": "http://hub.test"}})
+    t = next(x for x in gw._local_tools() if x.name == "dynaforge_hotspots_to_step_forge")
+    assert t.annotations.read_only_hint is True and t.name in gw._LOCAL_READ
+    monkeypatch.setattr(gw, "REST", {"dyna-forge": {"base": "http://df.test"}})
+    assert t.name not in {x.name for x in gw._local_tools()}
+
+
+def test_RL_D39_덱_지문은_StepForge_원문과_같은_셈이다():
+    src = gw.Path(gw.__file__).resolve().parent.parent / "StepForge" / "core" / "deck_registry.py"
+    if not src.exists():
+        pytest.skip("StepForge 리포가 옆에 없다")
+    text = src.read_text(encoding="utf-8")
+    body = text[text.index("def fingerprint("):]
+    ns = {"hashlib": hashlib, "json": json, "DECK_ID_CHARS": 12}
+    exec(body[:body.index("\ndef ", 5)].split("\n\n\n")[0], ns)      # noqa: S102 — 형제 리포의 한 함수를 그대로 돌려 맞댄다
+    assert ns["fingerprint"]("덱.k", _HS_SHA, _HS_INC)[0] == gw._deck_fingerprint("덱.k", _HS_SHA, _HS_INC)
 
 
 @pytest.mark.parametrize("which", ["deck", "derive", "artifact"])

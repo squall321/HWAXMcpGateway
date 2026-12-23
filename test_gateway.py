@@ -185,7 +185,7 @@ def test_visible_tools(monkeypatch):
                               gw.BROWSE_EXPERTS_TOOL, gw.USE_EXPERTS_TOOL, gw.VERIFY_TOOL,
                               gw.REST_CATALOG_TOOL, gw.REST_CALL_TOOL, *gw.ROUTINE_TOOLS, *gw.INSIGHT_TOOLS,
                               *gw.FIGURE_TOOLS, gw.KIT_GET_TOOL, gw.ONTO_LOOKUP_TOOL, gw.ARTIFACT_TO_STE_TOOL, gw.ARTIFACT_TO_DF_TOOL,
-                              gw.DF_DECK_TO_SF_TOOL,
+                              gw.DF_DECK_TO_SF_TOOL, gw.DF_HOTSPOTS_TO_SF_TOOL,
                               gw.GAS_TRANSPORT_TOOL, gw.RELIAB_TOOL, gw.RA_REPORT_FORMAT_TOOL, *gw.PROCEDURE_TOOLS)}
 
     def seen(groups):
@@ -7153,6 +7153,8 @@ def _search_catalog(monkeypatch, specs=None):
     monkeypatch.setattr(gw, "_ACCESS_POLICY", {})
     monkeypatch.setattr(gw, "_request_groups", lambda: [])
     monkeypatch.setattr(gw, "_request_muted", lambda: set())
+    # 사람별 위임 앱 표도 비운다 — 박스 설정에 이 카탈로그의 앱(MX 백서 등)이 있으면 신원 없는 시험의 시야에서 그 도구가 빠져 순위가 박스마다 달랐다
+    monkeypatch.setattr(gw, "PER_USER_SSO", {})
     return tools
 
 
@@ -15217,6 +15219,7 @@ def test_GW05_옛_접두_이름으로_부르면_새_이름을_안내하고_대�
     monkeypatch.setattr(gw, "route", {})
     monkeypatch.setattr(gw, "alias_route", {})
     monkeypatch.setattr(gw, "POLICY", {})
+    monkeypatch.setattr(gw, "PER_USER_SSO", {})          # 박스 설정에 DynaForge 가 사람별 위임 앱이면 까닭이 '권한 없음' 으로 바뀐다
     monkeypatch.setattr(gw, "_request_groups", lambda: [])
     asyncio.run(gw._aggregate())
     r = asyncio.run(gw._call_tool("stepforgeprod_section_pair_view", {}))

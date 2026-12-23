@@ -22658,6 +22658,7 @@ def test_RL_D46_신원_인자_권한_설정을_받기_전에_본다(monkeypatch)
 
 def test_RL_D46_REST_주소는_MCP_주소에서_셈하고_rest_표에는_두지_않는다(monkeypatch):
     for url, want in (("http://127.0.0.1:5013/mcp", "http://127.0.0.1:5013/api"), ("https://sim.example.com/mcp", "https://sim.example.com/smarttwin-api"),
+                      ("http://127.0.0.1:15013/mcp", "http://127.0.0.1:15013/api"),      # 운영 박스 — 계산 클러스터의 데몬으로 문 터널
                       ("https://sim.example.com:8443/mcp/", "https://sim.example.com:8443/smarttwin-api")):
         monkeypatch.setitem(gw.BACKENDS, "smart-twin-mcp", {"url": url})
         assert gw._smarttwin_rest_base() == want

@@ -629,7 +629,7 @@ DynaForge 세션의 덱(`session_id` + `files`)이나 StepForge 산출물(`proje
 
 | env | 기본 | 뜻 |
 |---|---|---|
-| `GATEWAY_SMARTTWIN_REST_BASE` | MCP 주소에서 셈 — `:5013` 직결이면 `<주소>/api`, 아니면 `<호스트>/smarttwin-api` | SmartTwin MCP 의 REST 뿌리. 앞단 경로가 다른 박스에서만 적는다 |
+| `GATEWAY_SMARTTWIN_REST_BASE` | MCP 주소에서 셈 — `:5013` 이거나 이 박스 안의 주소(직결 · 터널)면 `<주소>/api`, 다른 호스트면 `<호스트>/smarttwin-api` | SmartTwin MCP 의 REST 뿌리. 앞단 경로가 다른 박스에서만 적는다 |
 
 ## 결과 손잡이 — 큰 도구 결과를 머리 + 손잡이로(선택, 기본 꺼짐 — HWAXPortal docs/token-saving offload-v2 §3-2 B · TS-3 · TS-6)
 

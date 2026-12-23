@@ -9434,13 +9434,15 @@ def _cluster_in_on() -> bool:
 
 
 def _smarttwin_rest_base() -> str:
-    """SmartTwin MCP 의 REST 뿌리 — 데몬에 바로 붙으면(:5013) <주소>/api, 앞에 nginx 가 서면 같은 호스트의 /smarttwin-api 다(KooSlurm nginx_web_production.conf).
+    """SmartTwin MCP 의 REST 뿌리 — 데몬에 바로 붙으면(:5013 이거나 이 박스 안의 터널 주소) <주소>/api, 다른 호스트의 nginx 를 지나면 /smarttwin-api 다
+    (KooSlurm nginx_web_production.conf — 앞단도 /mcp 를 그대로 쓰므로 경로로는 못 가른다. 운영 박스는 127.0.0.1 의 다른 포트로 터널을 문다).
     다르면 GATEWAY_SMARTTWIN_REST_BASE 가 덮는다. rest 표에 사이트로 두지 않는다 — 두면 rest_call 이 도구 판정을 지나지 않고 그 앱의 실행 창구에 닿는다."""
     own = (os.environ.get("GATEWAY_SMARTTWIN_REST_BASE") or "").strip().rstrip("/")
     if own:
         return own
     u = urlsplit(str((BACKENDS.get(CHAIN_SMARTTWIN) or {}).get("url") or ""))
-    return f"{u.scheme}://{u.netloc}" + ("/api" if u.port == 5013 else "/smarttwin-api") if u.netloc else ""
+    direct = u.port == 5013 or u.hostname in ("127.0.0.1", "localhost", "::1")
+    return f"{u.scheme}://{u.netloc}" + ("/api" if direct else "/smarttwin-api") if u.netloc else ""
 
 
 async def _df_stage(io: "_ChainIO", session_id: str, names: list[str], tmps: list) -> list[dict]:

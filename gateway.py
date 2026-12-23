@@ -826,6 +826,9 @@ _KEY_SEP_RX = re.compile(r"[\s_-]")
 _PII_KEY_KIND = {_KEY_SEP_RX.sub("", k).lower(): kind for kind, ks in _PII_KEYS.items() for k in ks}
 _PII_PERSON_SUB = {"name": "이름", "displayname": "이름", "fullname": "이름", "realname": "이름", "login": "계정"}
 _PII_NUM_KINDS = ("일련번호", "IMEI")          # 따옴표 없는 수(8자리 이상)도 가리는 종류
+# 사람 칸에 오지만 사람이 아닌 값 — 설계 변수의 owner 는 그 값을 적용하는 앱의 이름이다(HWAXPortal docs/cad-revision-loop/contract.md §7). 가리면
+# design_variables 의 줄을 save_design_space 로 그대로 넘길 수 없고, 연구 변수가 어느 앱의 것인지도 읽을 수 없다(12-24 실물 시험).
+_PII_APP_WORDS = frozenset({"step_forge", "dynaforge", "pykoocae"})
 _KEY_WORD_RX = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+")      # 칸 이름의 낱말 — deviceIMEI → device · IMEI, timeInterval → time · Interval
 # 칸 이름 후보 — 표의 이름(밑줄 자리에 밑줄 · 하이픈 · 빈칸이 오거나 없고, 대소문자 무시, 복수 s)과 imei · meid 를 품은 칸. 가릴지는
 # _pii_key_kind 가 가른다. 모든 칸을 훑는 꼴보다 서너 배 빠르다(StepForge 출력 1,800만 자에서 2.4초 → 0.66초).
@@ -873,9 +876,9 @@ def _luhn_ok(digits: str) -> bool:
 
 
 def _pii_value_ok(kind: str, value: str) -> bool:
-    """가릴 값인가 — 비었거나(이름이 없다) 일련번호 칸의 짧은 값(차례 번호)은 그대로 둔다."""
+    """가릴 값인가 — 비었거나(이름이 없다) 앱 이름이거나(사람이 아니다) 일련번호 칸의 짧은 값(차례 번호)은 그대로 둔다."""
     v = value.strip()
-    return bool(v) and (kind not in ("일련번호", "IMEI") or len(v) >= 6)
+    return bool(v) and v not in _PII_APP_WORDS and (kind not in ("일련번호", "IMEI") or len(v) >= 6)
 
 
 def _pii_key_kind(key: str) -> str | None:
@@ -9229,6 +9232,15 @@ class _DeriveRefused(Exception):
         self.code, self.status, self.detail = code, status, detail
 
 
+def _co_new_parts(plan: dict) -> dict:
+    """계획의 새 파트(added[]) → {new_parts: 덱에 넣은 수, left_out: 넣지 않은 수, left_out_parts: 그 앞 10 줄 [{name, why}]}. StepForge 는 닮은 옛 파트가 덱에 없거나 덱에서 지워졌으면
+    조각(fragment)을 비우고 까닭만 적는다 — DynaForge 는 그 파트 없이 덱을 짓고 상태는 확정(final)이라, 세어 주지 않으면 빠진 것을 아무도 모른다."""
+    rows = [r for r in plan.get("added") or [] if isinstance(r, dict)] if isinstance(plan.get("added"), list) else []
+    out = [r for r in rows if not (isinstance(r.get("fragment"), dict) and r["fragment"].get("ok") is not False)]
+    return {"new_parts": len(rows) - len(out), "left_out": len(out),
+            "left_out_parts": [{"name": _clip(r.get("name") or r.get("path"), 80), "why": _clip(r.get("why") or "까닭을 받지 못했다", 160)} for r in out[:10]]}
+
+
 async def _co_bundle(dl: str, prev: str, deck_id: str, project_id: str, want_key: str, tmps: list) -> tuple[dict, list[dict]]:
     """앞 판 과제 prev 의 이월 묶음(새 과제 project_id 것)을 받아 지문을 맞춘다 → (계획, 받은 줄 — 첫 줄이 plan.json). 개정 따라가기(서비스)와
     설계안 사슬(사람)이 함께 쓴다. 부른 쪽이 본 plan_key 의 계획이 아니면 _CoPlanChanged."""
@@ -9357,9 +9369,8 @@ async def _carryover_to_dynaforge(a: dict) -> types.CallToolResult:
             except Exception:  # noqa: BLE001 — 임시 파일 닫기 실패가 답을 바꾸지 않는다
                 pass
     _cache_flush_backend(DF_XFER_BACKEND)
-    added = plan.get("added")
     return done(True, session_id=str(got["session_id"]), prior_session_id=prior, created=bool(got.get("created")), state=got.get("state"),
-                job_state=got.get("job_state"), new_parts=len(added) if isinstance(added, list) else 0, files_count=len(staged), bytes=total)
+                job_state=got.get("job_state"), **_co_new_parts(plan), files_count=len(staged), bytes=total)
 
 
 # ── 설계 후보 → 설계안 → 이월 → DynaForge 덱 → 해석 → 연구 원장(HWAXPortal docs/cad-revision-loop/hb-rl4-design.md · 결정 RL-D41) ──────────
@@ -9587,8 +9598,7 @@ class _ChainIO:
                 except Exception:  # noqa: BLE001 — 임시 파일 닫기 실패가 답을 바꾸지 않는다
                     pass
         _cache_flush_backend(DF_XFER_BACKEND)
-        return {"session_id": str(got["session_id"]), "created": bool(got.get("created")), "state": got.get("state"),
-                "new_parts": len(plan["added"]) if isinstance(plan.get("added"), list) else 0}
+        return {"session_id": str(got["session_id"]), "created": bool(got.get("created")), "state": got.get("state"), **_co_new_parts(plan)}
 
 
 def _chain_int(a: dict, key: str, default: int, lo: int, hi: int) -> int:

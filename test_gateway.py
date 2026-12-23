@@ -10609,6 +10609,18 @@ def test_HG22_사내_계정_꼴은_끝_마디가_성씨일_때만_가리고_설�
     assert gw._pii_mask_obj(sc, k) == {"rows": [{"pic": "[가림:계정]", "path": "shell.thickness"}]} and k == [1], "모르는 칸 이름이어도 가린다"
 
 
+def test_RL_D43_설계_변수의_주인_앱은_사람이_아니라_가리지_않는다():
+    """12-24 실물 시험 — design_variables 의 owner 가 [가림:이름] 으로 와서 그 줄을 save_design_space 로 넘길 수 없었다."""
+    for app in ("step_forge", "dynaforge", "pykoocae"):
+        row = {"name": "rib_t", "owner": app, "bounds": [0.8, 1.6]}
+        text = json.dumps(row, ensure_ascii=False)
+        assert gw._pii_mask_text(text) == (text, 0)
+        n = [0]
+        assert gw._pii_mask_obj(row, n) == row and n == [0]
+    for person in ("홍길동", "step_forge 담당 홍길동", "gildong.hong"):
+        assert gw._pii_mask_text(json.dumps({"owner": person}, ensure_ascii=False)) == ('{"owner": "[가림:이름]"}', 1), person
+
+
 def test_HG22_칸_이름은_대소문자_밑줄_하이픈_복수를_가리지_않고_목록_원소와_사람_객체의_이름_칸까지_가린다():
     """10-30 반대 검토 — assigneeName · user_id · owners: [...] · user: {name} 이 빠져나갔다. 글 길과 구조화 길이 같은 값을 가린다."""
     keys = {"이름": ("owner", "Owner", "OWNER", "owner_name", "ownerName", "owner-name", "part_owner", "partOwner", "part_owner_name",
@@ -21742,12 +21754,15 @@ def test_RL_D37_허용_목록에_적은_작업에만_열리고_다른_자체_도
 
 
 # ── StepForge 이월 계획 → DynaForge 파생(HWAXPortal docs/cad-revision-loop RL-D38) ───────────────────────────────────────────────────
+_C2D_ADDED = {"path": "x", "name": "새 리브", "action": "add", "pid": 9, "fragment": {"ok": True, "file": "fragment_3.k"}}
+
+
 def _c2d_kit(monkeypatch, *, service=_D2S_JOB, plan=None, state=None, source=None, vis="private", linked="P1", can={"known": True, "allowed": True},
              derive=None, owner=None, build="abc123def456", decks=None):
     field, frag = bytes(range(256)) * 5, b"*KEYWORD\n*NODE\n1,0.,0.,0.\n*END\n"
     files = {"field_2.bin": field, "fragment_3.k": frag}
     body = {"format": "stepforge-carryover-plan", "version": 2, "cad": {"old": {"project_id": "P1"}, "new": {"project_id": "P2"}},
-            "files": {n: {"sha256": hashlib.sha256(b).hexdigest(), "bytes": len(b)} for n, b in files.items()}, "added": [{"path": "x"}], **(plan or {})}
+            "files": {n: {"sha256": hashlib.sha256(b).hexdigest(), "bytes": len(b)} for n, b in files.items()}, "added": [_C2D_ADDED], **(plan or {})}
     plan_b = json.dumps(body).encode()
     pk = hashlib.sha256(plan_b).hexdigest()[:12]
     arts = {("carryover_plan", "abc123def456"): ("plan.json", plan_b), ("carryover_field", "abc123def456/2"): ("field_2.bin", field),
@@ -21812,6 +21827,26 @@ def _c2d_kit(monkeypatch, *, service=_D2S_JOB, plan=None, state=None, source=Non
         res = asyncio.run(gw._carryover_to_dynaforge({"project_id": "P2", "deck_id": "d1", "plan_key": pk, **kw}))
         return json.loads(res.content[0].text), res.is_error
     return run, rec, {"plan.json": plan_b, **files}
+
+
+def test_RL_D43_덱에_넣지_않은_새_파트를_넣은_것과_가른다(monkeypatch):
+    """12-24 실물 시험 — 조각이 빈 새 파트는 덱에 없는데 상태는 final 이었다. 화면은 넣은 새 파트로 읽었다."""
+    skip = {"path": "ASM/BOSS_NEW", "name": "보스", "action": "add", "suggestion": {"removed_in_deck": True}, "fragment": None,
+            "why": "닮은 옛 파트(ASM/BOSS_A)가 덱에서 지워졌다 — 같은 간소화면 넣지 않는다(사람이 정한다)"}
+    fail = {"path": "ASM/CLIP", "name": None, "action": "add", "pid": 10, "fragment": {"ok": False, "why": "메시 실패"}, "why": "w" * 300}
+    run, _rec, _want = _c2d_kit(monkeypatch, plan={"added": [_C2D_ADDED, skip, fail, "꼴 밖"]})
+    out, err = run()
+    assert err is False and out["new_parts"] == 1 and out["state"] == "final"
+    rows = out["left_out_parts"]
+    assert out["left_out"] == 2 and rows[0] == {"name": "보스", "why": skip["why"]} and rows[1]["name"] == "ASM/CLIP" and len(rows) == 2
+    assert len(rows[1]["why"]) < 190
+    run, _rec, _want = _c2d_kit(monkeypatch, plan={"added": [skip] * 300})
+    got = run()[0]
+    assert (got["new_parts"], got["left_out"], len(got["left_out_parts"])) == (0, 300, 10)
+    for body in ({"added": []}, {"added": None}, {"added": "x"}):
+        run, _rec, _want = _c2d_kit(monkeypatch, plan=body)
+        got = run()[0]
+        assert (got["new_parts"], got["left_out"], got["left_out_parts"]) == (0, 0, []), body
 
 
 def test_RL_D38_계획_묶음을_앞_세션의_파생_연산에_한_요청으로_넘긴다(monkeypatch):
@@ -21985,7 +22020,7 @@ class _ChainApps(tdc.Apps):
 
     def plan(self, vid: str) -> bytes:
         frag = b"*KEYWORD\n*NODE\n1,0.,0.,0.\n*END\n" + vid.encode()
-        return json.dumps({"format": "stepforge-carryover-plan", "version": 2, "cad": {"new": {"project_id": f"v{vid[:6]}"}}, "added": [{"path": "x"}],
+        return json.dumps({"format": "stepforge-carryover-plan", "version": 2, "cad": {"new": {"project_id": f"v{vid[:6]}"}}, "added": [_C2D_ADDED],
                            "files": {"fragment_3.k": {"sha256": hashlib.sha256(frag).hexdigest(), "bytes": len(frag)}}}).encode()
 
     def vid(self, project: str) -> str:

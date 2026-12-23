@@ -35,8 +35,9 @@ KPI_RE = re.compile(r"[a-z0-9_]{1,40}")
 DECK_EXT = (".k", ".key", ".dyn")
 # StepForge 일괄의 후보 줄 — refused(이름이 겹침 · 사람이 고친 설계안) · disk_low 는 값의 탓이 아니다. failed 에는 형상이 안 선 것과 그 밖의 예외가 섞여 있어
 # 까닭 글에서 형상 쪽만 고른다(core/design_edits.edits_for · job_worker._variant_build · core/variant 의 글). 모르면 system 이다 — 원장에 저절로 적지 않는다.
-# 준 기준값이 지금 형상과 다른 것(baseline_mismatch)은 바탕이 바뀐 것이라 뺀다. 줄에 fault 칸이 오면 그것을 쓴다.
-_SHAPE_WHY = re.compile(r"다시 얹지 못했다|왕복 확인이 어긋나|부피 있는 솔리드 하나가 아니다")
+# 준 기준값이 지금 형상과 다른 것(baseline_mismatch)은 바탕이 바뀐 것이라 뺀다. 줄에 fault 칸(StepForge D-736)이 오면 그것을 쓰고, 글은 그 전 판의
+# 줄에만 쓴다 — 왕복 확인이 어긋난 것은 형상이 선 뒤의 일이라 그쪽 뜻 그대로 system 이다.
+_SHAPE_WHY = re.compile(r"다시 얹지 못했다|형상이 유효하지 않다|부피 있는 솔리드 하나가 아니다")
 OPEN_VARIANT = ("queued", "carry", "planned", "applying")
 WORD = {"queued": "설계안 짓기 대기", "carry": "이월 대기", "planned": "파생 대기", "applying": "DynaForge 적용 중", "sweep": "덱 변수 적용 중",
         "flatten": "후보 덱 펼치는 중", "ready": "덱 준비됨", "draft": "덱 준비됨(볼 줄 남음)", "failed": "실패"}
@@ -306,6 +307,8 @@ async def start(io, store: Store, owner: str, a: dict) -> tuple[dict, bool]:
                              sorted(c["id"] for c in cands)])[:20]
     old = store.get(chain_id, owner)
     if old is not None:
+        if study and not confirm and [c for c in old["candidates"] if c.pop("told", None)]:
+            store.save(old)                                    # 연구가 다시 낸 후보는 원장에 없다(폴더를 새로 만들었거나 줄을 안 받았다) — 다시 적는다
         return old, False
     prior = await io.session(deck["session_id"])
     if prior.get("mine") is not True:
@@ -400,6 +403,7 @@ def _take_row(v: dict, r: dict, deck_id: str) -> bool:
         return False
     v["project"] = r.get("variant_project")
     v["mass_delta_g"] = r.get("mass_delta_g")
+    v["mass_why"] = one_line(r["mass_why"], 160) if r.get("mass_delta_g") is None and r.get("mass_why") else None
     c = next((x for x in r.get("carryover") or [] if isinstance(x, dict) and x.get("deck_id") == deck_id), None)
     word, why = (c or {}).get("state"), (c or {}).get("why")
     if c is None:
@@ -464,7 +468,8 @@ async def _derive(io, doc: dict, save) -> None:
             else:
                 _fail(v, "system", e.why, e.code)
         else:
-            _moved(v, "applying", session_id=got["session_id"], new_parts=got.get("new_parts") or 0)
+            _moved(v, "applying", session_id=got["session_id"], new_parts=got.get("new_parts") or 0, left_out=got.get("left_out") or 0,
+                   left_out_parts=got.get("left_out_parts") or [])
         save(doc)
 
 
@@ -621,6 +626,7 @@ def view_decks(doc: dict, *, view: str = "rows", cursor=None) -> dict:
                      **({"session_id": r["session_id"]} if r["session_id"] else {}), **({"deck_sha256": r["deck"]["sha256"][:12]} if r["deck"] else {}),
                      **({"mass_delta_g": v["mass_delta_g"]} if v.get("mass_delta_g") is not None else {}),
                      **({"review": v["review"]} if v.get("review") else {}), **({"new_parts": v["new_parts"]} if v.get("new_parts") else {}),
+                     **({"left_out": v["left_out"]} if v.get("left_out") else {}),
                      **({"refused": v["refused"]} if v.get("refused") else {}),
                      **({"fault": r["fault"], "why": r["why"]} if r["state"] == "failed" else {})})
     out = {"chain_id": doc["id"], "project_id": doc["project_id"], "space": doc["space"], "deck_id": doc["deck"]["deck_id"], "settled": settled(doc),
@@ -630,10 +636,16 @@ def view_decks(doc: dict, *, view: str = "rows", cursor=None) -> dict:
         note.append(f"값을 주지 않은 변수 {doc['filled']} 는 기준값으로 채웠다")
     if doc.get("short"):
         note.append(f"연구가 청한 수보다 적게 냈다 — {doc['short']}")
+    no_mass = [v["mass_why"] for v in doc["variants"].values() if v.get("mass_why")]
+    if no_mass:                                              # 같은 까닭이 줄마다 되풀이된다 — 한 번만 말한다
+        note.append(f"질량 차를 모르는 설계안 {len(no_mass)} — {' / '.join(list(dict.fromkeys(no_mass))[:2])}")
     if any(v.get("refused") for v in doc["variants"].values()):
         note.append("refused 는 새 덱에 옮기지 못한 접촉 · 구속 등이다 — 해석 앞에 DynaForge session_lineage(view=refusals)로 본다")
     if any(v.get("new_parts") for v in doc["variants"].values()):
         note.append("new_parts 가 있는 덱은 새 파트의 접촉을 사람이 본다")
+    left = list(dict.fromkeys(f"{x['name']}({x['why']})" for v in doc["variants"].values() for x in v.get("left_out_parts") or []))
+    if left:                                                 # 덱은 확정(final)으로 선다 — 말하지 않으면 빠진 채 해석한다
+        note.append(f"left_out 은 덱에 넣지 않은 새 파트다 — 그 파트 없이 해석된다: {' / '.join(left[:3])}" + (f" 외 {len(left) - 3}" if len(left) > 3 else ""))
     if n.get("draft"):
         note.append("draft 는 이월 계획에 사람이 볼 줄이 남은 덱이다 — 해석은 include_draft 를 줄 때만 낸다")
     return {**out, **({"note": note} if note else {})}

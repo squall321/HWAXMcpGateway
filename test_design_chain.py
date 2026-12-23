@@ -417,6 +417,9 @@ def test_batch_running_then_rows(kit):
      "failed", "system", "failed"),
     ({"state": "failed", "why": "OSError: [Errno 28] No space left on device"}, "failed", "system", "failed"),
     ({"state": "failed", "why": "OSError: x", "fault": "design"}, "failed", "design", "failed"),
+    ({"state": "failed", "why": "ValueError: 설계 편집 'rib_t'(dimension) 을 원본 정의에 다시 얹지 못했다", "fault": "system"}, "failed", "system", "failed"),
+    ({"state": "failed", "why": "ValueError: 지은 형상이 유효하지 않다(BRepCheck)"}, "failed", "design", "failed"),
+    ({"state": "failed", "why": "RuntimeError: 왕복 확인이 어긋나 저장하지 않았다"}, "failed", "system", "failed"),
     ({"state": "refused", "why": "이름이 이 바탕의 설계안이 아닌 과제가 쓴다"}, "failed", "system", "refused"),
     ({"state": "disk_low"}, "failed", "system", "disk_low"),
     ({"carryover": []}, "failed", "system", "no_carryover"),
@@ -675,6 +678,46 @@ def test_poll_and_tell(kit):
     assert run(dc.tell(io, doc, store.save, tell_failed=False)) == {"told": 0} and len(io.told) == 1          # 두 번 적지 않는다
     v = dc.view_eval(doc)
     assert v["counts"] == {"done": 1, "queued": 2} and v["rows"][0]["kpis"]["stress_part7"]["value"] == 120.5 and "note" not in v
+
+
+def test_study_asked_again_tells_again(kit):
+    """12-24 실물 시험 — 연구 폴더를 새로 만들면 같은 후보가 다시 나온다. 앞 표시가 남으면 새 원장에는 영영 적히지 않는다."""
+    io, store = kit
+    doc = studied(io, store)
+    submit(io, store, doc)
+    for r in io.runs.values():
+        r["state"] = "done"
+    run(dc.poll(io, doc, store.save))
+    assert run(dc.tell(io, doc, store.save, tell_failed=False)) == {"told": 3}
+    a = args(candidates=None, study_dir="/s", n=3)
+    again, new = run(dc.start(io, store, "me", a))
+    assert new is False and again["id"] == doc["id"]
+    assert run(dc.tell(io, store.get(doc["id"], "me"), store.save, tell_failed=False)) == {"told": 3}
+
+
+def test_left_out_part_is_said_once(kit):
+    io, store = kit
+    real = io.derive
+
+    async def derive(**kw):
+        return {**await real(**kw), "new_parts": 0, "left_out": 1, "left_out_parts": [{"name": "보스", "why": "닮은 옛 파트가 덱에서 지워졌다"}]}
+    io.derive = derive
+    doc = go(io, store, args(candidates=[{"values": {"rib_t": 1.2, "n_rib": 4}}, {"values": {"rib_t": 1.3, "n_rib": 4}}]), steps=3)
+    got = dc.view_decks(doc)
+    assert [r["left_out"] for r in got["rows"]] == [1, 1] and all("new_parts" not in r for r in got["rows"])
+    said = [x for x in got["note"] if "left_out" in x]
+    assert len(said) == 1 and said[0].count("보스") == 1 and "그 파트 없이" in said[0]
+
+
+def test_unknown_mass_says_why_once(kit):
+    io, store = kit
+    doc = go(io, store, args(candidates=[{"values": {"rib_t": 1.2, "n_rib": 4}}, {"values": {"rib_t": 1.3, "n_rib": 4}}]), steps=0)
+    io.row = {i: {"mass_delta_g": None, "mass_why": "재료를 정하지 않은 파트가 있다"} for i in doc["variants"]}
+    for _ in range(2):
+        run(dc.advance(io, doc, store.save))
+    got = dc.view_decks(doc)
+    assert all("mass_delta_g" not in r for r in got["rows"])
+    assert [x for x in got["note"] if "질량" in x] == ["질량 차를 모르는 설계안 2 — 재료를 정하지 않은 파트가 있다"]
 
 
 def test_failed_run_told_only_when_asked(kit):

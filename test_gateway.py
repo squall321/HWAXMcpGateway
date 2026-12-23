@@ -21288,7 +21288,7 @@ _D2S_OPENAPI = {"/api/projects/{pid}/decks": {"post": {}}, "/api/projects/{pid}/
 
 
 def _d2s_kit(monkeypatch, *, files=None, serve=None, sizes=None, user="a@x.com", service=None, allowed=lambda k: True, sf=None, sso=True,
-             openapi=_D2S_OPENAPI):
+             openapi=_D2S_OPENAPI, session=None):
     if files is None:
         files = {"model.k": _D2S_DECK, "parts/a.k": _D2S_A, "parts/b.k": _D2S_B, "mat.k": _D2S_M}
     serve, sizes = serve or {}, sizes or {}
@@ -21323,6 +21323,10 @@ def _d2s_kit(monkeypatch, *, files=None, serve=None, sizes=None, user="a@x.com",
         path = request.url.path
         if request.url.host == "df.test":
             rec["df"].append((request.method, path))
+            rec.setdefault("df_headers", []).append(dict(request.headers))
+            got = session(path) if session is not None else None
+            if got is not None:
+                return got
             if path == "/api/v1/sessions/S1/files" and request.method == "GET":
                 return httpx.Response(200, json={"success": True, "data": list(rows.values())})
             mm = re.fullmatch(r"/api/v1/sessions/S1/files/(\d+)/download", path)
@@ -21590,8 +21594,6 @@ def test_HB_RL1b_StepForge_답이_틀리면_실패로(monkeypatch):
 
 
 def test_HB_RL1b_신원_권한_설정이_없으면_막는다(monkeypatch):
-    run, rec, _f = _d2s_kit(monkeypatch, service={"job": "auto"})
-    assert "서비스 PAT" in run()[0]["error"]
     run, rec, _f = _d2s_kit(monkeypatch, user="")
     assert "신원이 없다" in run()[0]["error"]
     run, rec, _f = _d2s_kit(monkeypatch, allowed=lambda k: k != "step-forge")
@@ -21613,6 +21615,127 @@ def test_HB_RL1b_도구는_두_REST_다리가_다_있을_때만_보이고_쓰기
     assert gw._routine_read(t, "_gateway", t.name) is False
     monkeypatch.delitem(gw.REST, "step-forge")
     assert "dynaforge_deck_to_step_forge" not in {x.name for x in gw._local_tools()}
+
+
+# ── 서비스 신원 길(자동 사슬 HB-RL2 W1 — HWAXPortal docs/cad-revision-loop RL-D37). 가짜 DynaForge 는 sessions/routes.py 의 GET /sessions/{id}/owner ·
+# GET /sessions/{id} 봉투 꼴, 가짜 포털은 app/access/routes.py 의 POST /internal/access/check 답 꼴({known, allowed})이다.
+_D2S_JOB = {"job": "auto-pipeline", "jti8": "0123abcd"}
+_D2S_OWNER = "owner.person@x.com"
+
+
+def _d2s_svc_kit(monkeypatch, *, vis="company", linked="P1", email=_D2S_OWNER, can={"known": True, "allowed": True}, owner=None, ready=True, derived=None, **kw):
+    st = {"vis": vis, "linked": linked, "owner_reads": 0}
+    asked = []
+
+    def session(path):
+        if path == "/api/v1/sessions/S1/owner":
+            st["owner_reads"] += 1
+            if owner is not None:
+                return owner(st["owner_reads"])
+            return httpx.Response(200, json={"success": True, "data": {"session_id": "S1", "owner": {"email": email}, "visibility": st["vis"]}})
+        if path == "/api/v1/sessions/S1":
+            return httpx.Response(200, json={"success": True, "data": {"id": "S1", "linked_cad": {"project_id": st["linked"], "revision": "dv2"},
+                                                                       "derived_from": derived}})
+        return None
+    run, rec, files = _d2s_kit(monkeypatch, user="stray@x.com", service=_D2S_JOB, session=session, **kw)      # 서비스 요청에 섞인 사람 머리는 쓰지 않는다
+    monkeypatch.setattr(gw, "HEAX", {"app_tokens": {"kooremapper_mcp": "svc-df-token"}})
+    monkeypatch.setattr(gw, "_ACCESS_POLICY", {"step-forge": ["plat:stepforge"]})
+    monkeypatch.setattr(gw, "_ACCESS_POLICY_READY", ready)
+
+    async def portal(who, need):
+        asked.append((who, need))
+        return can
+    monkeypatch.setattr(gw, "_portal_can_use", portal)
+    return run, rec, st, asked
+
+
+def test_RL_D37_서비스는_전사_공개_세션의_덱만_서비스_단언으로_넣고_주인은_어디에도_안_남긴다(monkeypatch):
+    open(gw.AUDIT_PATH, "w").close()
+    run, rec, st, asked = _d2s_svc_kit(monkeypatch, derived={"session_id": "S0", "state": "final"})
+    out, err = run()
+    assert err is False and out["ok"] is True and out["deck_id"].startswith("d-") and len(rec["posted"]) == 1, out
+    h = rec["sf"][0][2]
+    assert h["x-heax-sso-assertion"] == "asr-s-auto-pipeline" and "x-forwarded-user" not in h, "주체는 서비스 작업이다"
+    assert all(x["authorization"] == "Bearer svc-df-token" and "x-forwarded-user" not in x for x in rec["df_headers"]), "DynaForge 는 서비스 토큰으로"
+    assert asked == [(_D2S_OWNER, ["plat:stepforge"])] * 2 and st["owner_reads"] == 2, "받기 전과 넣기 바로 앞 — 두 번 본다"
+    assert _D2S_OWNER not in json.dumps(out, ensure_ascii=False) and _D2S_OWNER not in open(gw.AUDIT_PATH, encoding="utf-8").read()
+
+
+@pytest.mark.parametrize("kw, code, retry", [
+    ({"vis": "private"}, "private_session", False), ({"vis": None}, "private_session", False), ({"vis": "모르는값"}, "private_session", False),
+    ({"vis": "team"}, "not_company_wide", False), ({"vis": "department"}, "not_company_wide", False),
+    ({"linked": "P9"}, "link_changed", False), ({"linked": None}, "link_changed", False),
+    ({"derived": {"session_id": "S0", "state": "draft"}}, "draft_session", False), ({"email": None}, "owner_unknown", False),
+    ({"owner": lambda n: httpx.Response(404, json={"message": "없다"})}, "owner_unknown", False),
+    ({"owner": lambda n: httpx.Response(503)}, "upstream", True), ({"owner": lambda n: httpx.Response(401)}, "service_refused", False),
+    ({"can": None}, "access_unknown", True), ({"ready": False}, "access_unknown", True),
+    ({"can": {"known": False, "allowed": False}}, "owner_not_in_portal", False),
+    ({"can": {"known": True, "allowed": False}}, "owner_no_step_forge", False)])
+def test_RL_D37_저절로_넣으면_안_되는_세션은_파일을_하나도_받지_않고_낱말로_막는다(monkeypatch, kw, code, retry):
+    run, rec, _st, _asked = _d2s_svc_kit(monkeypatch, **kw)
+    out, err = run()
+    assert err is True and out["code"] == code and out.get("retry", False) is retry, out
+    assert not [p for _m, p in rec["df"] if "/files" in p] and rec["posted"] == [] and _D2S_OWNER not in json.dumps(out, ensure_ascii=False)
+
+
+def test_RL_D37_받는_동안_비공개로_바뀌면_넣지_않는다(monkeypatch):
+    vis = {1: "company", 2: "private"}
+    run, rec, _st, _a = _d2s_svc_kit(monkeypatch, owner=lambda n: httpx.Response(200, json={"data": {
+        "session_id": "S1", "owner": {"email": _D2S_OWNER}, "visibility": vis[n]}}))
+    out, err = run()
+    assert err is True and out["code"] == "private_session" and rec["posted"] == [] and [p for _m, p in rec["df"] if p.endswith("/download")], out
+
+
+def test_RL_D37_서비스_토큰이_없으면_사람_자격으로_내려가지_않는다(monkeypatch):
+    run, rec, _st, _a = _d2s_svc_kit(monkeypatch)
+    monkeypatch.setattr(gw, "HEAX", {})
+    out, err = run()
+    assert err is True and out["code"] == "not_configured" and rec["df"] == [], out
+
+
+def test_RL_D37_실패_낱말은_다시_할_것과_아닌_것을_가른다(monkeypatch):
+    for status, code, retry in ((409, "refused", False), (422, "refused", False), (403, "refused", False), (429, "upstream", True), (502, "upstream", True)):
+        run, _rec, _st, _a = _d2s_svc_kit(monkeypatch, sf=lambda req, c=status: httpx.Response(c, json={"detail": "x"}))
+        out, _err = run()
+        assert (out["code"], out.get("retry", False), out["status"]) == (code, retry, status), out
+    run, _rec, _st, _a = _d2s_svc_kit(monkeypatch, files={"model.k": b"*INCLUDE\ngone.k\n"})
+    out, _err = run()
+    assert out["code"] == "includes" and "retry" not in out, out
+
+
+def test_RL_D37_사람_길은_주인을_묻지_않는다(monkeypatch):
+    asked = []
+    run, rec, _f = _d2s_kit(monkeypatch, session=lambda p: asked.append(p))
+    out, err = run()
+    assert err is False and not [p for p in asked if p.endswith("/owner") or p == "/api/v1/sessions/S1"], asked
+
+
+def test_RL_D37_허용_목록에_적은_작업에만_열리고_다른_자체_도구는_적어도_안_열린다(monkeypatch):
+    name = gw.DF_DECK_TO_SF_TOOL.name
+    rest = {"dyna-forge": {"base": "http://df.test", "per_user": "kooremapper_mcp"},
+            "step-forge": {"base": "http://hub.test", "inject": {"header": "authorization", "value": "x"}}}
+    _svc_kit(monkeypatch, {_SVC_JOB: {"tools": ["heax-step_forge:run_job"]}}, rest=rest)
+    svc = {"job": _SVC_JOB}
+    assert gw._service_denial(name, svc) == "not-listed" and name not in {t.name for t in gw._service_listed(svc)}
+    _svc_file({_SVC_JOB: {"tools": [f"_gateway:{name}", "_gateway:save_conversation", "_gateway:artifact_to_dynaforge_session"]}})
+    assert gw._service_denial(name, svc) is None and {t.name for t in gw._service_listed(svc)} == {name}
+    assert gw._service_denial("save_conversation", svc) == "gateway-tool" == gw._service_denial("artifact_to_dynaforge_session", svc)
+
+
+def test_RL_D37_주인_권한은_포털에_본문으로_묻고_꼴이_틀리면_모름이다(monkeypatch):
+    seen = []
+    ans = {"r": httpx.Response(200, json={"known": True, "allowed": False})}
+
+    def handler(req):
+        seen.append((req.method, str(req.url), json.loads(req.content)))
+        return ans["r"]
+    _mock_http(monkeypatch, handler)
+    ask = lambda: asyncio.run(gw._portal_can_use(_D2S_OWNER, ["plat:stepforge"]))
+    assert ask() == {"known": True, "allowed": False}
+    assert seen == [("POST", "http://portal/internal/access/check", {"email": _D2S_OWNER, "need": ["plat:stepforge"]})], "주소에 이메일이 없다"
+    for r in (httpx.Response(404), httpx.Response(200, json={"known": "예", "allowed": True}), httpx.Response(200, text="<html>")):
+        ans["r"] = r
+        assert ask() is None
 
 
 def test_HB_RL1b_인클루드_수와_합_크기_상한도_넣기_전에_막는다(monkeypatch):

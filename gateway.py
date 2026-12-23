@@ -8570,9 +8570,11 @@ async def _artifact_to_dynaforge(a: dict) -> types.CallToolResult:
 #    걸어 그 밖을 거절한다.
 #  · 크기는 받기 전(DynaForge 가 적은 크기)과 받는 중(실제 바이트) 둘 다 본다(파일마다 512 MB · 합 2 GB — 계약 §5 단계 4). 받은 바이트는 DynaForge 가
 #    적은 sha256 과 맞댄다.
-#  · 서비스 신원은 받지 않는다(지금은 사람만) — StepForge 는 서비스 단언(클레임 s · system:auto-pipeline)으로도 처음 등록과 같은 바이트의 되살림을 받지만
-#    (D-720 `deck_register:register_or_restore`), DynaForge 세션 파일을 서비스 신원으로 내려받는 허락이 아직 없다 — 자동 사슬(HB-RL2 W1)은 그 허락 뒤에
-#    짓는다(HWAXPortal docs/cad-revision-loop RL-D24).
+#  · 서비스 신원(자동 사슬 HB-RL2 W1 — HWAXPortal docs/cad-revision-loop RL-D37)은 그 작업의 허용 목록에 `_gateway:dynaforge_deck_to_step_forge` 가 있을
+#    때만 받는다. 받기는 게이트웨이의 DynaForge 서비스 토큰(heax_registry.app_tokens), 넣기는 서비스 단언(클레임 s)이다. 사람이 고른 것이 아니라서
+#    _deck_service_gate 가 먼저 본다 — 전사 공개 세션만(사용자 결정 12-22 · 12-23) · 세션이 지금도 그 과제에 묶여 있나 · 세션 주인이 StepForge 를 쓸 수
+#    있는 사람인가(linked_cad 는 주인이 손으로도 적는 칸이다). 받는 데 몇 분이 걸릴 수 있어 넣기 바로 앞에 한 번 더 본다. 주인 이메일은 답 · 감사 ·
+#    로그에 남기지 않는다 — 포털에는 POST 본문으로만 묻는다(httpx 는 요청 주소를 INFO 로 적는다).
 SF_REST_SITE = "step-forge"
 SF_DECK_PATH = "/api/projects/{project_id}/decks"
 SF_DECK_FIELDS = {"main": "main", "includes": "includes", "include_paths": "include_paths", "source_kind": "source_kind", "session_id": "session_id"}
@@ -8721,9 +8723,69 @@ def _openapi_has(doc: dict, path: str, method: str) -> bool:
     return any(norm(k) == want and isinstance(v, dict) and method.lower() in v for k, v in (doc.get("paths") or {}).items())
 
 
+_DECK_RETRY_CODES = frozenset({"upstream", "access_unknown"})     # 결과를 모르거나 잠시 뒤면 풀린다 — 자동 사슬이 간격을 두고 다시 부른다
+
+
+async def _portal_can_use(email: str, need: list[str]) -> dict | None:
+    """이 사람이 포털이 아는 사람이고 need 가운데 하나를 **지금** 가졌나 — {known, allowed}. 못 물으면 None(모름). 이메일은 본문으로만 보낸다(주소에
+    실으면 httpx · 포털 접속 로그에 남는다). 캐시하지 않는다 — 덱을 넣기 바로 앞의 값이어야 한다."""
+    base = _portal_api_base()
+    if not base:
+        return None
+    try:
+        async with httpx.AsyncClient(timeout=8) as cli:
+            r = await cli.post(f"{base.rstrip('/')}/internal/access/check", json={"email": email, "need": need},
+                               headers={"Authorization": f"Bearer {GW_TOKEN}"})
+        got = r.json() if r.status_code == 200 else None
+    except (httpx.HTTPError, ValueError):
+        return None
+    return got if isinstance(got, dict) and isinstance(got.get("known"), bool) and isinstance(got.get("allowed"), bool) else None
+
+
+async def _deck_service_gate(cli, sess_url: str, headers: dict, project_id: str) -> tuple[str, str, int | None] | None:
+    """서비스 신원으로 이 세션의 덱을 저절로 넣어도 되나 — 되면 None, 아니면 (낱말, 글, 상류 상태). 글에 주인을 적지 않는다."""
+    r = await cli.get(f"{sess_url}/owner", headers=headers)
+    if r.status_code == 404:
+        return ("owner_unknown", "세션 주인을 모른다 — 세션이 StepForge 과제에 묶여 있지 않거나 DynaForge 가 게이트웨이의 계정을 자동 서비스 계정으로 보지 않는다"
+                                 "(KOORM_AUTO_SERVICE_EMAILS)", 404)
+    if r.status_code != 200:
+        return ("upstream" if r.status_code >= 500 else "service_refused", "DynaForge 가 세션 주인 읽기에 답하지 않았다", r.status_code)
+    got = (r.json() or {}).get("data")
+    got = got if isinstance(got, dict) else {}
+    vis = str(got.get("visibility") or "private")
+    if vis in ("team", "department"):
+        return "not_company_wide", "전사 공개 세션이 아니다(팀 · 부서 공개) — 저절로 넣지 않는다. 사람이 직접 등록할 수 있다", None
+    if vis != "company":
+        return "private_session", "비공개 세션이다 — 저절로 넣지 않는다. 사람이 직접 등록할 수 있다", None
+    r = await cli.get(sess_url, headers=headers)
+    if r.status_code != 200:
+        return "upstream" if r.status_code >= 500 else "service_refused", "DynaForge 세션을 읽지 못했다", r.status_code
+    row = (r.json() or {}).get("data")
+    cad = row.get("linked_cad") if isinstance(row, dict) else None
+    if str((cad if isinstance(cad, dict) else {}).get("project_id") or "") != project_id:
+        return "link_changed", "세션이 지금은 그 StepForge 과제에 묶여 있지 않다", None
+    der = row.get("derived_from")
+    if isinstance(der, dict) and der.get("state") == "draft":
+        return "draft_session", "파생 초안이다 — 사람이 볼 것이 남은 모델은 그 개정의 덱으로 넣지 않는다", None
+    owner = got.get("owner")
+    email = str((owner if isinstance(owner, dict) else {}).get("email") or "").strip().lower()
+    if not email:
+        return "owner_unknown", "세션 주인을 모른다", None
+    # 정책을 아직 못 받았으면 필요한 권한을 모른다 — 닫힌 쪽(잠시 뒤 다시)
+    can = await _portal_can_use(email, sorted(_ACCESS_POLICY.get(SF_REST_SITE) or [])) if _ACCESS_POLICY_READY else None
+    if can is None:
+        return "access_unknown", "세션 주인의 StepForge 권한을 포털에서 확인하지 못했다(잠시 뒤 다시)", None
+    if not can["known"]:
+        return "owner_not_in_portal", "세션 주인이 포털 계정 원장에 없다", None
+    if not can["allowed"]:
+        return "owner_no_step_forge", "세션 주인에게 StepForge 권한이 없다", None
+    return None
+
+
 async def _dynaforge_deck_to_step_forge(a: dict) -> types.CallToolResult:
     t0 = time.monotonic()
-    caller = _request_user()
+    svc = _request_service()
+    caller = "" if svc is not None else _request_user()
     groups = _request_groups()
     session_id = str(a.get("session_id") or "").strip()
     deck = str(a.get("deck") or "").strip().strip("/")
@@ -8731,66 +8793,81 @@ async def _dynaforge_deck_to_step_forge(a: dict) -> types.CallToolResult:
     src = {"session_id": session_id, "deck": deck, "project_id": project_id}
 
     def done(ok: bool, **kw) -> types.CallToolResult:
-        out = {"ok": ok, **kw, "source": src}
+        # code — 실패를 가르는 낱말(글은 바뀔 수 있어 자동 사슬이 글로 판정하지 않는다). retry 는 잠시 뒤 같은 호출이 될 수 있는 실패다
+        out = {"ok": ok, **kw, **({"retry": True} if kw.get("code") in _DECK_RETRY_CODES else {}), "source": src}
         note = f"{session_id}:{deck[:60]}→{project_id}:{kw.get('includes_count', 0)}:{kw.get('bytes', '?')}B"
         _audit(DF_DECK_TO_SF_TOOL.name, "_gateway", ok, None if ok else str(kw.get("error") or "")[:200],
                round((time.monotonic() - t0) * 1000), caller=caller or None, note=note)
         return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps(out, ensure_ascii=False))], isError=not ok)
 
-    if _request_service() is not None:
-        return done(False, error="서비스 PAT 로는 부르지 않는다", detail="지금은 사람 명의만 — DynaForge 세션 파일을 서비스 신원으로 내려받는 허락이 아직 없다(자동 사슬 HB-RL2 W1 은 그 뒤)")
-    if not caller:
-        return done(False, error="신원이 없다", detail="포털 PAT(이메일이 든 것)로 게이트웨이에 붙어야 한다 — 그 사람 명의로 받고 넣는다")
+    if svc is None and not caller:
+        return done(False, code="no_identity", error="신원이 없다", detail="포털 PAT(이메일이 든 것)로 게이트웨이에 붙어야 한다 — 그 사람 명의로 받고 넣는다")
     if not _DF_ID.fullmatch(session_id) or not deck or not project_id or not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", project_id):
-        return done(False, error="session_id · deck · project_id 가 필요하다", detail="DynaForge 세션 id · 주 덱 파일 이름 · StepForge 과제 id 를 준다")
+        return done(False, code="bad_args", error="session_id · deck · project_id 가 필요하다", detail="DynaForge 세션 id · 주 덱 파일 이름 · StepForge 과제 id 를 준다")
     if _deck_relpath(deck) != deck:
-        return done(False, error=f"deck 꼴이 아니다({deck[:60]!r})", detail="세션 파일 이름 그대로(폴더 밖 · 절대 경로 불가)")
+        return done(False, code="bad_args", error=f"deck 꼴이 아니다({deck[:60]!r})", detail="세션 파일 이름 그대로(폴더 밖 · 절대 경로 불가)")
     dconf = REST.get(DF_XFER_SITE)
     if not dconf or credential_mode(dconf) != "per_user" or str(dconf.get("per_user")) not in PER_USER_SSO:
-        return done(False, error="DynaForge 사람별 REST 가 설정되지 않았다",
+        return done(False, code="not_configured", error="DynaForge 사람별 REST 가 설정되지 않았다",
                     detail=f"게이트웨이 rest.{DF_XFER_SITE}(per_user) · heax_registry.per_user_sso 가 있어야 그 사람 명의로 세션에서 받는다")
     sconf = REST.get(SF_REST_SITE)
     dlg = str((sconf or {}).get("delegate") or "")
     if not sconf or credential_mode(sconf) != "inject" or not dlg or dlg not in REST_SSO:
-        return done(False, error="StepForge 단언 쓰기가 설정되지 않았다",
+        return done(False, code="not_configured", error="StepForge 단언 쓰기가 설정되지 않았다",
                     detail=f"게이트웨이 rest.{SF_REST_SITE}(inject · delegate) · heax_registry.rest_sso 가 있어야 그 사람 명의로 넣는다(STEPFORGE_SSO_SECRET)")
     for site in (DF_XFER_SITE, SF_REST_SITE):
         if not _backend_allowed(site, groups):
-            return done(False, error=f"forbidden: {site}", detail=_deny_text(site, groups))
+            return done(False, code="forbidden", error=f"forbidden: {site}", detail=_deny_text(site, groups))
     # 받기 전에 StepForge 에 덱 등록 창구가 있나 본다 — OpenAPI(5분 캐시). 못 받으면(None) 모름이라 그대로 간다. 넣을 때의 404 는 과제가 없을 때도 나서
     # 창구가 없다는 뜻으로 읽지 못한다 — 그래서 여기서 가린다(창구 없이 2 GB 를 받고 나서 실패하지 않게).
     sdoc = await _openapi_of(SF_REST_SITE)
     if sdoc is not None and not _openapi_has(sdoc, SF_DECK_PATH, "post"):
-        return done(False, error="StepForge 에 덱 등록 창구가 없다 — 하나도 받지 않았다",
+        return done(False, code="not_configured", error="StepForge 에 덱 등록 창구가 없다 — 하나도 받지 않았다",
                     detail=f"StepForge OpenAPI 에 POST {SF_DECK_PATH} 가 없다 — 덱 등록(SF-RL1) 판이 깔린 뒤 부른다(경로가 바뀌었으면 게이트웨이 SF_DECK_PATH 를 맞춘다)")
     app_id = str(dconf["per_user"])
     try:
-        tok, hdr = await _rest_mint(app_id, caller)
+        if svc is not None:
+            tok, hdr = str((HEAX.get("app_tokens") or {}).get(app_id) or ""), None
+            if not tok:
+                return done(False, code="not_configured", error="DynaForge 서비스 토큰이 없다",
+                            detail=f"게이트웨이 heax_registry.app_tokens.{app_id} 가 비어 있다(provision-config.sh 가 채운다)")
+        else:
+            tok, hdr = await _rest_mint(app_id, caller)
     except Exception as e:  # noqa: BLE001 — 서비스 자격으로 조용히 내려가지 않는다
-        return done(False, error=f"{caller} 의 DynaForge 자격을 받지 못했다", detail=_clip(e, 300))
+        return done(False, code="upstream", error=f"{caller} 의 DynaForge 자격을 받지 못했다", detail=_clip(e, 300))
 
     def auth(t: str) -> dict:
         return {hdr: t} if hdr else {"Authorization": f"Bearer {t}"}
-    dh = {"accept": "application/json", "x-forwarded-user": caller, **auth(tok),
-          **await _proof_headers(app_id, caller, groups, [g for g in groups if not _is_synthetic(g) and g != ADMIN_GROUP])}
-    dbase = f"{str(dconf['base']).rstrip('/')}/api/v1/sessions/{quote(session_id, safe='')}/files"
+    dh = {"accept": "application/json", **auth(tok)}
+    if svc is None:
+        dh.update({"x-forwarded-user": caller,
+                   **await _proof_headers(app_id, caller, groups, [g for g in groups if not _is_synthetic(g) and g != ADMIN_GROUP])})
+    sess_url = f"{str(dconf['base']).rstrip('/')}/api/v1/sessions/{quote(session_id, safe='')}"
+    dbase = f"{sess_url}/files"
+
+    def up(status: int) -> str:
+        return "upstream" if status >= 500 or status in (408, 425, 429) else "refused"
     tmps: list = []
     try:
         with anyio.fail_after(DF_XFER_TIMEOUT_S):
             async with httpx.AsyncClient(timeout=httpx.Timeout(DF_XFER_TIMEOUT_S, connect=10.0), follow_redirects=False) as cli:
+                # ⓪ 서비스 신원이면 저절로 넣어도 되는 세션인지부터 — 안 되면 하나도 받지 않는다
+                no = await _deck_service_gate(cli, sess_url, dh, project_id) if svc is not None else None
+                if no:
+                    return done(False, code=no[0], error=no[1], **({"status": no[2]} if no[2] else {}))
                 # ① 세션 파일 목록 — 주 덱과 인클루드 닫힘을 찾는다
                 r = await cli.get(dbase, headers=dh)
-                if r.status_code == 401:
+                if r.status_code == 401 and svc is None:
                     _forget_user_pat(app_id, caller, tok)
                     tok = await _user_pat(app_id, caller, stale=tok)
                     dh = {**dh, **auth(tok)}
                     r = await cli.get(dbase, headers=dh)
                 if r.status_code != 200:
-                    return done(False, error="DynaForge 세션 파일 목록을 읽지 못했다", status=r.status_code, detail=_df_detail(r))
+                    return done(False, code=up(r.status_code), error="DynaForge 세션 파일 목록을 읽지 못했다", status=r.status_code, detail=_df_detail(r))
                 rows = (r.json() or {}).get("data")
                 files = {str(x.get("filename")): x for x in rows if isinstance(x, dict)} if isinstance(rows, list) else {}
                 if deck not in files:
-                    return done(False, error=f"세션에 그 덱이 없다({deck[:60]!r})", detail="get_session 의 files[].filename 그대로 준다")
+                    return done(False, code="deck_missing", error=f"세션에 그 덱이 없다({deck[:60]!r})", detail="get_session 의 files[].filename 그대로 준다")
                 main_dir = deck.rsplit("/", 1)[0] if "/" in deck else ""
 
                 def in_session(rel: str) -> str:
@@ -8829,26 +8906,26 @@ async def _dynaforge_deck_to_step_forge(a: dict) -> types.CallToolResult:
                 async def visit(rel: str, row: dict, depth: int) -> types.CallToolResult | None:
                     nonlocal total
                     if len(staged) > SF_DECK_INCLUDES_MAX:
-                        return done(False, error=f"인클루드가 {SF_DECK_INCLUDES_MAX}개를 넘는다 — 하나도 넣지 않았다")
+                        return done(False, code="too_big", error=f"인클루드가 {SF_DECK_INCLUDES_MAX}개를 넘는다 — 하나도 넣지 않았다")
                     told = int(row.get("size_bytes") or 0)
                     if told > SF_DECK_FILE_MAX or total + told > SF_DECK_TOTAL_MAX:
-                        return done(False, error=too_big, status=413, too_big=[rel], bytes=total + told)
+                        return done(False, code="too_big", error=too_big, status=413, too_big=[rel], bytes=total + told)
                     f = tempfile.TemporaryFile()
                     tmps.append(f)
                     h = hashlib.sha256()
                     n = 0
                     async with cli.stream("GET", f"{dbase}/{int(row['id'])}/download", headers=dh) as resp:
                         if resp.status_code != 200:
-                            return done(False, error=f"DynaForge 에서 {rel} 을 받지 못했다", status=resp.status_code)
+                            return done(False, code=up(resp.status_code), error=f"DynaForge 에서 {rel} 을 받지 못했다", status=resp.status_code)
                         async for chunk in resp.aiter_bytes():
                             n += len(chunk)
                             if n > SF_DECK_FILE_MAX or total + n > SF_DECK_TOTAL_MAX:      # 적힌 크기가 틀려도 실제 바이트로 막는다
-                                return done(False, error=too_big, status=413, too_big=[rel], bytes=total + n)
+                                return done(False, code="too_big", error=too_big, status=413, too_big=[rel], bytes=total + n)
                             h.update(chunk)
                             f.write(chunk)
                     want = str(row.get("sha256") or "")
                     if want and want.lower() != h.hexdigest():
-                        return done(False, error=f"받은 {rel} 의 sha256 이 DynaForge 가 적은 것과 다르다 — 하나도 넣지 않았다")
+                        return done(False, code="upstream", error=f"받은 {rel} 의 sha256 이 DynaForge 가 적은 것과 다르다 — 하나도 넣지 않았다")
                     total += n
                     staged.append((rel, f, n, h.hexdigest()))
                     events = await anyio.to_thread.run_sync(_deck_include_scan, f)
@@ -8890,28 +8967,35 @@ async def _dynaforge_deck_to_step_forge(a: dict) -> types.CallToolResult:
                          ("depth_cut", f"인클루드 중첩이 {SF_DECK_MAX_DEPTH} 단을 넘는다", depth_cut))
                 why = [w for _k, w, xs in found if xs]
                 if why:
-                    return done(False, error=" · ".join(why) + " — 하나도 넣지 않았다",
+                    return done(False, code="includes", error=" · ".join(why) + " — 하나도 넣지 않았다",
                                 **{k: xs[:DF_XFER_SHOW] for k, _w, xs in found if xs},
                                 detail="StepForge 덱 등록은 두 앱의 닫힘 규칙(LS-DYNA *INCLUDE — 계약 §5)이 완결로 보는 덱만 받는다 — 덱의 인클루드를 고치거나 "
                                        "빠진 파일을 세션에 올린 뒤 다시 부른다")
-                # ③ 넣기 — StepForge 덱 등록 REST 한 요청(그 사람 명의 단언)
+                # ③ 넣기 — StepForge 덱 등록 REST 한 요청(그 사람 명의 단언 · 서비스면 그 작업의 단언)
+                kind, subject = ("s", svc["job"]) if svc is not None else ("e", caller)
+                asr = await _rest_assertion(dlg, kind, subject)
                 sbase = str(sconf["base"]).rstrip("/")
                 inj = sconf["inject"]
-                sh = {"accept": "application/json", "x-forwarded-user": caller, inj["header"]: inj["value"],
-                      (REST_SSO[dlg].get("token_header") or "X-Heax-Sso-Assertion"): await _rest_assertion(dlg, "e", caller)}
+                sh = {"accept": "application/json", **({"x-forwarded-user": caller} if caller else {}), inj["header"]: inj["value"],
+                      (REST_SSO[dlg].get("token_header") or "X-Heax-Sso-Assertion"): asr}
                 main_rel, main_f, _n, _s = staged[0]
                 fl = [(SF_DECK_FIELDS["main"], (main_rel.rsplit("/", 1)[-1], main_f, "application/octet-stream"))]
                 fl += [(SF_DECK_FIELDS["includes"], (rel.rsplit("/", 1)[-1], f, "application/octet-stream")) for rel, f, _n, _s in staged[1:]]
                 form = {SF_DECK_FIELDS["include_paths"]: [rel for rel, _f, _n, _s in staged[1:]],
                         SF_DECK_FIELDS["source_kind"]: "dynaforge_session", SF_DECK_FIELDS["session_id"]: session_id}
+                no = await _deck_service_gate(cli, sess_url, dh, project_id) if svc is not None else None     # 받는 동안 바뀌었을 수 있다
+                if no:
+                    return done(False, code=no[0], error=no[1], **({"status": no[2]} if no[2] else {}))
                 r = await cli.post(sbase + SF_DECK_PATH.format(project_id=quote(project_id, safe="")), headers=sh, files=fl, data=form)
                 if r.status_code not in (200, 201):
-                    return done(False, error="StepForge 가 덱을 받지 않았다", status=r.status_code, detail=_df_detail(r))
+                    if r.status_code in (401, 403):
+                        _forget_rest_assertion(dlg, kind, subject, asr)
+                    return done(False, code=up(r.status_code), error="StepForge 가 덱을 받지 않았다", status=r.status_code, detail=_df_detail(r))
                 got = r.json()
     except TimeoutError:
-        return done(False, error=f"{DF_XFER_TIMEOUT_S:g}초 안에 옮기지 못했다(GATEWAY_DF_XFER_TIMEOUT_S)")
+        return done(False, code="upstream", error=f"{DF_XFER_TIMEOUT_S:g}초 안에 옮기지 못했다(GATEWAY_DF_XFER_TIMEOUT_S)")
     except Exception as e:  # noqa: BLE001
-        return done(False, error="DynaForge · StepForge 에 닿지 않았다", detail=_clip(e, 300))
+        return done(False, code="upstream", error="DynaForge · StepForge 에 닿지 않았다", detail=_clip(e, 300))
     finally:
         for f in tmps:
             try:
@@ -8919,7 +9003,7 @@ async def _dynaforge_deck_to_step_forge(a: dict) -> types.CallToolResult:
             except Exception:  # noqa: BLE001 — 임시 파일 닫기 실패가 답을 바꾸지 않는다
                 pass
     if not isinstance(got, dict) or not got.get("deck_id"):
-        return done(False, error="StepForge 답에 deck_id 가 없다 — 받는 쪽 꼴이 바뀌었을 수 있다", detail=str(got)[:200])
+        return done(False, code="refused", error="StepForge 답에 deck_id 가 없다 — 받는 쪽 꼴이 바뀌었을 수 있다", detail=str(got)[:200])
     incs = [rel for rel, _f, _n, _s in staged[1:]]
     sent = sum(n for _rel, _f, n, _s in staged)
     # 덱 등록은 StepForge 자동 이월의 걸기 자리 셋 가운데 하나다(D-720 — 새 판 파싱 끝 · set_revision supersedes · 덱 등록). 이 개정을 앞 판으로 둔 새 개정이
@@ -13064,14 +13148,22 @@ def _service_tools() -> dict:
     return _SERVICE_TOOLS
 
 
+def _service_local_tools() -> list[types.Tool]:
+    """서비스 작업에 열 수 있는 게이트웨이 자체 도구 — 허용 목록에 `_gateway:<이름>` 으로 적어야 열린다(HWAXPortal docs/cad-revision-loop RL-D37). 그 밖의
+    자체 도구는 적어도 열리지 않는다(gateway-tool)."""
+    return [t for t in _local_tools() if t.name == DF_DECK_TO_SF_TOOL.name]
+
+
 def _service_denial(name: str, svc: dict) -> str | None:
     """서비스 PAT 호출의 거절 사유 — 그 작업의 허용 목록에 든 백엔드 도구일 때만 None. rest_call 은 그 작업에 rest 항목이 있을 때만 열고 항목
-    대조는 _rest_call 이 한다. 그 밖의 게이트웨이 자체 도구는 목록에 적을 수 없다(키가 '백엔드:원래 이름' 이다) — 모르면 막는다."""
+    대조는 _rest_call 이 한다. 게이트웨이 자체 도구는 _service_local_tools 의 것만 `_gateway:<이름>` 으로 열고 나머지는 막는다."""
     spec = _service_tools()["jobs"].get(svc.get("job") or "")
     if spec is None:
         return "job-unknown"
     if name == REST_CALL_TOOL.name:
         return None if spec["rest"] else "no-rest"
+    if name in {t.name for t in _service_local_tools()}:
+        return None if f"_gateway:{name}" in spec["tools"] else "not-listed"
     if name in {t.name for t in _local_tools()} | {REST_CATALOG_TOOL.name, SAVE_CONV_TOOL.name}:
         return "gateway-tool"
     resolved = route.get(name) or alias_route.get(name)
@@ -13092,6 +13184,7 @@ def _service_listed(svc: dict) -> list[types.Tool]:
     groups = _request_groups()
     out = [t for t in exposed_tools
            if f"{route[t.name][0]}:{route[t.name][1]}" in spec["tools"] and _backend_allowed(route[t.name][0], groups)]
+    out += [t for t in _service_local_tools() if f"_gateway:{t.name}" in spec["tools"]]
     return out + ([REST_CALL_TOOL] if spec["rest"] and REST else [])
 
 

@@ -8244,6 +8244,7 @@ DF_XFER_SITE = "dyna-forge"
 DF_XFER_BACKEND = "heax-kooremapper_mcp"
 DF_XFER_TIMEOUT_S = float(os.environ.get("GATEWAY_DF_XFER_TIMEOUT_S", "1800") or 1800)
 DF_XFER_MAX_ITEMS = 64
+CO_MAX_FILES = 900                      # 이월 묶음의 동반 파일 — 바뀐 파트마다 하나라 큰 조립은 64 를 쉽게 넘는다(받는 쪽 multipart 는 한 요청에 파일 1,000)
 DF_XFER_SHOW = 20                       # 답에 싣는 파일 줄 — 계약 §11(목록 한 쪽 20줄)
 _DF_SEG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _DF_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
@@ -8350,6 +8351,55 @@ async def _sf_fetch_into(dl: str, project_id: str, kind: str, ref: str, out) -> 
     return first
 
 
+async def _sf_stage(dl: str, project_id: str, items: list[dict], tmps: list) -> list[dict]:
+    """StepForge 산출물들을 임시 파일로 받아 지문을 맞춘다 → [{name, file, bytes, sha256}]. 하나라도 어긋나면 _SteUploadAbort(까닭, 자세히)."""
+    staged: list[dict] = []
+    for it in items:
+        f = tempfile.TemporaryFile()
+        tmps.append(f)
+        meta = await _sf_fetch_into(dl, project_id, it["kind"], it["ref"], f)
+        if it.get("want") and meta["sha256"].lower() != str(it["want"]).lower():
+            raise _SteUploadAbort(f"{it['name']} 의 sha256 이 계획에 적힌 것과 다르다 — 하나도 올리지 않았다",
+                                  f"받은 {meta['sha256'][:16]}… · 계획 {str(it['want'])[:16]}… — 이월 잡을 다시 걸어 계획을 새로 짓는다")
+        if isinstance(it.get("want_bytes"), int) and it["want_bytes"] != meta["bytes"]:
+            raise _SteUploadAbort(f"{it['name']} 의 바이트가 계획에 적힌 것과 다르다({meta['bytes']} · {it['want_bytes']})")
+        name = it["name"] or meta["filename"]
+        if not _DF_SEG.fullmatch(name or ""):
+            raise _SteUploadAbort(f"세션에 둘 파일 이름을 정하지 못했다({str(name)[:60]!r})", "items 의 filename 으로 준다")
+        staged.append({"name": name, "file": f, "bytes": meta["bytes"], "sha256": meta["sha256"]})
+    return staged
+
+
+async def _co_stage(dl: str, project_id: str, key: str, tmps: list) -> tuple[dict, list[dict]]:
+    """이월 묶음(계획 plan.json + files 표의 동반 파일)을 임시 파일로 받는다 → (계획, 받은 줄 — 첫 줄이 plan.json). 사람이 옮기는 길과 자동 파생이 함께 쓴다."""
+    pf = tempfile.TemporaryFile()
+    tmps.append(pf)
+    meta = await _sf_fetch_into(dl, project_id, "carryover_plan", key, pf)
+    pf.seek(0)
+    try:
+        plan = json.loads(pf.read().decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise _SteUploadAbort("plan.json 이 JSON 이 아니다") from None
+    if not isinstance(plan, dict) or plan.get("format") != "stepforge-carryover-plan" or not isinstance(plan.get("files"), dict):
+        raise _SteUploadAbort("이월 계획 꼴이 아니다", "format stepforge-carryover-plan 과 files 표가 있어야 한다")
+    items = []
+    for fname, info in plan["files"].items():
+        fname = str(fname)
+        if fname == "plan.json":
+            continue
+        m = _CO_FILE.fullmatch(fname)
+        ke = _CO_KIND.get(m.group(1)) if m else None
+        if ke is None or ke[1] != m.group(3):
+            raise _SteUploadAbort(f"계획의 동반 파일 이름을 모른다({fname[:60]!r})",
+                                  "field_<PID>.bin · fragment_<PID>.k · section_<PID>.k 만 안다 — 계획 판이 바뀌었으면 게이트웨이를 맞춘다")
+        info = info if isinstance(info, dict) else {}
+        items.append({"kind": ke[0], "ref": f"{key}/{m.group(2)}", "name": fname,
+                      "want": str(info.get("sha256") or "") or None, "want_bytes": info.get("bytes")})
+    if len(items) > CO_MAX_FILES:
+        raise _SteUploadAbort(f"동반 파일이 {len(items)}개다 — 한 번에 {CO_MAX_FILES}개까지 옮긴다")
+    return plan, [{"name": "plan.json", "file": pf, "bytes": meta["bytes"], "sha256": meta["sha256"]}, *await _sf_stage(dl, project_id, items, tmps)]
+
+
 async def _artifact_to_dynaforge(a: dict) -> types.CallToolResult:
     t0 = time.monotonic()
     caller = _request_user()
@@ -8408,51 +8458,15 @@ async def _artifact_to_dynaforge(a: dict) -> types.CallToolResult:
     plan_key = None
     try:
         # ① 받기 — 전부 받아 지문을 맞춘 뒤에야 올린다(반쪽 묶음을 세션에 남기지 않는다)
-        staged: list[dict] = []
         try:
             if key:
-                pf = tempfile.TemporaryFile()
-                tmps.append(pf)
-                meta = await _sf_fetch_into(dl, project_id, "carryover_plan", key, pf)
-                pf.seek(0)
-                try:
-                    plan = json.loads(pf.read().decode("utf-8"))
-                except (UnicodeDecodeError, ValueError):
-                    return done(False, error="plan.json 이 JSON 이 아니다")
-                if not isinstance(plan, dict) or plan.get("format") != "stepforge-carryover-plan" or not isinstance(plan.get("files"), dict):
-                    return done(False, error="이월 계획 꼴이 아니다", detail="format stepforge-carryover-plan 과 files 표가 있어야 한다")
-                staged.append({"name": "plan.json", "file": pf, "bytes": meta["bytes"], "sha256": meta["sha256"]})
-                plan_key = meta["sha256"][:12]          # 계약 §1 plan_key — DynaForge 파생 연산과 같은 자리 이름(DF-RL1)
+                _plan, staged = await _co_stage(dl, project_id, key, tmps)
+                plan_key = staged[0]["sha256"][:12]          # 계약 §1 plan_key — DynaForge 파생 연산과 같은 자리 이름(DF-RL1)
                 folder = folder or f"carryover/{plan_key}"
-                for fname, info in plan["files"].items():
-                    fname = str(fname)
-                    if fname == "plan.json":
-                        continue
-                    m = _CO_FILE.fullmatch(fname)
-                    ke = _CO_KIND.get(m.group(1)) if m else None
-                    if ke is None or ke[1] != m.group(3):
-                        return done(False, error=f"계획의 동반 파일 이름을 모른다({fname[:60]!r})",
-                                    detail="field_<PID>.bin · fragment_<PID>.k · section_<PID>.k 만 안다 — 계획 판이 바뀌었으면 게이트웨이를 맞춘다")
-                    info = info if isinstance(info, dict) else {}
-                    items.append({"kind": ke[0], "ref": f"{key}/{m.group(2)}", "name": fname,
-                                  "want": str(info.get("sha256") or "") or None, "want_bytes": info.get("bytes")})
-                if len(items) > DF_XFER_MAX_ITEMS:
-                    return done(False, error=f"동반 파일이 {len(items)}개다 — 한 번에 {DF_XFER_MAX_ITEMS}개까지 옮긴다")
-            for it in items:
-                f = tempfile.TemporaryFile()
-                tmps.append(f)
-                meta = await _sf_fetch_into(dl, project_id, it["kind"], it["ref"], f)
-                if it.get("want") and meta["sha256"].lower() != str(it["want"]).lower():
-                    return done(False, error=f"{it['name']} 의 sha256 이 계획에 적힌 것과 다르다 — 하나도 올리지 않았다",
-                                detail=f"받은 {meta['sha256'][:16]}… · 계획 {str(it['want'])[:16]}… — 이월 잡을 다시 걸어 계획을 새로 짓는다")
-                if isinstance(it.get("want_bytes"), int) and it["want_bytes"] != meta["bytes"]:
-                    return done(False, error=f"{it['name']} 의 바이트가 계획에 적힌 것과 다르다({meta['bytes']} · {it['want_bytes']})")
-                name = it["name"] or meta["filename"]
-                if not _DF_SEG.fullmatch(name or ""):
-                    return done(False, error=f"세션에 둘 파일 이름을 정하지 못했다({str(name)[:60]!r})", detail="items 의 filename 으로 준다")
-                staged.append({"name": name, "file": f, "bytes": meta["bytes"], "sha256": meta["sha256"]})
+            else:
+                staged = await _sf_stage(dl, project_id, items, tmps)
         except _SteUploadAbort as e:
-            return done(False, error=str(e))
+            return done(False, error=str(e.args[0]), **({"detail": e.args[1]} if len(e.args) > 1 else {}))
         targets = [f"{folder}/{s['name']}" if folder else s["name"] for s in staged]
         if len(set(targets)) != len(targets):
             return done(False, error="옮길 파일의 세션 이름이 겹친다", detail="items 의 filename 으로 이름을 가른다")
@@ -8723,7 +8737,7 @@ def _openapi_has(doc: dict, path: str, method: str) -> bool:
     return any(norm(k) == want and isinstance(v, dict) and method.lower() in v for k, v in (doc.get("paths") or {}).items())
 
 
-_DECK_RETRY_CODES = frozenset({"upstream", "access_unknown"})     # 결과를 모르거나 잠시 뒤면 풀린다 — 자동 사슬이 간격을 두고 다시 부른다
+_DECK_RETRY_CODES = frozenset({"upstream", "access_unknown", "deck_not_listed"})     # 결과를 모르거나 잠시 뒤면 풀린다 — 자동 사슬이 간격을 두고 다시 부른다
 
 
 async def _portal_can_use(email: str, need: list[str]) -> dict | None:
@@ -8742,8 +8756,10 @@ async def _portal_can_use(email: str, need: list[str]) -> dict | None:
     return got if isinstance(got, dict) and isinstance(got.get("known"), bool) and isinstance(got.get("allowed"), bool) else None
 
 
-async def _deck_service_gate(cli, sess_url: str, headers: dict, project_id: str) -> tuple[str, str, int | None] | None:
-    """서비스 신원으로 이 세션의 덱을 저절로 넣어도 되나 — 되면 None, 아니면 (낱말, 글, 상류 상태). 글에 주인을 적지 않는다."""
+async def _deck_service_gate(cli, sess_url: str, headers: dict, project_id: str, *, derive: bool = False) -> tuple[str, str, int | None] | None:
+    """서비스 신원으로 이 세션의 덱을 저절로 넣어도 되나 — 되면 None, 아니면 (낱말, 글, 상류 상태). 글에 주인을 적지 않는다.
+    derive=True 는 파생(W2)이다 — 공개 범위와 초안은 보지 않는다(파생 세션은 앞 세션의 주인 · 보이기를 그대로 물려받는다 · RL-D32 · RL-D38). 묶임과
+    주인의 StepForge 권한은 똑같이 본다."""
     r = await cli.get(f"{sess_url}/owner", headers=headers)
     if r.status_code == 404:
         return ("owner_unknown", "세션 주인을 모른다 — 세션이 StepForge 과제에 묶여 있지 않거나 DynaForge 가 게이트웨이의 계정을 자동 서비스 계정으로 보지 않는다"
@@ -8752,7 +8768,7 @@ async def _deck_service_gate(cli, sess_url: str, headers: dict, project_id: str)
         return ("upstream" if r.status_code >= 500 else "service_refused", "DynaForge 가 세션 주인 읽기에 답하지 않았다", r.status_code)
     got = (r.json() or {}).get("data")
     got = got if isinstance(got, dict) else {}
-    vis = str(got.get("visibility") or "private")
+    vis = "company" if derive else str(got.get("visibility") or "private")
     if vis in ("team", "department"):
         return "not_company_wide", "전사 공개 세션이 아니다(팀 · 부서 공개) — 저절로 넣지 않는다. 사람이 직접 등록할 수 있다", None
     if vis != "company":
@@ -8765,7 +8781,7 @@ async def _deck_service_gate(cli, sess_url: str, headers: dict, project_id: str)
     if str((cad if isinstance(cad, dict) else {}).get("project_id") or "") != project_id:
         return "link_changed", "세션이 지금은 그 StepForge 과제에 묶여 있지 않다", None
     der = row.get("derived_from")
-    if isinstance(der, dict) and der.get("state") == "draft":
+    if not derive and isinstance(der, dict) and der.get("state") == "draft":
         return "draft_session", "파생 초안이다 — 사람이 볼 것이 남은 모델은 그 개정의 덱으로 넣지 않는다", None
     owner = got.get("owner")
     email = str((owner if isinstance(owner, dict) else {}).get("email") or "").strip().lower()
@@ -9020,6 +9036,161 @@ async def _dynaforge_deck_to_step_forge(a: dict) -> types.CallToolResult:
     return done(True, project_id=project_id, deck_id=got["deck_id"], reused=bool(got.get("reused")), sha256=str(got.get("sha256") or "")[:12] or None,
                 main=main_rel, includes=incs[:DF_XFER_SHOW], includes_count=len(incs), truncated=len(incs) > DF_XFER_SHOW, bytes=sent,
                 **({"carryover_jobs": jobs[:DF_XFER_SHOW]} if jobs else {}), next=nxt)
+
+
+# ── StepForge 이월 계획 → DynaForge 새 세션 파생(HWAXPortal docs/cad-revision-loop HB-RL2 W2 · 결정 RL-D38) ─────────────────────────────
+# 새 개정의 이월 계획이 서면 자동 사슬(포털 개정 따라가기)이 이 도구 하나를 부른다 — 계획 · 동반 파일을 서버끼리 받아 DynaForge 파생 연산
+# (POST /api/v1/sessions/{앞 세션}/derive multipart)에 한 요청으로 넘긴다. 앞 세션은 그대로 두고 새 세션이 선다.
+#  · **서비스 작업만** 부른다(허용 목록 `_gateway:step_forge_carryover_to_dynaforge`). 사람 목록에는 없다 — 사람은 artifact_to_dynaforge_session 뒤
+#    derive_session_from_carryover 를 부른다(목록에 도구를 하나 더 얹지 않는다).
+#  · 앞 세션은 짐작하지 않는다 — StepForge 덱 등록의 출처(source.session_id)다. 그 세션이 지금도 앞 판 과제에 묶여 있고 주인이 StepForge 를 쓸 수 있을
+#    때만 넘긴다(받기 전 · 넣기 바로 앞 두 번). 덱 바이트가 그 세션에 없으면 DynaForge 가 deck_not_found 로 거절한다.
+#  · 받은 plan.json 의 sha256 앞 12 가 부른 쪽이 본 plan_key 와 같아야 한다 — 그 사이 계획이 바뀌었으면 넘기지 않는다(plan_changed — 새 줄이 다시 온다).
+#  · 옵션은 주지 않는다(DynaForge 기본값 — 접촉 물려받기 inherit 를 켜지 않는다 · RL-D34). 같은 (앞 세션, 계획)이면 DynaForge 가 앞 파생을 돌려준다.
+CARRY_TO_DF_TOOL = types.Tool(
+    name="step_forge_carryover_to_dynaforge",
+    description="(자동 사슬 전용) StepForge 새 개정의 이월 계획 묶음을 DynaForge 파생 연산에 서버끼리 넘겨 새 세션을 짓는다.",
+    inputSchema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string", "description": "새 개정의 StepForge 과제 id"},
+            "deck_id": {"type": "string", "description": "앞 판의 덱 등록 id(auto_changes 줄 carryover[].deck_id)"},
+            "plan_key": {"type": "string", "description": "이월 계획 지문 앞 12(carryover[].plan_key)"},
+            "dev_rev": {"type": "string", "description": "새 개정의 개발 단계 — 비우면 앞 세션 것"},
+        },
+        "required": ["project_id", "deck_id", "plan_key"],
+    },
+    annotations=types.ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True),
+)
+_CARRY_READS = frozenset({f"{STE_UPLOAD_SOURCE}:{n}" for n in ("carryover_state", "list_decks", "carryover_report", "download_artifact")})
+# 자체 도구가 제 일에 쓰는 정해진 읽기 — 그 도구가 허용 목록에 있으면 안쪽 읽기까지 목록에 적게 하지 않는다. 이 코드만 켠다(요청으로는 못 연다)
+_SVC_INNER_READS: ContextVar[frozenset] = ContextVar("hwax_svc_inner_reads", default=frozenset())
+
+
+async def _sf_json(original: str, args: dict) -> dict:
+    """StepForge 읽기 도구 하나 → JSON 객체. 못 읽으면 _SteUploadAbort."""
+    name = _rt_exposed(STE_UPLOAD_SOURCE, original)
+    if name is None:
+        raise _SteUploadAbort(f"StepForge 도구 {original} 이 이 게이트웨이에 없다")
+    res = await _call_tool_body(name, args)
+    text = _rt_text(res)
+    try:
+        got = None if getattr(res, "is_error", False) else json.loads(text)
+    except ValueError:
+        got = None
+    if not isinstance(got, dict):
+        raise _SteUploadAbort(f"StepForge {original} 을 읽지 못했다", text[:300])
+    return got
+
+
+async def _carryover_to_dynaforge(a: dict) -> types.CallToolResult:
+    t0 = time.monotonic()
+    svc = _request_service()
+    groups = _request_groups()
+    project_id, deck_id = str(a.get("project_id") or "").strip(), str(a.get("deck_id") or "").strip()
+    want_key, dev_rev = str(a.get("plan_key") or "").strip().lower(), str(a.get("dev_rev") or "").strip()
+    src = {"project_id": project_id, "deck_id": deck_id, "plan_key": want_key}
+
+    def done(ok: bool, **kw) -> types.CallToolResult:
+        out = {"ok": ok, **kw, **({"retry": True} if kw.get("code") in _DECK_RETRY_CODES else {}), "source": src}
+        _audit(CARRY_TO_DF_TOOL.name, "_gateway", ok, None if ok else str(kw.get("error") or "")[:200], round((time.monotonic() - t0) * 1000),
+               note=f"{project_id}:{deck_id}:{want_key}→{kw.get('session_id', '-')}")
+        return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps(out, ensure_ascii=False))], isError=not ok)
+
+    if svc is None:
+        return done(False, code="forbidden", error="자동 사슬의 서비스 작업만 부른다",
+                    detail="사람은 artifact_to_dynaforge_session 으로 묶음을 옮긴 뒤 DynaForge derive_session_from_carryover 를 부른다")
+    if not all(re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", x) for x in (project_id, deck_id)) or not re.fullmatch(r"[0-9a-f]{12}", want_key):
+        return done(False, code="bad_args", error="project_id · deck_id · plan_key(16진 12자)가 필요하다")
+    dconf = REST.get(DF_XFER_SITE)
+    app_id = str((dconf or {}).get("per_user") or "")
+    tok = str((HEAX.get("app_tokens") or {}).get(app_id) or "") if app_id else ""
+    if not tok:
+        return done(False, code="not_configured", error="DynaForge 서비스 토큰이 없다", detail=f"게이트웨이 rest.{DF_XFER_SITE}(per_user) · heax_registry.app_tokens")
+    for site in (STE_UPLOAD_SOURCE, DF_XFER_SITE):
+        if not _backend_allowed(site, groups):
+            return done(False, code="forbidden", error=f"forbidden: {site}", detail=_deny_text(site, groups))
+    dl = _rt_exposed(STE_UPLOAD_SOURCE, "download_artifact")
+    if dl is None:
+        return done(False, code="upstream", error="StepForge 가 지금 이 게이트웨이에 붙어 있지 않다")
+    dh = {"accept": "application/json", "Authorization": f"Bearer {tok}"}
+    tmps: list = []
+    inner = _SVC_INNER_READS.set(_CARRY_READS)
+    try:
+        with anyio.fail_after(DF_XFER_TIMEOUT_S):
+            # ① 지금 상태 — 부른 쪽이 본 계획이 아직 그 계획인가
+            st = await _sf_json("carryover_state", {"project_id": project_id, "deck_id": deck_id})
+            prev = str(st.get("prev") or "")
+            row = next((r for r in st.get("rows") or [] if isinstance(r, dict) and r.get("deck_id") == deck_id), None)
+            if not prev or row is None or row.get("state") != "done" or str(row.get("plan_key") or "").lower() != want_key:
+                return done(False, code="plan_changed", error="이월 계획이 부른 때의 것이 아니다", state=(row or {}).get("state"))
+            # ② 앞 세션 — 덱 등록의 출처
+            deck, off = None, 0
+            for _ in range(20):
+                page = await _sf_json("list_decks", {"project_id": prev, "limit": 100, "offset": off})
+                rows = [r for r in page.get("decks") or [] if isinstance(r, dict)]
+                deck = next((r for r in rows if r.get("deck_id") == deck_id), None)
+                off += len(rows)
+                if deck is not None or not rows or not page.get("more_after"):
+                    break
+            if deck is None:
+                return done(False, code="deck_not_listed", error="앞 판의 덱 목록에 그 덱이 없다")
+            source = deck.get("source") if isinstance(deck.get("source"), dict) else {}
+            prior = str(source.get("session_id") or "")
+            if not _DF_ID.fullmatch(prior):
+                return done(False, code="no_source_session", error="DynaForge 세션에서 온 덱이 아니다 — 파생할 앞 세션이 없다(사람이 직접 적용한다)")
+            sess_url = f"{str(dconf['base']).rstrip('/')}/api/v1/sessions/{quote(prior, safe='')}"
+            async with httpx.AsyncClient(timeout=httpx.Timeout(DF_XFER_TIMEOUT_S, connect=10.0), follow_redirects=False) as cli:
+                no = await _deck_service_gate(cli, sess_url, dh, prev, derive=True)
+                if no:
+                    return done(False, code=no[0], error=no[1], prior_session_id=prior, **({"status": no[2]} if no[2] else {}))
+                # ③ 묶음 받기 — 전부 받아 지문을 맞춘 뒤에야 넘긴다
+                rep = await _sf_json("carryover_report", {"project_id": prev, "deck_id": deck_id, "other_project_id": project_id, "limit": 1})
+                key = str((rep.get("build") or {}).get("plan") or "") if isinstance(rep.get("build"), dict) else ""
+                if not re.fullmatch(r"[A-Za-z0-9]{6,64}", key):
+                    return done(False, code="plan_changed", error="이월 보고서에 계획이 없다")
+                plan, staged = await _co_stage(dl, prev, key, tmps)
+                cad = plan.get("cad") if isinstance(plan.get("cad"), dict) else {}
+                new = cad.get("new") if isinstance(cad.get("new"), dict) else {}
+                if staged[0]["sha256"][:12] != want_key or str(new.get("project_id") or "") != project_id:
+                    return done(False, code="plan_changed", error="받은 계획이 부른 때의 것이 아니다")
+                total = sum(s["bytes"] for s in staged)
+                no = await _deck_service_gate(cli, sess_url, dh, prev, derive=True)      # 받는 동안 바뀌었을 수 있다
+                if no:
+                    return done(False, code=no[0], error=no[1], prior_session_id=prior, **({"status": no[2]} if no[2] else {}))
+                # ④ 넘기기 — linked_cad 는 늘 준다(묶이지 않은 새 세션은 서비스 계정이 못 읽어 다음 개정에서 끊긴다 — 계약 §5)
+                for s in staged:
+                    s["file"].seek(0)
+                form = {"linked_cad": json.dumps({"project_id": project_id}), **({"dev_rev": dev_rev} if dev_rev else {})}
+                files = [("plan", ("plan.json", staged[0]["file"], "application/json"))]
+                files += [("files", (s["name"], s["file"], "application/octet-stream")) for s in staged[1:]]
+                r = await cli.post(f"{sess_url}/derive", headers=dh, data=form, files=files)
+                try:
+                    body = r.json()
+                except ValueError:
+                    body = {}
+                got = body.get("data") if isinstance(body, dict) and isinstance(body.get("data"), dict) else {}
+                if r.status_code not in (200, 201) or not got.get("session_id"):
+                    again = r.status_code >= 500 or r.status_code in (408, 425, 429)
+                    word = str(got.get("error") or "")
+                    return done(False, code="upstream" if again else (word if re.fullmatch(r"[a-z_]{3,40}", word) else "refused"),
+                                error="DynaForge 가 파생을 받지 않았다", status=r.status_code, detail=_df_detail(r), prior_session_id=prior)
+    except TimeoutError:
+        return done(False, code="upstream", error=f"{DF_XFER_TIMEOUT_S:g}초 안에 옮기지 못했다(GATEWAY_DF_XFER_TIMEOUT_S)")
+    except _SteUploadAbort as e:
+        return done(False, code="upstream", error=str(e.args[0]), **({"detail": e.args[1]} if len(e.args) > 1 else {}))
+    except Exception as e:  # noqa: BLE001
+        return done(False, code="upstream", error="DynaForge · StepForge 에 닿지 않았다", detail=_clip(e, 300))
+    finally:
+        _SVC_INNER_READS.reset(inner)
+        for f in tmps:
+            try:
+                f.close()
+            except Exception:  # noqa: BLE001 — 임시 파일 닫기 실패가 답을 바꾸지 않는다
+                pass
+    added = plan.get("added")
+    return done(True, session_id=str(got["session_id"]), prior_session_id=prior, created=bool(got.get("created")), state=got.get("state"),
+                job_state=got.get("job_state"), new_parts=len(added) if isinstance(added, list) else 0, files_count=len(staged), bytes=total)
 
 
 # ── 층 재료의 가스 투과 물성(HWAXPortal docs/ste-stepforge-1117 PT-R1) ───────────────────────────────────────────────────────────────
@@ -13151,7 +13322,7 @@ def _service_tools() -> dict:
 def _service_local_tools() -> list[types.Tool]:
     """서비스 작업에 열 수 있는 게이트웨이 자체 도구 — 허용 목록에 `_gateway:<이름>` 으로 적어야 열린다(HWAXPortal docs/cad-revision-loop RL-D37). 그 밖의
     자체 도구는 적어도 열리지 않는다(gateway-tool)."""
-    return [t for t in _local_tools() if t.name == DF_DECK_TO_SF_TOOL.name]
+    return [t for t in _local_tools() if t.name == DF_DECK_TO_SF_TOOL.name] + ([CARRY_TO_DF_TOOL] if DF_XFER_SITE in REST else [])
 
 
 def _service_denial(name: str, svc: dict) -> str | None:
@@ -13173,7 +13344,8 @@ def _service_denial(name: str, svc: dict) -> str | None:
         return "impersonation"       # RA · TestScope — 서비스 세션이 실제 사람의 토큰이다(읽을 때 목록에서도 뺐다, _service_tools)
     if resolved[0] in IDENTITY_FWD:
         return "identity-forward"    # 심의 등 — 서비스 신원이 실리지 않아 내부 호출로 보이고 게이트웨이를 다시 부른다(같은 자리에서 뺐다)
-    return None if f"{resolved[0]}:{resolved[1]}" in spec["tools"] else "not-listed"
+    full = f"{resolved[0]}:{resolved[1]}"
+    return None if full in spec["tools"] or full in _SVC_INNER_READS.get() else "not-listed"
 
 
 def _service_listed(svc: dict) -> list[types.Tool]:
@@ -15958,6 +16130,8 @@ async def _call_tool_body(name: str, arguments: dict):
         return await _artifact_to_dynaforge(arguments or {})
     if name == DF_DECK_TO_SF_TOOL.name:
         return await _dynaforge_deck_to_step_forge(arguments or {})
+    if name == CARRY_TO_DF_TOOL.name:
+        return await _carryover_to_dynaforge(arguments or {})
     if name == GAS_TRANSPORT_TOOL.name:
         return await _gas_transport(arguments or {})
     if name == RELIAB_TOOL.name:
@@ -16535,6 +16709,9 @@ def _bearer_gate(app, pat_verifier=None):
                 # 어느 묶음에나 드는 백엔드 도구(정본 허브 핵심 읽기 · bundle_always — 고른 영역과 상관없이) — 포털 역할 단추의 수가 이 셈 · 실제 목록과
                 # 맞게 더한다(12-04 반대 검토). 패널 도구는 목록에 늘 실리지만 역할 수에 넣지 않는다(영역 칸과 같다).
                 "bundle_base": sorted(_n for _keep in (_bundle_rule(),) for _n, (_bk, _orig) in route.items() if _keep(_n, _bk, _orig, set())),
+                # 서비스 작업만 부르는 자체 도구 — {노출 이름: _gateway}. 사람 목록 · map · 도구 수에는 없다. 포털 자동 파이프라인이 이 칸으로 이름을 찾는다
+                # (HWAXPortal docs/cad-revision-loop RL-D38). 여는 것은 박스 허용 목록이다 — 이 칸에 있다고 불리지 않는다.
+                "service_only": {_t.name: "_gateway" for _t in _service_local_tools() if _t.name not in _map},
             }, ensure_ascii=False).encode()
             await send({"type": "http.response.start", "status": 200,
                         "headers": [(b"content-type", b"application/json")]})

@@ -6773,9 +6773,9 @@ def test_tools_map_은_점수판을_덧붙이고_있던_칸은_그대로다(monk
     assert list(body) == ["map", "backends", "apps", "areas", "area_meta", "unclassified", "arg_scores", "write", "routine_read", "views",
                           "panel_read", "orig"] + (["tool_class", "gateway_annotated"] if gw.TOOL_CLASS_UNIFIED else []) + (
                           ["would_close"] if gw.TOOL_CLASS_MODE == "shadow" else []) + (
-                          ["gateway_filled"] if gw.ARG_DOC_FILL is not False else []) + (["purposes"] if gw.PURPOSES_ON else []) + ["roles", "default_view", "bundle_base"], \
+                          ["gateway_filled"] if gw.ARG_DOC_FILL is not False else []) + (["purposes"] if gw.PURPOSES_ON else []) + ["roles", "default_view", "bundle_base", "service_only"], \
         "있던 칸은 이름 · 순서 그대로이고 쓰기 목록(R3-D6) · 루틴 읽기 목록(R3 리뷰 #0) · 아는 보기(E-4) · 패널 확인용 읽기 목록(HA-20 B-2) · 원래 이름" \
-        "(ontology-first F0) · 목적 묶음(mcp-modernize M3) · 역할 묶음과 기본 보기(token-saving TS-22)는 맨 뒤에 덧붙는다"
+        "(ontology-first F0) · 목적 묶음(mcp-modernize M3) · 역할 묶음과 기본 보기(token-saving TS-22) · 서비스 전용 도구(cad-revision-loop RL-D38)는 맨 뒤에 덧붙는다"
     assert body["map"]["ra_find"] == "reportarchive" and body["map"]["save_conversation"] == "_gateway"
     assert body["backends"] == ["_gateway", "reportarchive"]
     # 로컬 8 + 분석 루틴 6 + 과제 인사이트 2 + 그림 4 + PC 키트 1 + 온톨로지 조회 1 + 관리자 읽기 목록 보기 1(GW-02 — tools/list 는 관리자에게만)
@@ -21720,6 +21720,196 @@ def test_RL_D37_허용_목록에_적은_작업에만_열리고_다른_자체_도
     _svc_file({_SVC_JOB: {"tools": [f"_gateway:{name}", "_gateway:save_conversation", "_gateway:artifact_to_dynaforge_session"]}})
     assert gw._service_denial(name, svc) is None and {t.name for t in gw._service_listed(svc)} == {name}
     assert gw._service_denial("save_conversation", svc) == "gateway-tool" == gw._service_denial("artifact_to_dynaforge_session", svc)
+
+
+# ── StepForge 이월 계획 → DynaForge 파생(HWAXPortal docs/cad-revision-loop RL-D38) ───────────────────────────────────────────────────
+def _c2d_kit(monkeypatch, *, service=_D2S_JOB, plan=None, state=None, source=None, vis="private", linked="P1", can={"known": True, "allowed": True},
+             derive=None, owner=None, build="abc123def456", decks=None):
+    field, frag = bytes(range(256)) * 5, b"*KEYWORD\n*NODE\n1,0.,0.,0.\n*END\n"
+    files = {"field_2.bin": field, "fragment_3.k": frag}
+    body = {"format": "stepforge-carryover-plan", "version": 2, "cad": {"old": {"project_id": "P1"}, "new": {"project_id": "P2"}},
+            "files": {n: {"sha256": hashlib.sha256(b).hexdigest(), "bytes": len(b)} for n, b in files.items()}, "added": [{"path": "x"}], **(plan or {})}
+    plan_b = json.dumps(body).encode()
+    pk = hashlib.sha256(plan_b).hexdigest()[:12]
+    arts = {("carryover_plan", "abc123def456"): ("plan.json", plan_b), ("carryover_field", "abc123def456/2"): ("field_2.bin", field),
+            ("carryover_fragment", "abc123def456/3"): ("fragment_3.k", frag)}
+    rec = {"sf": [], "df": [], "derived": [], "owner_reads": 0, "asked": []}
+    monkeypatch.setitem(gw.REST, "dyna-forge", {"base": "http://df.test", "per_user": "kooremapper_mcp"})
+    monkeypatch.setattr(gw, "HEAX", {"app_tokens": {"kooremapper_mcp": "svc-df-token"}})
+    monkeypatch.setattr(gw, "route", {n: ("heax-step_forge", n) for n in ("download_artifact", "carryover_state", "list_decks", "carryover_report")})
+    monkeypatch.setattr(gw, "_request_service", lambda: service)
+    monkeypatch.setattr(gw, "_request_user", lambda: "stray@x.com")
+    monkeypatch.setattr(gw, "_request_groups", lambda: [])
+    monkeypatch.setattr(gw, "_backend_allowed", lambda k, g: True)
+    monkeypatch.setattr(gw, "_ACCESS_POLICY", {"step-forge": ["plat:stepforge"]})
+    monkeypatch.setattr(gw, "_ACCESS_POLICY_READY", True)
+
+    async def portal(who, need):
+        rec["asked"].append((who, need))
+        return can
+    monkeypatch.setattr(gw, "_portal_can_use", portal)
+
+    async def sf_body(name, args):
+        rec["sf"].append((name, dict(args)))
+        if name == "carryover_state":
+            out = state if state is not None else {"prev": "P1", "rows": [{"deck_id": "d1", "state": "done", "plan_key": pk, "review": 0}]}
+        elif name == "list_decks":
+            out = decks(args) if decks else {"decks": [{"deck_id": "d1", "source": source if source is not None else {"kind": "dynaforge_session", "session_id": "S1"}}]}
+        elif name == "carryover_report":
+            out = {"build": {"plan": build} if build else None}
+        else:
+            fname, data = arts[(args["kind"], args["ref"])]
+            off = int(args.get("offset") or 0)
+            piece = data[off:off + 700]
+            out = {"kind": args["kind"], "ref": args["ref"], "filename": fname, "bytes": len(data), "offset": off, "chunk_bytes": len(piece),
+                   "more_after": len(data) - off - len(piece), "file_sha256": hashlib.sha256(data).hexdigest(), "data_base64": base64.b64encode(piece).decode()}
+        return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps(out))], isError=False)
+    monkeypatch.setattr(gw, "_call_tool_body", sf_body)
+
+    async def handler(request: httpx.Request):
+        path = request.url.path
+        rec["df"].append((request.method, path, dict(request.headers)))
+        if path == "/api/v1/sessions/S1/owner":
+            rec["owner_reads"] += 1
+            if owner is not None:
+                return owner(rec["owner_reads"])
+            return httpx.Response(200, json={"data": {"session_id": "S1", "owner": {"email": _D2S_OWNER}, "visibility": vis}})
+        if path == "/api/v1/sessions/S1":
+            return httpx.Response(200, json={"data": {"id": "S1", "linked_cad": {"project_id": linked}, "derived_from": {"session_id": "S0", "state": "draft"}}})
+        if path == "/api/v1/sessions/S1/derive" and request.method == "POST":
+            raw = await request.aread()
+            rec["derived"].append((_d2s_parse(request, raw)))
+            if derive is not None:
+                return derive(len(rec["derived"]))
+            return httpx.Response(201, json={"data": {"session_id": "S9", "job_id": "J1", "state": "final", "plan_key": pk, "created": True, "job_state": "queued"}})
+        return httpx.Response(404, json={"message": "없다"})
+
+    class _H(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request):
+            return await handler(request)
+    monkeypatch.setattr(gw.httpx, "AsyncClient", lambda **kw: _REAL_ASYNC_CLIENT(transport=_H(), **kw))
+
+    def run(**kw):
+        res = asyncio.run(gw._carryover_to_dynaforge({"project_id": "P2", "deck_id": "d1", "plan_key": pk, **kw}))
+        return json.loads(res.content[0].text), res.is_error
+    return run, rec, {"plan.json": plan_b, **files}
+
+
+def test_RL_D38_계획_묶음을_앞_세션의_파생_연산에_한_요청으로_넘긴다(monkeypatch):
+    open(gw.AUDIT_PATH, "w").close()
+    run, rec, want = _c2d_kit(monkeypatch)
+    out, err = run(dev_rev="dv2")
+    assert err is False and (out["session_id"], out["prior_session_id"], out["created"], out["state"], out["job_state"], out["new_parts"]) == \
+        ("S9", "S1", True, "final", "queued", 1), out
+    parts = rec["derived"][0]
+    assert {f: c for n, f, c in parts if n in ("plan", "files")} == want and [f for n, f, _c in parts if n == "plan"] == ["plan.json"]
+    form = {n: c.decode() for n, f, c in parts if n not in ("plan", "files")}
+    assert json.loads(form.pop("linked_cad")) == {"project_id": "P2"} and form == {"dev_rev": "dv2"}, "옵션은 주지 않는다(접촉 물려받기를 켜지 않는다)"
+    assert all(h["authorization"] == "Bearer svc-df-token" and "x-forwarded-user" not in h for _m, _p, h in rec["df"])
+    assert rec["asked"] == [(_D2S_OWNER, ["plat:stepforge"])] * 2 and rec["owner_reads"] == 2, "받기 전과 넣기 바로 앞"
+    assert [a for n, a in rec["sf"] if n == "carryover_report"] == [{"project_id": "P1", "deck_id": "d1", "other_project_id": "P2", "limit": 1}]
+    assert {a["project_id"] for n, a in rec["sf"] if n == "download_artifact"} == {"P1"}, "묶음은 앞 판 과제 밑에 있다"
+    assert _D2S_OWNER not in json.dumps(out) and _D2S_OWNER not in open(gw.AUDIT_PATH, encoding="utf-8").read()
+    assert gw._SVC_INNER_READS.get() == frozenset()
+
+
+@pytest.mark.parametrize("kw, code, retry", [
+    ({"state": {"prev": "P1", "rows": [{"deck_id": "d1", "state": "running", "job_id": "j"}]}}, "plan_changed", False),
+    ({"state": {"prev": "P1", "rows": [{"deck_id": "d1", "state": "done", "plan_key": "0" * 12}]}}, "plan_changed", False),
+    ({"state": {"prev": None, "rows": [], "why": "앞 판이 없다"}}, "plan_changed", False),
+    ({"source": {"kind": "upload"}}, "no_source_session", False), ({"decks": lambda a: {"decks": []}}, "deck_not_listed", True),
+    ({"linked": "P9"}, "link_changed", False), ({"can": {"known": True, "allowed": False}}, "owner_no_step_forge", False),
+    ({"can": None}, "access_unknown", True), ({"owner": lambda n: httpx.Response(404)}, "owner_unknown", False), ({"build": None}, "plan_changed", False),
+    ({"plan": {"cad": {"new": {"project_id": "P7"}}}}, "plan_changed", False)])
+def test_RL_D38_넘기면_안_되는_것은_파생을_부르지_않는다(monkeypatch, kw, code, retry):
+    run, rec, _w = _c2d_kit(monkeypatch, **kw)
+    out, err = run()
+    assert err is True and out["code"] == code and out.get("retry", False) is retry and rec["derived"] == [], out
+
+
+def test_RL_D38_받는_동안_주인을_모르게_되면_넘기지_않는다(monkeypatch):
+    run, rec, _w = _c2d_kit(monkeypatch, owner=lambda n: httpx.Response(200, json={"data": {"owner": {"email": _D2S_OWNER}, "visibility": "team"}})
+                            if n == 1 else httpx.Response(404))
+    out, err = run()
+    assert err is True and out["code"] == "owner_unknown" and rec["derived"] == [] and [1 for n, _a in rec["sf"] if n == "download_artifact"], out
+
+
+def test_RL_D38_앱의_거절_낱말은_그대로_다시_할_것은_다시(monkeypatch):
+    for status, data, code, retry in ((409, {"error": "deck_not_found", "detail": "없다"}, "deck_not_found", False), (429, None, "upstream", True),
+                                      (503, None, "upstream", True), (422, None, "refused", False), (400, {"error": "Not A Word!"}, "refused", False)):
+        run, _rec, _w = _c2d_kit(monkeypatch, derive=lambda n, s=status, d=data: httpx.Response(s, json={"success": False, "message": "x", "data": d}))
+        out, _err = run()
+        assert (out["code"], out.get("retry", False), out["status"]) == (code, retry, status), out
+
+
+def test_RL_D38_덱_목록은_찾을_때까지_쪽을_넘긴다(monkeypatch):
+    def decks(a):
+        if a["offset"] == 0:
+            return {"decks": [{"deck_id": f"x{i}"} for i in range(100)], "more_after": 1}
+        return {"decks": [{"deck_id": "d1", "source": {"session_id": "S1"}}], "more_after": 0}
+    run, rec, _w = _c2d_kit(monkeypatch, decks=decks)
+    out, err = run()
+    assert err is False and [a["offset"] for n, a in rec["sf"] if n == "list_decks"] == [0, 100], out
+
+
+def test_RL_D38_사람은_못_부르고_목록에도_없고_안쪽_읽기는_이_도구_안에서만_열린다(monkeypatch):
+    run, rec, _w = _c2d_kit(monkeypatch, service=None)
+    out, err = run()
+    assert err is True and out["code"] == "forbidden" and rec["sf"] == [] and rec["df"] == []
+    name = gw.CARRY_TO_DF_TOOL.name
+    _svc_kit(monkeypatch, {_SVC_JOB: {"tools": [f"_gateway:{name}"]}}, rest={"dyna-forge": {"base": "http://df.test", "per_user": "kooremapper_mcp"}})
+    svc = {"job": _SVC_JOB}
+    assert name not in {t.name for t in gw._local_tools()}
+    assert gw._service_denial(name, svc) is None and {t.name for t in gw._service_listed(svc)} == {name}
+    monkeypatch.setitem(gw.route, "list_decks", ("heax-step_forge", "list_decks"))
+    assert gw._service_denial("list_decks", svc) == "not-listed"
+    tok = gw._SVC_INNER_READS.set(gw._CARRY_READS)
+    try:
+        assert gw._service_denial("list_decks", svc) is None and gw._service_denial("run_job", svc) == "not-listed", "정해진 읽기 넷만"
+    finally:
+        gw._SVC_INNER_READS.reset(tok)
+    _svc_file({_SVC_JOB: {"tools": []}})
+    assert gw._service_denial(name, svc) == "not-listed"
+
+
+def test_RL_D38_상태가_끝이_아니거나_받은_계획의_지문이_다르면_넘기지_않는다(monkeypatch):
+    other = "0" * 12
+    for state_word in ("running", "done"):                  # 열쇠는 부른 것과 같게 둔다 — 상태 · 받은 바이트로만 갈린다
+        run, rec, _w = _c2d_kit(monkeypatch, state={"prev": "P1", "rows": [{"deck_id": "d1", "state": state_word, "plan_key": other}]})
+        out, err = run(plan_key=other)
+        got = bool([1 for n, _a in rec["sf"] if n == "download_artifact"])
+        assert err is True and out["code"] == "plan_changed" and rec["derived"] == [] and got is (state_word == "done"), out
+
+
+def test_RL_D38_안쪽_읽기는_부른_뒤_같은_자리에서_다시_닫힌다(monkeypatch):
+    _run, _rec, w = _c2d_kit(monkeypatch)
+    pk = hashlib.sha256(w["plan.json"]).hexdigest()[:12]
+
+    async def go():
+        for key in (pk, "0" * 12):                          # 성공 · 거절 둘 다
+            await gw._carryover_to_dynaforge({"project_id": "P2", "deck_id": "d1", "plan_key": key})
+            assert gw._SVC_INNER_READS.get() == frozenset()
+    asyncio.run(go())
+
+
+def test_RL_D38_도구_지도에는_서비스_전용_칸으로만_보이고_이름으로_부르면_이_도구에_닿는다(monkeypatch):
+    """포털은 /tools-map 으로 노출 이름을 찾는다 — 여기 없으면 부르기도 전에 tool_missing 이다. 사람 도구 수 · map 에는 들지 않는다."""
+    name = gw.CARRY_TO_DF_TOOL.name
+    monkeypatch.setitem(gw.REST, "dyna-forge", {"base": "http://df.test", "per_user": "kooremapper_mcp"})
+    st, body = _gate_call(monkeypatch, "/tools-map")
+    assert body["service_only"] == {name: "_gateway"} and name not in body["map"], st
+    res = asyncio.run(gw._call_tool_body(name, {"project_id": "P2", "deck_id": "d1", "plan_key": "0" * 12}))
+    assert res.is_error and json.loads(res.content[0].text)["code"] == "forbidden", "사람 이름으로는 닿아도 거절"
+    monkeypatch.delitem(gw.REST, "dyna-forge")
+    assert _gate_call(monkeypatch, "/tools-map")[1]["service_only"] == {}, "DynaForge 가 없는 박스에는 없다"
+
+
+def test_RL_D38_이월_묶음은_64개를_넘겨도_옮긴다(monkeypatch):
+    many = {f"fragment_{i}.k": {"sha256": "", "bytes": None} for i in range(1, 100)}
+    extra = {("carryover_fragment", f"{_A2D_KEY}/{i}"): (f"fragment_{i}.k", b"*END\n") for i in range(1, 100)}
+    run, rec, _w = _a2d_kit(monkeypatch, plan_files=many, extra=extra)
+    out, err = run(carryover_key=_A2D_KEY)
+    assert err is False and out["uploaded"] == 100, out
 
 
 def test_RL_D37_주인_권한은_포털에_본문으로_묻고_꼴이_틀리면_모름이다(monkeypatch):

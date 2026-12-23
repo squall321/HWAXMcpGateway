@@ -9662,6 +9662,9 @@ def _chain_person(tool: types.Tool, a: dict) -> tuple:
     return done, caller, None if bad else _ChainIO(caller, groups), bad
 
 
+_CHAIN_HALT_NEXT = "멈춘 까닭(stopped.why)을 푼 뒤 같은 인자로 다시 부른다 — 그대로 부르면 또 멈춘다"
+
+
 async def _chain_step(chain_id: str, doc: dict, work, wait_s: float) -> bool:
     """걸음 하나를 떼어 낸 작업으로 걸고 wait_s 만 기다린다 → 아직 도나. 걸음의 실패는 표의 stopped 에 적는다 — 부른 쪽이 떠난 뒤에 끝나도 다음 부름이 본다."""
     store = _dc.Store(CHAIN_DB)
@@ -9741,13 +9744,16 @@ async def _design_candidates_to_decks(a: dict) -> types.CallToolResult:
     doc = store.get(chain_id, caller) or doc
     view = _dc.view_decks(doc, view="state" if a.get("view") == "state" else "rows", cursor=cursor)
     n = _dc.counts(doc)
-    if not view["settled"]:
+    halt = None if working else doc.get("stopped")
+    if halt and not halt.get("retry"):
+        nxt = _CHAIN_HALT_NEXT
+    elif not view["settled"]:
         nxt = f"{CHAIN_DECKS_TOOL.name}(chain_id='{chain_id}', view='state') — 다 될 때까지 이어 부른다(부르지 않으면 다음 걸음으로 가지 않는다)"
     elif n.get("ready") or n.get("draft"):
         nxt = f"{CHAIN_EVAL_TOOL.name}(chain_id='{chain_id}', profile=<DynaForge auto_profiles 의 것>) — 무거운 해석이라 사람에게 묻고 낸다"
     else:
         nxt = "덱이 선 후보가 없다 — why 를 고친 뒤 retry_failed 로 다시 열거나 값을 바꿔 새로 시작한다"
-    return done(True, **view, **({"working": True} if working else {}), **({"stopped": doc["stopped"]} if doc.get("stopped") and not working else {}), next=nxt)
+    return done(True, **view, **({"working": True} if working else {}), **({"stopped": halt} if halt else {}), next=nxt)
 
 
 async def _design_decks_evaluate(a: dict) -> types.CallToolResult:
@@ -9789,8 +9795,11 @@ async def _design_decks_evaluate(a: dict) -> types.CallToolResult:
     doc = store.get(chain_id, caller) or doc
     view = _dc.view_eval(doc, view="state" if a.get("view") == "state" else "rows", cursor=cursor)
     last = (doc.get("eval") or {}).get("last") or {}
+    halt = None if working else doc.get("stopped")
     if last.get("missing"):
         nxt = "missing 을 갖춘 뒤 같은 인자로 다시 낸다"
+    elif halt:
+        nxt = "잠시 뒤 같은 인자로 다시 부른다" if halt.get("retry") else _CHAIN_HALT_NEXT
     elif last.get("left"):
         nxt = f"아직 내지 않은 후보 {last['left']} — 같은 인자로 다시 부르면 이어 낸다"
     elif view["running"]:
@@ -9799,7 +9808,7 @@ async def _design_decks_evaluate(a: dict) -> types.CallToolResult:
         nxt = "원장에 적은 결과는 study_result 로 본다. 다음 후보는 같은 study_dir 로 design_candidates_to_decks"
     else:
         nxt = "KPI 와 리포트(report_id)로 고른다"
-    return done(True, **view, **last, **({"working": True} if working else {}), **({"stopped": doc["stopped"]} if doc.get("stopped") and not working else {}), next=nxt)
+    return done(True, **view, **last, **({"working": True} if working else {}), **({"stopped": halt} if halt else {}), next=nxt)
 
 
 # ── 층 재료의 가스 투과 물성(HWAXPortal docs/ste-stepforge-1117 PT-R1) ───────────────────────────────────────────────────────────────

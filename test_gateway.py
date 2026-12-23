@@ -22337,6 +22337,24 @@ def test_RL_D41_갖추지_못한_것이_있으면_내지_않고_말한다(monkey
     assert out["submitted"] == 0 and out["missing"][0]["why"] == "stcx 가 꺼져 있다" and "missing" in out["next"] and app.n("auto_submit") == 0, out
 
 
+def test_RL_D43_내다가_거절되면_고른다고_말하지_않고_멈춘_까닭을_풀라고_한다(monkeypatch):
+    """12-24 실물 시험 — 진짜 auto_submit 이 거절했는데 다음 할 일은 「KPI 와 리포트로 고른다」 였다."""
+    app = _chain_kit(monkeypatch)
+    cid = _decks(**_CHAIN_ARGS)["chain_id"]
+    app.tool_answer["auto_submit"] = (json.dumps({"error": "not_ready", "detail": "입력이 갖춰지지 않았습니다"}, ensure_ascii=False), True)
+    out = _evals(chain_id=cid, profile="fast")
+    assert out["stopped"]["code"] == "not_ready" and out["total"] == 0 and out["next"] == gw._CHAIN_HALT_NEXT, out
+    app.tool_answer["auto_submit"] = ("backend heax-kooremapper_mcp unavailable: x", True)
+    out = _evals(chain_id=cid, profile="fast")
+    assert out["stopped"]["retry"] is True and "잠시 뒤" in out["next"], out
+    del app.tool_answer["auto_submit"]
+    out = _evals(chain_id=cid, profile="fast")
+    assert out["submitted"] == 2 and "stopped" not in out and "자주 묻지" in out["next"], out
+    app.tool_answer["job_status"] = (json.dumps({"error": "forbidden", "detail": "권한이 없다"}, ensure_ascii=False), True)
+    out = _decks(**{**_CHAIN_ARGS, "candidates": [{"values": {"rib_t": 0.9, "n_rib": 3}}]})
+    assert out["settled"] is False and out["stopped"]["code"] == "forbidden" and out["next"] == gw._CHAIN_HALT_NEXT, out
+
+
 def test_RL_D41_파생을_넣은_뒤_DynaForge_캐시를_비우고_묶음을_받는_사이_죽은_토큰은_넣기_앞에서_새로_받는다(monkeypatch):
     app = _chain_kit(monkeypatch)
     flushed = []

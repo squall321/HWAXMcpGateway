@@ -54,6 +54,22 @@
    "source": "BatteryForge batteryforge_upload_instructions",
    "declared_by": "BatteryForge 세션 · 2026-12-25"
   },
+  "interconnectforge-file": {
+   "site": "interconnectforge",
+   "app": "interconnectforge",
+   "label": "FPCB · 커넥터 원본 하나 — ODB++(.tgz · .tar.gz · .zip) · STEP(.step · .stp) · LS-DYNA 덱(.k · .key · .dyn · .inc · 묶음 .zip) · 참고 파일. 요청 하나에 파일 하나",
+   "method": "POST",
+   "path": "/interconnectforge/api/files",
+   "portal_gate": false,
+   "token": "portal_pat",
+   "token_note": "게이트웨이에 쓰는 포털 토큰을 그대로 Authorization: Bearer 로. 읽기 전용 토큰은 403",
+   "content_type": "application/octet-stream",
+   "fields": "쿼리 name(파일 이름) · item?(바로 붙일 항목 번호) · note?(설명) · 본문은 파일 그대로(폼 아님). item 없이 올렸으면 답의 sha 를 interconnectforge_attach 에 넣는다",
+   "max_file_bytes": 4294967296,
+   "max_bytes": 4294967296,
+   "source": "InterconnectForge interconnectforge_upload_instructions(코드 1d6ac77)",
+   "declared_by": "InterconnectForge 세션 · 2026-12-25"
+  },
   "magneticsforge-file": {
    "site": "magneticsforge",
    "app": "magneticsforge",

@@ -89,7 +89,8 @@
     "interconnectforge": "cad",
     "thermalforge": "cad",
     "magneticsforge": "cad",
-    "batteryforge": "cad"
+    "batteryforge": "cad",
+    "pcbforge": "ecad"
   },
   "patterns": [
     ["(^|_)(object_resolve|objects_resolve_many|objects_list|objects_summary|object_get|object_fields|graph_neighbors)$", "knowledge"],

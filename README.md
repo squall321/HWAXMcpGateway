@@ -5,7 +5,7 @@ HWAX 페더레이션의 **중앙 MCP 게이트웨이**. 채팅 에이전트(HWAX
 ## 구조
 - `gateway.py` — FastMCP 저수준 Server(`fm._mcp_server`)에 `@list_tools`/`@call_tool(validate_input=False)`을 달아 집계 재노출. 전송은 `fm.streamable_http_app()`(StreamableHTTPSessionManager, 경로 `/mcp`)을 그대로 쓰고, SignalForge식 순수 ASGI `_bearer_gate`로 감싸 인바운드 `Authorization: Bearer <GW_TOKEN>` 인증.
 - 기동 lifespan에서 백엔드별 `streamablehttp_client` + `ClientSession.initialize()` + `list_tools()`를 1회 수행해 원본 `types.Tool`을 무손실 수집. 이름 충돌(현재 `extract_pptx_images` 2건)만 `backend_` 프리픽스로 rename → 정확히 46개 고유 도구.
-- `call_tool`은 route 맵으로 백엔드를 찾아 raw `ClientSession.call_tool`의 `CallToolResult`를 그대로 반환(langchain 이중변환 회피, image/structuredContent 충실도 보존). 세션이 죽으면 1회 재연결하고, 재시도는 첫 시도와 **같은 자격**으로 나간다 — 신원 전달 백엔드(`IDENTITY_FWD_BACKENDS`, 기본 `hwax-deliberation` 과 부품 포지 다섯)는 신원 헤더를 실은 단발 세션으로 부르므로 상주 세션이 죽어 있어도 재연결을 기다리지 않는다.
+- `call_tool`은 route 맵으로 백엔드를 찾아 raw `ClientSession.call_tool`의 `CallToolResult`를 그대로 반환(langchain 이중변환 회피, image/structuredContent 충실도 보존). 세션이 죽으면 1회 재연결하고, 재시도는 첫 시도와 **같은 자격**으로 나간다 — 신원 전달 백엔드(`IDENTITY_FWD_BACKENDS`, 기본 `hwax-deliberation` 과 부품 포지 여섯)는 신원 헤더를 실은 단발 세션으로 부르므로 상주 세션이 죽어 있어도 재연결을 기다리지 않는다.
 - 백엔드에는 **tools/call 한 번만** 보낸다(`_tools_call_only` — 상주 세션 · 일회성 세션 모두). MCP 파이썬 클라이언트의 `call_tool` 은 호출이 성공한 **뒤에** 출력 스키마를 대조하는데(캐시에 없는 이름이면 `tools/list` 를 다시 묻는다), 그 대조가 실패하면 예외가 올라와 재연결 · 토큰 재발급 재시도가 **이미 돈 도구를 다시** 돌렸다. 그래서 **게이트웨이는 백엔드 답의 출력 스키마(`outputSchema`)를 대조하지 않는다** — 답을 그대로 돌려주고, 대조는 그 답을 받는 끝 클라이언트가 한다(HWAXPortal docs/report-figures RF-26 · docs/leftovers-1121).
 - 백엔드 1개가 기동 시 다운이면 그 도구만 빠지고 나머지는 정상 노출(전체 실패 아님).
 
@@ -100,7 +100,7 @@ HWAX 페더레이션의 **중앙 MCP 게이트웨이**. 채팅 에이전트(HWAX
 - 사람별 위임 앱(리스크 · MX 백서 · DynaForge · ste)은 신원이 없어 서비스 계정으로 불린다. RA · TestScope 는 서비스 세션이 실제 사람의 토큰이라
   서비스 작업이 부르면 그 사람 행세가 된다(CK-4) — 허용 목록에 적어도 읽을 때 빼고(작업 · 도구를 짚는 ⚠ 한 줄, 기동 포함) 호출은
   `service-denied(impersonation)` 이다.
-- 신원 전달 백엔드(`IDENTITY_FWD_BACKENDS`, 기본 `hwax-deliberation` 과 부품 포지 다섯)도 같은 자리에서 빼고 호출은 `service-denied(identity-forward)` 다.
+- 신원 전달 백엔드(`IDENTITY_FWD_BACKENDS`, 기본 `hwax-deliberation` 과 부품 포지 여섯)도 같은 자리에서 빼고 호출은 `service-denied(identity-forward)` 다.
   서비스 요청은 사람 · 작업 머리 없이 `gateway:service` 그룹만 실려 그쪽에는 공유 비밀의 내부 호출로 보이고, 심의 엔진은 GW_TOKEN 으로
   게이트웨이를 다시 불러(서비스 울타리 밖) 지정 도구를 돌리고 RA 공유 세션으로 쓰며, 목록 도구는 모든 사람의 잡을 본다. 서비스 신원을 실어
   보낼 길이 생기기 전까지 닫아 둔다.

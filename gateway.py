@@ -3557,7 +3557,7 @@ APP_META: dict[str, dict] = {
                                          "신뢰 판정·리스크 심사·위험 도출·해석 설계·시뮬레이션 심의·시험 계획·"
                                          "시험 설계·구축 계획·메커니즘 규명. 포털 웹 심의와 같은 엔진이며 "
                                          "심의는 길어서 시작·조회·회수 3단이다."},
-    # 부품 포지 다섯 — 설치된 박스에서만 그 앱의 배포 스크립트가 백엔드를 등록한다(HWAXPortal docs/forge-rollout). 여기 없으면 이름이 'Packageforge' 로
+    # 부품 포지 여섯 — 설치된 박스에서만 그 앱의 배포 스크립트가 백엔드를 등록한다(HWAXPortal docs/forge-rollout). 여기 없으면 이름이 'Packageforge' 로
     # 보이고 설명이 비어 업무 낱말로 찾아지지 않는다.
     "packageforge": {"label": "PackageForge",
                      "description": "반도체 패키지 구조 — AP 등 패키지의 적층 · 볼맵 · 공정 조건을 찾아 견주고, "
@@ -3574,6 +3574,9 @@ APP_META: dict[str, dict] = {
     "batteryforge": {"label": "BatteryForge",
                      "description": "배터리 상세 모델 — 스택 · 와인딩 셀의 층수 · 두께 · 에너지 밀도를 계산해 등록하고, "
                                     "압입 · 측면 압축 · 스웰링 덱을 만들고, 폰 덱의 단순 배터리를 상세 모델로 바꾼다."},
+    "pcbforge": {"label": "PCBForge",
+                 "description": "PCB 상세 모델 — ODB++ 와 적층 두께로 회로 패턴이 반영된 해석 덱과 CAD 를 만들고, "
+                                "동박 불균형과 휨 · 열전도 · 강성의 셀별 물성을 읽고, 보드 개정을 견준다."},
     "_gateway": {"label": "게이트웨이 공통",
                  "description": "앱·도구 카탈로그와 대화 저장 등 게이트웨이 자체 기능."},
 }
@@ -15448,8 +15451,8 @@ async def _call_as_user(b: "_Backend", original: str, arguments: dict, token: st
 # 물고 있어 호출마다 다른 신원이 닿지 않는다 — 그래서 MCP 심의는 늘 서비스 계정 시야로 돌았고,
 # 사용자별 스코프 앱(DynaForge 등)이 "내 것이 하나도 없다" 로 답했다(실측 2026-09-12).
 # 대상 백엔드는 호출당 단발 세션을 연다(핸드셰이크 비용 — 심의는 호출 빈도가 낮아 감당된다).
-# 부품 포지 다섯은 고친 사람을 이메일로 적고 공유 범위를 사람으로 가른다 — 신원이 없으면 MCP 로는 읽기만 된다(HWAXPortal docs/forge-rollout/rest-credential).
-_IDENTITY_FWD_DEFAULT = "hwax-deliberation,packageforge,interconnectforge,thermalforge,magneticsforge,batteryforge"
+# 부품 포지 여섯은 고친 사람을 이메일로 적고 공유 범위를 사람으로 가른다 — 신원이 없으면 MCP 로는 읽기만 된다(HWAXPortal docs/forge-rollout/rest-credential).
+_IDENTITY_FWD_DEFAULT = "hwax-deliberation,packageforge,interconnectforge,thermalforge,magneticsforge,batteryforge,pcbforge"
 IDENTITY_FWD = {k.strip() for k in os.environ.get(
     "IDENTITY_FWD_BACKENDS", _IDENTITY_FWD_DEFAULT).split(",") if k.strip()}
 

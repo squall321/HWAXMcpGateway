@@ -3557,14 +3557,17 @@ APP_META: dict[str, dict] = {
                                          "신뢰 판정·리스크 심사·위험 도출·해석 설계·시뮬레이션 심의·시험 계획·"
                                          "시험 설계·구축 계획·메커니즘 규명. 포털 웹 심의와 같은 엔진이며 "
                                          "심의는 길어서 시작·조회·회수 3단이다."},
-    # 포지 넷 — 설치된 박스에서만 그 앱의 배포 스크립트가 백엔드를 등록한다(HWAXPortal docs/forge-rollout). 여기 없으면 이름이 'Packageforge' 로
-    # 보이고 설명이 비어 업무 낱말로 찾아지지 않는다. ThermalForge 는 MCP 가 없다.
+    # 부품 포지 다섯 — 설치된 박스에서만 그 앱의 배포 스크립트가 백엔드를 등록한다(HWAXPortal docs/forge-rollout). 여기 없으면 이름이 'Packageforge' 로
+    # 보이고 설명이 비어 업무 낱말로 찾아지지 않는다.
     "packageforge": {"label": "PackageForge",
                      "description": "반도체 패키지 구조 — AP 등 패키지의 적층 · 볼맵 · 공정 조건을 찾아 견주고, "
                                     "CAD 생성에 빠진 정보를 점검하고, 초안을 만들어 사람이 승인하면 저장한다."},
     "interconnectforge": {"label": "InterconnectForge",
                           "description": "FPCB · 커넥터 상세 모델 — 적층 · 구역 · 과제별 굽힘 모양을 찾아 읽고, "
                                          "굽힌 초기응력 모델을 만들어 폰 덱의 단순 FPCB 파트와 바꾼다."},
+    "thermalforge": {"label": "ThermalForge",
+                     "description": "방열 부품 — VC(베이퍼 챔버) · 그라파이트 · 액상과 고상 TIM · PCM 의 구조와 물성을 "
+                                    "출처와 함께 찾아 읽고, 온도와 열저항을 풀고, 간소화한 열전달 모델과의 차이를 견준다."},
     "magneticsforge": {"label": "MagneticsForge",
                        "description": "자기장 응용 부품 — MST · NFC · WPC 무선충전 코일, 페라이트와 자성 시트, 자석의 "
                                       "적층과 코일 치수를 읽고 직류저항 · 인덕턴스와 간소화 모델의 강도를 계산한다."},
@@ -15441,8 +15444,10 @@ async def _call_as_user(b: "_Backend", original: str, arguments: dict, token: st
 # 물고 있어 호출마다 다른 신원이 닿지 않는다 — 그래서 MCP 심의는 늘 서비스 계정 시야로 돌았고,
 # 사용자별 스코프 앱(DynaForge 등)이 "내 것이 하나도 없다" 로 답했다(실측 2026-09-12).
 # 대상 백엔드는 호출당 단발 세션을 연다(핸드셰이크 비용 — 심의는 호출 빈도가 낮아 감당된다).
+# 부품 포지 다섯은 고친 사람을 이메일로 적고 공유 범위를 사람으로 가른다 — 신원이 없으면 MCP 로는 읽기만 된다(HWAXPortal docs/forge-rollout/rest-credential).
+_IDENTITY_FWD_DEFAULT = "hwax-deliberation,packageforge,interconnectforge,thermalforge,magneticsforge,batteryforge"
 IDENTITY_FWD = {k.strip() for k in os.environ.get(
-    "IDENTITY_FWD_BACKENDS", "hwax-deliberation").split(",") if k.strip()}
+    "IDENTITY_FWD_BACKENDS", _IDENTITY_FWD_DEFAULT).split(",") if k.strip()}
 
 
 async def _call_with_identity(b: "_Backend", original: str, arguments: dict, timeout_s: float,

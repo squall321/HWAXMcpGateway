@@ -87,6 +87,7 @@
     "stepforge-prod": "cad",
     "packageforge": "cad",
     "interconnectforge": "cad",
+    "thermalforge": "cad",
     "magneticsforge": "cad",
     "batteryforge": "cad"
   },

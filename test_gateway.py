@@ -3343,7 +3343,7 @@ class _ReconB(_CallB):
 
 
 def _recon_kit(monkeypatch, backend, *, session="up", oneshot_fails=0, user="u@corp.com",
-               groups=("mes-user", "feat:chat"), headers=None, aff="CAEG"):
+               groups=("mes-user", "feat:chat"), headers=None, aff="CAEG", fwd=("hwax-deliberation",)):
     """재연결 분기를 실제로 태운다(전송 계층만 막는다). 단발 세션(신원 호출)의 연결은 `oneshot_fails` 번까지 터진다.
     돌려주는 것 — 결과 · 백엔드(상주 세션이 받은 호출·재연결 횟수) · 단발 세션이 연결마다 실은 헤더 · 감사 마지막 줄.
     `headers` 를 주면 신원을 흉내 내지 않고 그 요청 헤더에서 읽는다(인증 미들웨어가 만든 헤더를 그대로 얹을 때)."""
@@ -3371,7 +3371,7 @@ def _recon_kit(monkeypatch, backend, *, session="up", oneshot_fails=0, user="u@c
     monkeypatch.setattr(gw, "_ACCESS_POLICY", {})
     monkeypatch.setattr(gw, "_ACCESS_POLICY_READY", True)
     monkeypatch.setattr(gw, "PER_USER_SSO", {})
-    monkeypatch.setattr(gw, "IDENTITY_FWD", {"hwax-deliberation"})
+    monkeypatch.setattr(gw, "IDENTITY_FWD", set(fwd))
     # 신원 호출은 소속을 포털에 묻는다(결정 6) — 이 시험 묶음의 포털 답
     monkeypatch.setattr(gw, "_portal_access", _noop_async({"keys": [], "affiliation": aff}))
     monkeypatch.setattr(gw, "_task_group_holder", {"tg": object()})
@@ -3399,6 +3399,19 @@ def test_재연결_재시도도_신원을_싣는다(monkeypatch):
     assert len(shots) == 2 and _carries_identity(shots[1]), "재시도의 단발 세션이 신원 헤더를 실어야 한다"
     assert (row["mode"], row["note"], row["caller"], row["ok"]) == ("identity-fwd", "reconnected", "u@corp.com", True)
     assert gw._REAGG.get("pending") is True, "재연결했으면 카탈로그 재집계를 예약한다(종전대로)"
+
+
+def test_부품_포지_다섯에는_부른_사람을_싣는다(monkeypatch):
+    """포지는 고친 사람을 이메일로 적고 공유 범위를 사람으로 가른다 — 신원이 안 가면 MCP 로는 읽기만 된다(HWAXPortal docs/forge-rollout/rest-credential).
+    기본값에서 빠지면 조용히 읽기 전용이 되므로 못박는다. 이름표가 없는 앱이 끼면 오타다."""
+    forges = {"packageforge", "interconnectforge", "thermalforge", "magneticsforge", "batteryforge"}
+    default = set(gw._IDENTITY_FWD_DEFAULT.split(","))
+    assert default == forges | {"hwax-deliberation"} and default <= set(gw.APP_META)
+    for key in sorted(forges):
+        res, b, shots, row = _recon_kit(monkeypatch, key, fwd=default)
+        assert not res.is_error and b.session.calls == [], f"{key}: 신원 없는 상주 세션으로 나갔다"
+        assert len(shots) == 1 and _carries_identity(shots[0]), key
+        assert (row["mode"], row["caller"]) == ("identity-fwd", "u@corp.com")
 
 
 def test_상주_세션이_죽어_있어도_신원_호출은_재연결_없이_나간다(monkeypatch):

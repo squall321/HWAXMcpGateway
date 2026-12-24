@@ -9180,6 +9180,7 @@ async def _dynaforge_hotspots_to_step_forge(a: dict) -> types.CallToolResult:
 #  · 앞 세션은 짐작하지 않는다 — StepForge 덱 등록의 출처(source.session_id)다. 그 세션이 지금도 앞 판 과제에 묶여 있고 주인이 StepForge 를 쓸 수 있을
 #    때만 넘긴다(받기 전 · 넣기 바로 앞 두 번). 덱 바이트가 그 세션에 없으면 DynaForge 가 deck_not_found 로 거절한다.
 #  · 받은 plan.json 의 sha256 앞 12 가 부른 쪽이 본 plan_key 와 같아야 한다 — 그 사이 계획이 바뀌었으면 넘기지 않는다(plan_changed — 새 줄이 다시 온다).
+#  · 덱이 앞 판 CAD 의 제자리에서 밀려 있으면(StepForge summary.off_place) 저절로는 넘기지 않는다(deck_off_place — RL-D49). 사람이 보고 누르면 accept_off_place 로 넘긴다.
 #  · 옵션은 `rebind=geometric`(바뀐 파트의 접촉 · 구속 · 하중을 자리로 다시 잇기 — 자동 사슬만 켠다, 계약 §6) 하나만 준다. 나머지는 DynaForge 기본값이고
 #    새 파트의 접촉 물려받기(inherit)는 켜지 않는다(RL-D34). 같은 (앞 세션, 계획, 옵션)이면 DynaForge 가 앞 파생을 돌려준다.
 CARRY_TO_DF_TOOL = types.Tool(
@@ -9192,6 +9193,7 @@ CARRY_TO_DF_TOOL = types.Tool(
             "deck_id": {"type": "string", "description": "앞 판의 덱 등록 id(auto_changes 줄 carryover[].deck_id)"},
             "plan_key": {"type": "string", "description": "이월 계획 지문 앞 12(carryover[].plan_key)"},
             "dev_rev": {"type": "string", "description": "새 개정의 개발 단계 — 비우면 앞 세션 것"},
+            "accept_off_place": {"type": "boolean", "description": "제자리에서 밀린 덱 파트를 사람이 보고 그대로 넘기라고 했을 때만 true — 아니면 deck_off_place 로 멈춘다"},
         },
         "required": ["project_id", "deck_id", "plan_key"],
     },
@@ -9255,9 +9257,12 @@ def _co_new_parts(plan: dict) -> dict:
             "left_out_parts": [{"name": _clip(r.get("name") or r.get("path"), 80), "why": _clip(r.get("why") or "까닭을 받지 못했다", 160), **({"by": b} if b else {})} for r, b in out[:10]]}
 
 
-async def _co_bundle(dl: str, prev: str, deck_id: str, project_id: str, want_key: str, tmps: list) -> tuple[dict, list[dict]]:
-    """앞 판 과제 prev 의 이월 묶음(새 과제 project_id 것)을 받아 지문을 맞춘다 → (계획, 받은 줄 — 첫 줄이 plan.json). 개정 따라가기(서비스)와
-    설계안 사슬(사람)이 함께 쓴다. 부른 쪽이 본 plan_key 의 계획이 아니면 _CoPlanChanged."""
+async def _co_bundle(dl: str, prev: str, deck_id: str, project_id: str, want_key: str, tmps: list) -> tuple[dict, list[dict], int]:
+    """앞 판 과제 prev 의 이월 묶음(새 과제 project_id 것)을 받아 지문을 맞춘다 → (계획, 받은 줄 — 첫 줄이 plan.json, 제자리에서 밀린 덱 파트 수). 개정 따라가기(서비스)와
+    설계안 사슬(사람)이 함께 쓴다. 부른 쪽이 본 plan_key 의 계획이 아니면 _CoPlanChanged.
+
+    밀린 수(StepForge D-736 · 보고서 summary.off_place)는 덱의 파트가 앞 판 CAD 의 제자리에서 통째로 밀려 있는 것이다 — 앞 개정을 안 따라온 덱을 그 판에 등록했을 때 생긴다.
+    계획의 처리에는 그 몫이 들지 않고 수도 계획에는 없어(까닭 글에만 있다) 여기서 세지 않으면 어긋난 채 확정 세션이 선다."""
     rep = await _sf_json("carryover_report", {"project_id": prev, "deck_id": deck_id, "other_project_id": project_id, "limit": 1})
     key = str((rep.get("build") or {}).get("plan") or "") if isinstance(rep.get("build"), dict) else ""
     if not re.fullmatch(r"[A-Za-z0-9]{6,64}", key):
@@ -9267,7 +9272,8 @@ async def _co_bundle(dl: str, prev: str, deck_id: str, project_id: str, want_key
     new = cad.get("new") if isinstance(cad.get("new"), dict) else {}
     if staged[0]["sha256"][:12] != want_key or str(new.get("project_id") or "") != project_id:
         raise _CoPlanChanged("받은 계획이 부른 때의 것이 아니다")
-    return plan, staged
+    off = (rep.get("summary") or {}).get("off_place") if isinstance(rep.get("summary"), dict) else None
+    return plan, staged, off if type(off) is int and off > 0 else 0
 
 
 async def _co_derive(cli, sess_url: str, headers: dict, staged: list[dict], project_id: str, **extra) -> dict:
@@ -9358,7 +9364,10 @@ async def _carryover_to_dynaforge(a: dict) -> types.CallToolResult:
                 if no:
                     return done(False, code=no[0], error=no[1], prior_session_id=prior, **({"status": no[2]} if no[2] else {}))
                 # ③ 묶음 받기 — 전부 받아 지문을 맞춘 뒤에야 넘긴다
-                plan, staged = await _co_bundle(dl, prev, deck_id, project_id, want_key, tmps)
+                plan, staged, off = await _co_bundle(dl, prev, deck_id, project_id, want_key, tmps)
+                if off and a.get("accept_off_place") is not True:
+                    return done(False, code="deck_off_place", error=f"덱의 파트 {off}개가 앞 판 CAD 의 제자리에서 밀려 있다 — 앞 개정을 안 따라온 덱일 수 있다",
+                                off_place=off, prior_session_id=prior, detail=f"StepForge carryover_report(project_id={prev}, other_project_id={project_id}, deck_id={deck_id}, view=summary) 의 refusals.off_place")
                 total = sum(s["bytes"] for s in staged)
                 no = await _deck_service_gate(cli, sess_url, dh, prev, derive=True)      # 받는 동안 바뀌었을 수 있다
                 if no:
@@ -9384,7 +9393,7 @@ async def _carryover_to_dynaforge(a: dict) -> types.CallToolResult:
                 pass
     _cache_flush_backend(DF_XFER_BACKEND)
     return done(True, session_id=str(got["session_id"]), prior_session_id=prior, created=bool(got.get("created")), state=got.get("state"),
-                job_state=got.get("job_state"), **_co_new_parts(plan), files_count=len(staged), bytes=total)
+                job_state=got.get("job_state"), **_co_new_parts(plan), **({"off_place": off} if off else {}), files_count=len(staged), bytes=total)
 
 
 # ── DynaForge 덱 · StepForge 산출물 → 계산 클러스터 입력 영역(HWAXPortal docs/cad-revision-loop · 결정 RL-D46) ─────────────────────────────
@@ -9853,7 +9862,7 @@ class _ChainIO:
         tmps: list = []
         try:
             with anyio.fail_after(DF_XFER_TIMEOUT_S):
-                plan, staged = await _co_bundle(dl, project_id, deck_id, variant_project, plan_key, tmps)
+                plan, staged, off = await _co_bundle(dl, project_id, deck_id, variant_project, plan_key, tmps)
                 await self.session(prior)                       # 자격이 살아 있나 — 묶음을 실은 요청이 401 로 끝나면 바이트를 다시 보내야 한다
                 async with httpx.AsyncClient(timeout=httpx.Timeout(DF_XFER_TIMEOUT_S, connect=10.0), follow_redirects=False) as cli:
                     got = await _co_derive(cli, f"{self.base}/{quote(prior, safe='')}", await self._headers(), staged, variant_project, name=name)
@@ -9874,7 +9883,7 @@ class _ChainIO:
                 except Exception:  # noqa: BLE001 — 임시 파일 닫기 실패가 답을 바꾸지 않는다
                     pass
         _cache_flush_backend(DF_XFER_BACKEND)
-        return {"session_id": str(got["session_id"]), "created": bool(got.get("created")), "state": got.get("state"), **_co_new_parts(plan)}
+        return {"session_id": str(got["session_id"]), "created": bool(got.get("created")), "state": got.get("state"), **_co_new_parts(plan), "off_place": off}
 
 
 def _chain_int(a: dict, key: str, default: int, lo: int, hi: int) -> int:

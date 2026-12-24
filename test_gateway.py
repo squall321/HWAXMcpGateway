@@ -21787,7 +21787,7 @@ def test_RL_D37_허용_목록에_적은_작업에만_열리고_다른_자체_도
 _C2D_ADDED = {"path": "x", "name": "새 리브", "action": "add", "pid": 9, "fragment": {"ok": True, "file": "fragment_3.k"}}
 
 
-def _c2d_kit(monkeypatch, *, service=_D2S_JOB, plan=None, state=None, source=None, vis="private", linked="P1", can={"known": True, "allowed": True},
+def _c2d_kit(monkeypatch, *, off_place=None, service=_D2S_JOB, plan=None, state=None, source=None, vis="private", linked="P1", can={"known": True, "allowed": True},
              derive=None, owner=None, build="abc123def456", decks=None):
     field, frag = bytes(range(256)) * 5, b"*KEYWORD\n*NODE\n1,0.,0.,0.\n*END\n"
     files = {"field_2.bin": field, "fragment_3.k": frag}
@@ -21820,7 +21820,7 @@ def _c2d_kit(monkeypatch, *, service=_D2S_JOB, plan=None, state=None, source=Non
         elif name == "list_decks":
             out = decks(args) if decks else {"decks": [{"deck_id": "d1", "source": source if source is not None else {"kind": "dynaforge_session", "session_id": "S1"}}]}
         elif name == "carryover_report":
-            out = {"build": {"plan": build} if build else None}
+            out = {"build": {"plan": build} if build else None, "summary": {"deck_parts": 3, **({} if off_place is None else {"off_place": off_place})}}
         else:
             fname, data = arts[(args["kind"], args["ref"])]
             off = int(args.get("offset") or 0)
@@ -21877,6 +21877,36 @@ def test_RL_D43_덱에_넣지_않은_새_파트를_넣은_것과_가른다(monke
         run, _rec, _want = _c2d_kit(monkeypatch, plan=body)
         got = run()[0]
         assert (got["new_parts"], got["left_out"], got["left_out_parts"]) == (0, 0, []), body
+
+
+def test_RL_D49_제자리에서_밀린_덱은_저절로_넘기지_않고_사람이_보면_넘긴다(monkeypatch):
+    """StepForge D-736 은 앞 개정을 안 따라온 덱을 말만 하고 처리는 그대로 낸다 — 세지 않으면 어긋난 모델이 확정으로 선다."""
+    run, rec, _w = _c2d_kit(monkeypatch, off_place=2)
+    out, err = run()
+    assert err is True and (out["code"], out["off_place"], out["prior_session_id"]) == ("deck_off_place", 2, "S1") and "retry" not in out and rec["derived"] == [], out
+    assert "deck_id=d1" in out["detail"] and "project_id=P1, other_project_id=P2" in out["detail"]
+    assert run(accept_off_place="true")[0]["code"] == "deck_off_place" and rec["derived"] == [], "참이 아니면 사람이 본 것으로 치지 않는다"
+    out, err = run(accept_off_place=True)
+    assert err is False and (out["session_id"], out["off_place"]) == ("S9", 2) and len(rec["derived"]) == 1, out
+    for word in (None, 0, -1, True, "3", 1.0):                  # 옛 판(칸 없음)과 꼴 밖은 전과 같다
+        run, rec, _w = _c2d_kit(monkeypatch, off_place=word)
+        out, err = run()
+        assert err is False and "off_place" not in out and len(rec["derived"]) == 1, word
+
+
+def test_RL_D49_기준_덱이_밀려_있으면_설계안_사슬의_답이_한_번_말한다(monkeypatch):
+    app = _chain_kit(monkeypatch)
+    out = _decks(**_CHAIN_ARGS)
+    assert not any("제자리에서" in x for x in out.get("note") or [])
+    app = _chain_kit(monkeypatch, user="c@x.com")
+    orig = app.sf_carryover_report
+
+    async def report(a):
+        return {**await orig(a), "summary": {"off_place": 1}}
+    app.sf_carryover_report = report
+    out = _decks(**_CHAIN_ARGS)
+    said = [x for x in out["note"] if "제자리에서" in x]
+    assert out["counts"] == {"ready": 2} and len(said) == 1 and "파트 1개" in said[0] and "project_id=p1" in said[0], out
 
 
 def test_RL_D44_빼기로_정한_새_파트는_사람과_앞_덱의_것만_끝난_줄로_센다():

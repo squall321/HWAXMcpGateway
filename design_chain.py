@@ -470,7 +470,7 @@ async def _derive(io, doc: dict, save) -> None:
                 _fail(v, "system", e.why, e.code)
         else:
             _moved(v, "applying", session_id=got["session_id"], new_parts=got.get("new_parts") or 0, left_out=got.get("left_out") or 0,
-                   left_out_parts=got.get("left_out_parts") or [])
+                   left_out_parts=got.get("left_out_parts") or [], off_place=got.get("off_place") or 0)
         save(doc)
 
 
@@ -659,6 +659,10 @@ def view_decks(doc: dict, *, view: str = "rows", cursor=None) -> dict:
     left = list(dict.fromkeys(f"{x['name']}({x['why']})" for v in doc["variants"].values() for x in v.get("left_out_parts") or []))
     if left:                                                 # 확정(final)으로 설 수도 있다(DynaForge 판에 따라 다름) — 말하지 않으면 빠진 채 해석한다
         note.append(f"left_out 은 덱에 넣지 않은 새 파트다 — 그 파트 없이 해석된다: {' / '.join(left[:3])}" + (f" 외 {len(left) - 3}" if len(left) > 3 else ""))
+    off = max((v.get("off_place") or 0 for v in doc["variants"].values()), default=0)
+    if off:                                                  # 바탕 덱의 일이라 설계안마다 같다 — 한 번만 말한다
+        note.append(f"기준 덱의 파트 {off}개가 기준 CAD 의 제자리에서 밀려 있다 — 앞 개정을 안 따라온 덱일 수 있고, 그렇다면 모든 후보 덱이 똑같이 어긋난다. 해석 앞에 "
+                    f"StepForge carryover_report(project_id={doc['project_id']}, deck_id={doc['deck']['deck_id']}, view=summary) 의 refusals.off_place 를 본다")
     if n.get("draft"):
         note.append("draft 는 이월 계획에 사람이 볼 줄이 남은 덱이다 — 해석은 include_draft 를 줄 때만 낸다")
     return {**out, **({"note": note} if note else {})}

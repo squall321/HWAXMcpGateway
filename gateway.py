@@ -3557,6 +3557,20 @@ APP_META: dict[str, dict] = {
                                          "신뢰 판정·리스크 심사·위험 도출·해석 설계·시뮬레이션 심의·시험 계획·"
                                          "시험 설계·구축 계획·메커니즘 규명. 포털 웹 심의와 같은 엔진이며 "
                                          "심의는 길어서 시작·조회·회수 3단이다."},
+    # 포지 넷 — 설치된 박스에서만 그 앱의 배포 스크립트가 백엔드를 등록한다(HWAXPortal docs/forge-rollout). 여기 없으면 이름이 'Packageforge' 로
+    # 보이고 설명이 비어 업무 낱말로 찾아지지 않는다. ThermalForge 는 MCP 가 없다.
+    "packageforge": {"label": "PackageForge",
+                     "description": "반도체 패키지 구조 — AP 등 패키지의 적층 · 볼맵 · 공정 조건을 찾아 견주고, "
+                                    "CAD 생성에 빠진 정보를 점검하고, 초안을 만들어 사람이 승인하면 저장한다."},
+    "interconnectforge": {"label": "InterconnectForge",
+                          "description": "FPCB · 커넥터 상세 모델 — 적층 · 구역 · 과제별 굽힘 모양을 찾아 읽고, "
+                                         "굽힌 초기응력 모델을 만들어 폰 덱의 단순 FPCB 파트와 바꾼다."},
+    "magneticsforge": {"label": "MagneticsForge",
+                       "description": "자기장 응용 부품 — MST · NFC · WPC 무선충전 코일, 페라이트와 자성 시트, 자석의 "
+                                      "적층과 코일 치수를 읽고 직류저항 · 인덕턴스와 간소화 모델의 강도를 계산한다."},
+    "batteryforge": {"label": "BatteryForge",
+                     "description": "배터리 상세 모델 — 스택 · 와인딩 셀의 층수 · 두께 · 에너지 밀도를 계산해 등록하고, "
+                                    "압입 · 측면 압축 · 스웰링 덱을 만들고, 폰 덱의 단순 배터리를 상세 모델로 바꾼다."},
     "_gateway": {"label": "게이트웨이 공통",
                  "description": "앱·도구 카탈로그와 대화 저장 등 게이트웨이 자체 기능."},
 }

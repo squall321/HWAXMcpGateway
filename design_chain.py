@@ -655,7 +655,7 @@ def view_decks(doc: dict, *, view: str = "rows", cursor=None) -> dict:
     if any(v.get("refused") for v in doc["variants"].values()):
         note.append("refused 는 새 덱에 옮기지 못한 접촉 · 구속 등이다 — 해석 앞에 DynaForge session_lineage(view=refusals)로 본다")
     if any(v.get("new_parts") for v in doc["variants"].values()):
-        note.append("new_parts 가 있는 덱은 새 파트의 접촉을 사람이 본다")
+        note.append("new_parts 가 있는 덱은 새 파트의 접촉과 초기 속도를 사람이 본다(초기 속도가 없으면 낙하에서 그 파트만 멈춰 있다)")
     left = list(dict.fromkeys(f"{x['name']}({x['why']})" for v in doc["variants"].values() for x in v.get("left_out_parts") or []))
     if left:                                                 # 확정(final)으로 설 수도 있다(DynaForge 판에 따라 다름) — 말하지 않으면 빠진 채 해석한다
         note.append(f"left_out 은 덱에 넣지 않은 새 파트다 — 그 파트 없이 해석된다: {' / '.join(left[:3])}" + (f" 외 {len(left) - 3}" if len(left) > 3 else ""))

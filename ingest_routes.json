@@ -37,6 +37,38 @@
    "max_bytes": 536870912,
    "source": "DynaForge system_capabilities.intake(코드 c37bd03 · 캠페인 묶음 batch · campaign 칸 6c179266 — modules/system/routes.py) · reports/intake 라우트",
    "declared_by": "DynaForge(kooremapper-4a) · 2026-11-17 결정 D4 공식 답 · 11-20 DF-01 캠페인 묶음 적재"
+  },
+  "batteryforge-file": {
+   "site": "batteryforge",
+   "app": "batteryforge",
+   "label": "배터리 STEP · 사양서 · 폰 해석 덱(K 또는 zip) 하나 — 요청 하나에 파일 하나",
+   "method": "POST",
+   "path": "/batteryforge/api/files",
+   "portal_gate": false,
+   "token": "portal_pat",
+   "token_note": "게이트웨이에 쓰는 포털 토큰을 그대로 Authorization: Bearer 로. 읽기 전용 토큰은 403",
+   "content_type": "application/octet-stream",
+   "fields": "쿼리 name(파일 이름) · 본문은 파일 그대로(폼 아님). 답의 sha 를 다음 도구에 넣는다",
+   "max_file_bytes": 4294967296,
+   "max_bytes": 4294967296,
+   "source": "BatteryForge batteryforge_upload_instructions",
+   "declared_by": "BatteryForge 세션 · 2026-12-25"
+  },
+  "magneticsforge-file": {
+   "site": "magneticsforge",
+   "app": "magneticsforge",
+   "label": "자기장 부품 도면(STEP · DXF)과 첨부 파일 하나 — 요청 하나에 파일 하나",
+   "method": "POST",
+   "path": "/magneticsforge/api/files",
+   "portal_gate": false,
+   "token": "portal_pat",
+   "token_note": "게이트웨이에 쓰는 포털 토큰을 그대로 Authorization: Bearer 로. 읽기 전용 토큰은 403",
+   "content_type": "application/octet-stream",
+   "fields": "쿼리 name(파일 이름) · 본문은 파일 그대로(폼 아님). 답의 fileId 를 magneticsforge_preview 에 넣고 magneticsforge_commit 으로 저장한다",
+   "max_file_bytes": 83886080,
+   "max_bytes": 83886080,
+   "source": "MagneticsForge magneticsforge_upload_instructions",
+   "declared_by": "MagneticsForge 세션 · 2026-12-25"
   }
  }
 }

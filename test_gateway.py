@@ -15474,6 +15474,7 @@ def _ingest_kit(monkeypatch, routes=None, rest=None):
     monkeypatch.setattr(gw, "POLICY", {})
     monkeypatch.setattr(gw, "_ACCESS_POLICY", {})
     monkeypatch.setattr(gw, "_ACCESS_POLICY_READY", True)
+    monkeypatch.setattr(gw, "BACKENDS", {"heax-a": {}})        # 앱 키가 붙은 길은 그 앱이 이 박스에 있어야 보인다
     monkeypatch.setattr(gw, "_request_groups", lambda: [])
     if routes is not None:
         gw.INGEST_ROUTES_LOCAL_PATH.write_text(json.dumps({"routes": routes}), encoding="utf-8")
@@ -15497,7 +15498,7 @@ def test_GW01_추적_선언은_주소가_없고_앱의_공식_답이_오기_전�
     assert "://" not in raw and not re.search(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", raw), "추적 파일에 주소가 있다"
     data = json.loads(raw)
     # 앱이 공식으로 밝힌 것만 — 짐작으로 채우지 않는다(결정 C3 · D4). 11-17 DynaForge 가 system_capabilities.intake 로 공식 답을 냈다(코드 c37bd03).
-    assert set(data["routes"]) <= {"dynaforge-report-intake"}, sorted(data["routes"])
+    assert set(data["routes"]) <= {"dynaforge-report-intake", "batteryforge-file", "magneticsforge-file"}, sorted(data["routes"])
     for rid, rt in data["routes"].items():
         assert rt.get("source") and rt.get("declared_by"), (rid, "출처 · 밝힌 이가 없는 경로는 싣지 않는다")
         assert gw._ingest_route_parse(rid, rt)[1] == "ok", rid
@@ -15564,6 +15565,27 @@ def test_GW01_권한이_없으면_경로도_안_보이고_틀린_선언은_까�
     monkeypatch.setattr(gw, "_request_groups", lambda: [gw.ADMIN_GROUP])
     out = _rcat({"part": "ingest"})
     assert "덧씌우기를 버렸다" in out["overlay_error"] and out["ingest"] == []
+
+
+def test_FR12_이_박스에_없는_앱의_올리기_길은_보이지_않고_설치되면_그_앱_권한으로_보인다(monkeypatch):
+    """부품 포지는 박스마다 있거나 없다. 권한 표에 없는 키는 '전체 공개' 라, 막지 않으면 설치하지 않은 앱의 길을 모두에게 권한다."""
+    _ingest_kit(monkeypatch, {"f-file": _rt("partforge", "/partforge/api/files", app="partforge", token="portal_pat")})
+    ids = lambda: [r["id"] for r in _rcat({"part": "ingest"})["ingest"]]
+    assert ids() == []
+    monkeypatch.setattr(gw, "_ACCESS_POLICY", {"partforge": ["plat:partforge"]})
+    assert ids() == [], "설치됐어도 권한이 없으면 안 보인다"
+    monkeypatch.setattr(gw, "_request_groups", lambda: ["plat:partforge"])
+    assert ids() == ["f-file"]
+
+
+def test_FR9_부품_포지의_올리기_길은_포털_토큰으로_앱_경로에_직접_올린다():
+    """계약(HWAXPortal docs/forge-rollout/rest-credential) — 자격은 포털 토큰 하나, 길은 /<앱>/api/ 아래, 앱 키로 권한을 본다."""
+    rows = {k: r for k, r in json.loads(gw.INGEST_ROUTES_PATH.read_text(encoding="utf-8"))["routes"].items() if r["site"].endswith("forge")
+            and r["site"] in gw._IDENTITY_FWD_DEFAULT}
+    assert rows, "부품 포지의 선언이 하나도 없다"
+    for rid, r in rows.items():
+        assert r["app"] == r["site"] and r["path"].startswith(f"/{r['site']}/api/"), rid
+        assert (r["token"], r["portal_gate"]) == ("portal_pat", False), rid
 
 
 def test_GW01_점검은_check_path_가_있는_선언만_자격_없는_HEAD_한_번이고_시각_코드_뜻을_남긴다(monkeypatch):

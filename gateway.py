@@ -6903,8 +6903,12 @@ async def _ingest_probe(r: dict) -> dict | None:
 
 
 def _ingest_visible(r: dict, groups: list[str]) -> bool:
-    """이 사람이 볼 수 있는 경로인가 — REST 다리와 같은 규칙(사이트), 앱 키가 있으면 그 앱도."""
-    return _backend_allowed(r["site"], groups) and (not r.get("app") or _backend_allowed(r["app"], groups))
+    """이 사람이 볼 수 있는 경로인가 — REST 다리와 같은 규칙(사이트), 앱 키가 있으면 그 앱도. 권한 표에도 백엔드 목록에도 없는 앱은 이 박스에 설치되지 않은
+    것이라 보이지 않는다 — 부품 포지는 박스마다 있거나 없고, 표에 없는 키는 `_deny_reason` 에서 '전체 공개' 다(HWAXPortal docs/forge-rollout FR-12)."""
+    app = r.get("app")
+    if app and app not in _ACCESS_POLICY and app not in BACKENDS and app not in backends:
+        return False
+    return _backend_allowed(r["site"], groups) and (not app or _backend_allowed(app, groups))
 
 
 async def _ingest_catalog(groups: list[str], site: str = "", probe: bool = False) -> dict:

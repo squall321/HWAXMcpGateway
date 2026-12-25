@@ -102,6 +102,22 @@
    "max_bytes": 83886080,
    "source": "MagneticsForge magneticsforge_upload_instructions(코드 96be58a)",
    "declared_by": "MagneticsForge 세션 · 2026-12-25"
+  },
+  "thermalforge-file": {
+   "site": "thermalforge",
+   "app": "thermalforge",
+   "label": "방열 부품 파일 하나 — STEP(.step · .stp) · 눌림 사진(.png · .jpg · .webp) · 사양서나 성적서. 요청 하나에 파일 하나",
+   "method": "POST",
+   "path": "/thermalforge/api/files",
+   "portal_gate": false,
+   "token": "portal_pat",
+   "token_note": "게이트웨이에 쓰는 포털 토큰을 그대로 Authorization: Bearer 로. 읽기 전용 토큰은 403",
+   "content_type": "multipart/form-data",
+   "fields": "file(파일 하나). 답의 id 를 thermalforge_preview 의 step(STEP)이나 files(그 밖)에 넣고 thermalforge_commit 으로 저장한다",
+   "max_file_bytes": 4294967296,
+   "max_bytes": 4294967296,
+   "source": "ThermalForge thermalforge_upload_instructions(코드 f9d87f7)",
+   "declared_by": "ThermalForge 세션 · 2026-12-25"
   }
  }
 }

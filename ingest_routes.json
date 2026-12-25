@@ -145,7 +145,7 @@
    "token": "portal_pat",
    "token_note": "게이트웨이에 쓰는 포털 토큰을 그대로 Authorization: Bearer 로. 읽기 전용 토큰은 403",
    "content_type": "multipart/form-data",
-   "fields": "odb(ODB++ 묶음 파일) · stackup?(적층 표 CSV 나 JSON) · materials?(적층에 쓴 재료의 물성 JSON) · vias?(비아 JSON) · edge_plating?(측면 도금 JSON) · settings?(해석 모델 조건 JSON) · cell?(셀 크기 mm) · through_thickness?(layer · tshell · 겹 수) · step?(true 면 CAD 까지) · wait?(기다릴 초, 기본 60 · 최대 540. 넘으면 202 와 작업 번호). odb 말고는 글로도 파일로도 받는다",
+   "fields": "odb(ODB++ 묶음 파일) · stackup?(적층 표 CSV 나 JSON) · materials?(적층에 쓴 재료의 물성 JSON) · vias?(비아 JSON) · edge_plating?(측면 도금 JSON) · settings?(해석 모델 조건 JSON) · cell?(셀 크기 mm) · through_thickness?(모델링 방식 — layer 층마다 솔리드 · tshell 두꺼운 셸 · shell 적층 셸 · 겹 수) · step?(true 면 CAD 까지) · wait?(기다릴 초, 기본 60 · 최대 540. 넘으면 202 와 작업 번호). odb 말고는 글로도 파일로도 받는다",
    "max_file_bytes": 4294967296,
    "max_bytes": 4294967296,
    "source": "PCBForge docs/api.md 한 번에 바꾸기",

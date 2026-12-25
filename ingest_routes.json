@@ -150,6 +150,54 @@
    "max_bytes": 4294967296,
    "source": "PCBForge docs/api.md 한 번에 바꾸기",
    "declared_by": "PCBForge 세션 · 2026-12-25"
+  },
+  "packageforge-step": {
+   "site": "packageforge",
+   "app": "packageforge",
+   "label": "패키지 STEP(.step · .stp) 하나 — 층 구조 초안을 돌려준다. 저장하지 않는다",
+   "method": "POST",
+   "path": "/packageforge/api/step/import",
+   "portal_gate": false,
+   "token": "portal_pat",
+   "token_note": "게이트웨이에 쓰는 포털 토큰을 그대로 Authorization: Bearer 로. 읽기 전용 토큰은 403",
+   "content_type": "multipart/form-data",
+   "fields": "file(파일 하나). 답은 층과 볼의 초안이다. 단위와 적층을 사람이 확인한 뒤 packageforge_preview 에 값으로 넣고 packageforge_commit 으로 저장한다",
+   "max_file_bytes": 41943040,
+   "max_bytes": 41943040,
+   "source": "PackageForge packageforge_upload_instructions(코드 e818113)",
+   "declared_by": "PackageForge checklist.md 「포털 토큰과 MCP 호출자 구분」 · 2026-12-25"
+  },
+  "packageforge-documents": {
+   "site": "packageforge",
+   "app": "packageforge",
+   "label": "패키지 문서(.txt · .pdf · .docx · .pptx · .xlsx) 여럿 — 수치 초안을 돌려준다. 저장하지 않는다",
+   "method": "POST",
+   "path": "/packageforge/api/intake/preview",
+   "portal_gate": false,
+   "token": "portal_pat",
+   "token_note": "게이트웨이에 쓰는 포털 토큰을 그대로 Authorization: Bearer 로. 읽기 전용 토큰은 403",
+   "content_type": "multipart/form-data",
+   "fields": "files(같은 칸을 되풀이, 최대 16개 · 하나 8 MB · 합계 32 MB). 확인한 수치만 packageforge_preview 의 changes 에 넣는다",
+   "max_file_bytes": 8388608,
+   "max_bytes": 33554432,
+   "source": "PackageForge packageforge_upload_instructions(코드 e818113)",
+   "declared_by": "PackageForge checklist.md 「포털 토큰과 MCP 호출자 구분」 · 2026-12-25"
+  },
+  "packageforge-evidence": {
+   "site": "packageforge",
+   "app": "packageforge",
+   "label": "시험 · 불량 기록의 증빙(.png · .jpg · .jpeg · .pdf · .txt · .csv · .docx · .xlsx · .pptx) 하나 — 그 기록에 바로 첨부된다",
+   "method": "POST",
+   "path": "/packageforge/api/packages/{package_id}/revisions/{version}/work/{record}/files",
+   "portal_gate": false,
+   "token": "portal_pat",
+   "token_note": "게이트웨이에 쓰는 포털 토큰을 그대로 Authorization: Bearer 로. 읽기 전용 토큰은 403",
+   "content_type": "multipart/form-data",
+   "fields": "file(파일 하나). 경로의 {package_id} · {version} · {record} 는 패키지 · 설계 판 · 시험이나 불량 기록의 번호로 바꾼다. 그 패키지를 고칠 권한이 있어야 한다",
+   "max_file_bytes": 10485760,
+   "max_bytes": 10485760,
+   "source": "PackageForge packageforge_upload_instructions(코드 e818113)",
+   "declared_by": "PackageForge checklist.md 「포털 토큰과 MCP 호출자 구분」 · 2026-12-25"
   }
  }
 }

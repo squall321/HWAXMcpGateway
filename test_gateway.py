@@ -15498,7 +15498,7 @@ def test_GW01_추적_선언은_주소가_없고_앱의_공식_답이_오기_전�
     assert "://" not in raw and not re.search(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", raw), "추적 파일에 주소가 있다"
     data = json.loads(raw)
     # 앱이 공식으로 밝힌 것만 — 짐작으로 채우지 않는다(결정 C3 · D4). 11-17 DynaForge 가 system_capabilities.intake 로 공식 답을 냈다(코드 c37bd03).
-    assert set(data["routes"]) <= {"dynaforge-report-intake", "batteryforge-file", "dropforge-deck", "interconnectforge-file", "magneticsforge-file", "pcbforge-file", "pcbforge-convert", "thermalforge-file"}, sorted(data["routes"])
+    assert set(data["routes"]) <= {"dynaforge-report-intake", "batteryforge-file", "dropforge-deck", "interconnectforge-file", "magneticsforge-file", "packageforge-step", "packageforge-documents", "packageforge-evidence", "pcbforge-file", "pcbforge-convert", "thermalforge-file"}, sorted(data["routes"])
     for rid, rt in data["routes"].items():
         assert rt.get("source") and rt.get("declared_by"), (rid, "출처 · 밝힌 이가 없는 경로는 싣지 않는다")
         assert gw._ingest_route_parse(rid, rt)[1] == "ok", rid

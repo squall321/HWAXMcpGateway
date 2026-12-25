@@ -90,17 +90,17 @@
   "magneticsforge-file": {
    "site": "magneticsforge",
    "app": "magneticsforge",
-   "label": "자기장 부품 도면(STEP · DXF)과 첨부 파일 하나 — 요청 하나에 파일 하나",
+   "label": "자기장 부품 도면 하나 — STEP(.step · .stp) · DXF · ODB++(.tgz · .zip) · Gerber 묶음(.zip) · 첨부 파일. 요청 하나에 파일 하나",
    "method": "POST",
    "path": "/magneticsforge/api/files",
    "portal_gate": false,
    "token": "portal_pat",
    "token_note": "게이트웨이에 쓰는 포털 토큰을 그대로 Authorization: Bearer 로. 읽기 전용 토큰은 403",
    "content_type": "application/octet-stream",
-   "fields": "쿼리 name(파일 이름) · 본문은 파일 그대로(폼 아님). 답의 fileId 를 magneticsforge_preview 에 넣고 magneticsforge_commit 으로 저장한다",
+   "fields": "쿼리 name(확장자까지 적은 파일 이름) · 본문은 파일 그대로(폼 아님). Gerber 는 층 · 드릴 · 작업 파일(.gbrjob)을 ZIP 하나로 묶는다. 답의 fileId 를 magneticsforge_preview 의 fileId(도면)나 attach(첨부)에 넣고 magneticsforge_commit 으로 저장한다",
    "max_file_bytes": 83886080,
    "max_bytes": 83886080,
-   "source": "MagneticsForge magneticsforge_upload_instructions",
+   "source": "MagneticsForge magneticsforge_upload_instructions(코드 96be58a)",
    "declared_by": "MagneticsForge 세션 · 2026-12-25"
   }
  }

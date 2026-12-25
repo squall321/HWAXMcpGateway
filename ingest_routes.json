@@ -54,6 +54,23 @@
    "source": "BatteryForge batteryforge_upload_instructions",
    "declared_by": "BatteryForge 세션 · 2026-12-25"
   },
+  "dropforge-deck": {
+   "site": "dropforge",
+   "app": "dropforge",
+   "label": "LS-DYNA 덱과 그 덱이 *INCLUDE 로 부르는 파일 — 한 요청에 함께 올린다",
+   "method": "POST",
+   "path": "/dropforge/api/decks",
+   "portal_gate": false,
+   "token": "portal_pat",
+   "token_note": "게이트웨이에 쓰는 포털 토큰을 그대로 Authorization: Bearer 로. 읽기 전용 토큰은 403",
+   "content_type": "multipart/form-data",
+   "fields": "files(덱 파일 — 여러 번) · name?(이름) · units?(mm-t-s · mm-kg-ms · mm-g-ms · mm-kg-s · m-kg-s, 비우면 밀도로 판정) · exclude?(뺄 파트 번호, 쉼표). 파일 합계는 1 GB 까지. 답의 id 가 덱 번호다",
+   "max_file_bytes": 536870912,
+   "max_bytes": 1153433600,
+   "check_path": "/api/decks",
+   "source": "DropForge dropforge_upload_instructions(코드 1bab491)",
+   "declared_by": "DropForge 세션 · 2026-12-25"
+  },
   "interconnectforge-file": {
    "site": "interconnectforge",
    "app": "interconnectforge",

@@ -90,7 +90,8 @@
     "thermalforge": "cad",
     "magneticsforge": "cad",
     "batteryforge": "cad",
-    "pcbforge": "ecad"
+    "pcbforge": "ecad",
+    "dropforge": "sim"
   },
   "patterns": [
     ["(^|_)(object_resolve|objects_resolve_many|objects_list|objects_summary|object_get|object_fields|graph_neighbors)$", "knowledge"],

@@ -3401,10 +3401,10 @@ def test_재연결_재시도도_신원을_싣는다(monkeypatch):
     assert gw._REAGG.get("pending") is True, "재연결했으면 카탈로그 재집계를 예약한다(종전대로)"
 
 
-def test_부품_포지_여섯에는_부른_사람을_싣는다(monkeypatch):
+def test_부품_포지_여섯과_DropForge_에는_부른_사람을_싣는다(monkeypatch):
     """포지는 고친 사람을 이메일로 적고 공유 범위를 사람으로 가른다 — 신원이 안 가면 MCP 로는 읽기만 된다(HWAXPortal docs/forge-rollout/rest-credential).
     기본값에서 빠지면 조용히 읽기 전용이 되므로 못박는다. 이름표가 없는 앱이 끼면 오타다."""
-    forges = {"packageforge", "interconnectforge", "thermalforge", "magneticsforge", "batteryforge", "pcbforge"}
+    forges = {"packageforge", "interconnectforge", "thermalforge", "magneticsforge", "batteryforge", "pcbforge", "dropforge"}
     default = set(gw._IDENTITY_FWD_DEFAULT.split(","))
     assert default == forges | {"hwax-deliberation"} and default <= set(gw.APP_META)
     for key in sorted(forges):
@@ -15498,7 +15498,7 @@ def test_GW01_추적_선언은_주소가_없고_앱의_공식_답이_오기_전�
     assert "://" not in raw and not re.search(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", raw), "추적 파일에 주소가 있다"
     data = json.loads(raw)
     # 앱이 공식으로 밝힌 것만 — 짐작으로 채우지 않는다(결정 C3 · D4). 11-17 DynaForge 가 system_capabilities.intake 로 공식 답을 냈다(코드 c37bd03).
-    assert set(data["routes"]) <= {"dynaforge-report-intake", "batteryforge-file", "interconnectforge-file", "magneticsforge-file"}, sorted(data["routes"])
+    assert set(data["routes"]) <= {"dynaforge-report-intake", "batteryforge-file", "dropforge-deck", "interconnectforge-file", "magneticsforge-file"}, sorted(data["routes"])
     for rid, rt in data["routes"].items():
         assert rt.get("source") and rt.get("declared_by"), (rid, "출처 · 밝힌 이가 없는 경로는 싣지 않는다")
         assert gw._ingest_route_parse(rid, rt)[1] == "ok", rid

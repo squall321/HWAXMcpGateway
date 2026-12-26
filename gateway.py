@@ -10437,6 +10437,8 @@ async def _design_decks_evaluate(a: dict) -> types.CallToolResult:
         nxt = "잠시 뒤 같은 인자로 다시 부른다" if halt.get("retry") else _CHAIN_HALT_NEXT
     elif last.get("left"):
         nxt = f"아직 내지 않은 후보 {last['left']} — 같은 인자로 다시 부르면 이어 낸다"
+    elif last.get("wait_person"):
+        nxt = "wait_person 의 후보는 사람이 정해야 낼 수 있다 — 까닭(why)대로 DynaForge 화면에서 정한 뒤 같은 인자로 다시 부른다"
     elif view["running"]:
         nxt = f"{CHAIN_EVAL_TOOL.name}(chain_id='{chain_id}', view='state') — 해석은 몇 시간이다. 자주 묻지 않는다"
     elif doc.get("study") and not doc.get("confirm"):

@@ -674,7 +674,9 @@ def _run_key(profile: str, campaign: str | None, cid: str) -> str:
 
 
 async def submit(io, doc: dict, save, *, profile: str, campaign: str | None, only: list[str], include_draft: bool, limit: int, retry_failed: bool) -> dict:
-    """준비된 덱의 해석을 낸다 — 같은 덱 · profile · 캠페인은 한 번. → {submitted, left, missing?}"""
+    """준비된 덱의 해석을 낸다 — 같은 덱 · profile · 캠페인은 한 번. → {submitted, left, missing?, wait_person?}
+
+    사람이 정할 것만 남은 후보(DynaForge 부착 검토 — 이웃이 바뀐 부품을 그대로 둔 덱)는 건너뛰고 다음 후보를 낸다. 그 밖의 막힘은 후보와 상관없어 멈춘다."""
     doc["eval"] = {"profile": profile, "campaign_id": campaign}
     todo = []
     for c in doc["candidates"]:
@@ -684,14 +686,19 @@ async def submit(io, doc: dict, save, *, profile: str, campaign: str | None, onl
         run = doc["runs"].get(_run_key(profile, campaign, c["id"]))
         if run is None or (retry_failed and run["state"] in ("failed", "cancelled")):
             todo.append((c, r, run))
-    sent = 0
-    for c, r, run in todo[:limit]:
+    sent, wait = 0, []
+    for c, r, run in todo:
+        if sent >= limit:
+            break
         subject = {**doc["subject"], "refs": {"dynaforge": r["session_id"]}}
         extra = {"campaign_id": campaign} if campaign else {}
         chk = await io.df("auto_check", {"subject": subject, "profile": profile, **extra})
         if chk.get("ready") is not True:
             missing = [{k: one_line(m.get(k), 160) for k in ("kind", "name", "why") if m.get(k)} for m in chk.get("missing") or [] if isinstance(m, dict)]
-            return {"submitted": sent, "left": len(todo) - sent, "missing": missing[:10], "at": c["id"]}
+            if missing and all(m.get("kind") == "human_input" for m in missing):
+                wait.append({"candidate": c["id"], "session_id": r["session_id"], "why": missing[0].get("why")})
+                continue
+            return {**_sent(sent, len(todo), wait), "missing": missing[:10], "at": c["id"]}
         attempt = (run or {}).get("attempt", 0) + 1
         idem = _sha(["design_chain", doc["owner"], r["session_id"], r["deck"]["sha256"], profile, campaign, attempt])
         got = await io.df("auto_submit", {"subject": subject, "profile": profile, "idem_key": idem, **extra})
@@ -701,7 +708,11 @@ async def submit(io, doc: dict, save, *, profile: str, campaign: str | None, onl
                                                              "state": str(got.get("state") or "queued"), "attempt": attempt, "deck_sha256": r["deck"]["sha256"]}
         sent += 1
         save(doc)
-    return {"submitted": sent, "left": len(todo) - sent}
+    return _sent(sent, len(todo), wait)
+
+
+def _sent(sent: int, total: int, wait: list[dict]) -> dict:
+    return {"submitted": sent, "left": total - sent - len(wait), **({"wait_person": wait[:10], "wait_person_total": len(wait)} if wait else {})}
 
 
 async def poll(io, doc: dict, save) -> None:

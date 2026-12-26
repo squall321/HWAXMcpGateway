@@ -38,6 +38,7 @@ class Apps:
                       "constraints": [], "evaluator": None}
         self.ask, self.results, self.told, self.skip = [], [], [], {}
         self.runs, self.kpis, self.ready = {}, {"stress_part7": {"value": 120.5, "unit": "MPa", "criterion": {"op": "<", "value": 200}, "verdict": "pass"}}, True
+        self.review: set = set()              # 부착 검토가 남은 세션
 
     def n(self, tool):
         return sum(1 for t, _ in self.calls if t == tool)
@@ -145,6 +146,9 @@ class Apps:
         return {"session_id": sid, "created": True}
 
     async def df_auto_check(self, a):
+        if a["subject"]["refs"]["dynaforge"] in self.review:              # DynaForge 12-26 둘째 판 modules/sessions/attachment.hold 의 꼴
+            return {"ready": False, "missing": [{"kind": "human_input", "name": "touches_changed", "why": "부착 검토가 남았습니다 — PID 8 ↔ PID 3"}]
+                    + ([] if self.ready else [{"kind": "infra", "why": "stcx 가 꺼져 있다"}])}
         return {"ready": True, "missing": []} if self.ready else {"ready": False, "missing": [{"kind": "infra", "why": "stcx 가 꺼져 있다"}]}
 
     async def df_auto_submit(self, a):
@@ -670,6 +674,21 @@ def test_submit_not_ready_stops(kit):
     doc = go(io, store, args(candidates=many(2)), steps=3)
     got = submit(io, store, doc)
     assert got["submitted"] == 0 and got["left"] == 2 and got["missing"][0]["kind"] == "infra" and io.n("auto_check") == 1
+
+
+def test_submit_skips_candidate_waiting_for_person(kit):
+    io, store = kit
+    doc = go(io, store, args(candidates=many(6)), steps=8)
+    first, third = (dc.row_of(doc, doc["candidates"][i])["session_id"] for i in (0, 2))
+    io.review = {first, third}
+    got = submit(io, store, doc)
+    assert (got["submitted"], got["left"], got["wait_person_total"]) == (4, 0, 2) and "missing" not in got          # 기다리는 후보는 한도(4)를 쓰지 않는다
+    assert [w["session_id"] for w in got["wait_person"]] == [first, third] and "PID 8" in got["wait_person"][0]["why"]
+    io.review = {first}                                                                                         # 사람이 하나를 정했다
+    got = submit(io, store, doc)
+    assert (got["submitted"], got["left"], got["wait_person_total"]) == (1, 0, 1)
+    io.ready = False                                                                                            # 박스 문제가 함께면 멈춘다
+    assert "missing" in submit(io, store, doc)
 
 
 def test_retry_failed_run_gets_new_key(kit):

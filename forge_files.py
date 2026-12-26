@@ -37,6 +37,7 @@ class Bad(Exception):
 def app_path(app: str, raw) -> str:
     """앱의 도구가 준 주소 → 그 앱 안의 경로와 물음(`/api/…?…`)."""
     s = re.sub(r"^GET\s+", "", str(raw or "").strip(), flags=re.I)
+    s = re.split(r"\s+\((?:zip|JSON)\)|[.,]\s+(?=[가-힣])", s, maxsplit=1)[0]      # 앱이 주소 뒤에 붙여 적는 설명(「…/bundle (zip). 자격은 …」)은 주소가 아니다
     u = urlsplit(s)
     path = u.path
     if path.startswith(f"/{app}/"):

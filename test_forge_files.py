@@ -35,6 +35,9 @@ def zipped(**files):
     ("https://portal.example/batteryforge/api/records/VC-1/deck?version=1&level=L2", "/api/records/VC-1/deck?version=1&level=L2"),
     ("/api/files/abc", "/api/files/abc"),
     ("/batteryforge/api/items/1/files/%ED%8C%8C%EC%9D%BC.step", "/api/items/1/files/%ED%8C%8C%EC%9D%BC.step"),
+    ("GET /batteryforge/api/jobs/ab12/bundle. 파일 전부와 report.json, 만든 조건 input.json의 zip입니다.", "/api/jobs/ab12/bundle"),
+    ("GET /batteryforge/api/jobs/ab12/bundle (zip). 자격은 upload_instructions와 같습니다.", "/api/jobs/ab12/bundle"),
+    ("/batteryforge/api/jobs/ab12/files/폰 덱, v2 (안 A).k", "/api/jobs/ab12/files/폰 덱, v2 (안 A).k"),
 ])
 def test_앱의_도구가_준_주소를_그대로_받는다(raw, want):
     assert ff.app_path("batteryforge", raw) == want

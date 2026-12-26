@@ -631,6 +631,17 @@ DynaForge 세션의 덱(`session_id` + `files`)이나 StepForge 산출물(`proje
 |---|---|---|
 | `GATEWAY_SMARTTWIN_REST_BASE` | MCP 주소에서 셈 — `:5013` 이거나 이 박스 안의 주소(직결 · 터널)면 `<주소>/api`, 다른 호스트면 `<호스트>/smarttwin-api` | SmartTwin MCP 의 REST 뿌리. 앞단 경로가 다른 박스에서만 적는다 |
 
+### 부품 앱의 STEP · 덱 보내기 — `forge_step_to_step_forge` · `forge_deck_to_dynaforge`(HWAXPortal docs/forge-transfer)
+
+PackageForge · InterconnectForge · ThermalForge · MagneticsForge · BatteryForge · PCBForge 의 도구가 알려 준 내려받기 주소(`/<앱>/api/…`)를 `paths` 에 그대로 주면,
+STEP 은 StepForge 과제로 · LS-DYNA 덱은 DynaForge 세션으로 서버끼리 옮긴다. 주소 · 파일을 보는 일은 `forge_files.py` 다.
+
+- 앱에서는 부르는 사람의 포털 토큰으로 받는다. 토큰은 이 장비 안(loopback)에 등록된 앱 주소로만 보낸다. **사람만** 부르고 읽기 전용 토큰은 못 부른다.
+- StepForge 에는 허브 자격으로 넣고 담당자 칸에 그 사람을 적는다(사람 단언은 정해진 경로에서만 받는다). DynaForge 에는 그 사람의 자격으로 넣는다.
+- 묶음(zip)이면 STEP 만, 또는 덱과 덱이 `*INCLUDE` 로 부르는 파일만 넣고 나머지는 `left_out` 으로 말한다. 함께 오지 않은 인클루드는 `missing_includes`.
+- 덮지 않는다 — 같은 이름의 과제(`name_taken`) · 같은 자리의 다른 파일(`file_exists`)이 있으면 아무것도 쓰지 않는다. DynaForge 의 같은 자리 · 같은 바이트는 건너뛴다.
+- 설정은 없다. 부품 앱이 하나라도 등록되어 있고 `rest.step-forge` · `rest.dyna-forge` 가 있으면 각각 목록에 뜬다. 상한은 파일 512 MB · 합 2 GB · 파일 200개다.
+
 ## 결과 손잡이 — 큰 도구 결과를 머리 + 손잡이로(선택, 기본 꺼짐 — HWAXPortal docs/token-saving offload-v2 §3-2 B · TS-3 · TS-6)
 
 개인 Claude 의 토큰은 도구 결과가 문맥에 그대로 쌓이는 양에서 나온다. 켜면 큰 결과의 원문을 주인만 보는 저장소에 두고 Claude 에는 앞머리와 손잡이만

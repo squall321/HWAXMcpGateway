@@ -820,6 +820,8 @@
   "figure_list",
   "figure_to_doc",
   "figure_to_report",
+  "forge_deck_to_dynaforge",
+  "forge_step_to_step_forge",
   "gas_transport_lookup",
   "insight_find",
   "insight_get",

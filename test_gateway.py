@@ -215,7 +215,7 @@ def test_visible_tools(monkeypatch):
                               gw.BROWSE_EXPERTS_TOOL, gw.USE_EXPERTS_TOOL, gw.VERIFY_TOOL,
                               gw.REST_CATALOG_TOOL, gw.REST_CALL_TOOL, *gw.ROUTINE_TOOLS, *gw.INSIGHT_TOOLS,
                               *gw.FIGURE_TOOLS, gw.KIT_GET_TOOL, gw.ONTO_LOOKUP_TOOL, gw.ARTIFACT_TO_STE_TOOL, gw.ARTIFACT_TO_DF_TOOL,
-                              gw.DF_DECK_TO_SF_TOOL, gw.DF_HOTSPOTS_TO_SF_TOOL, gw.TO_CLUSTER_TOOL, *gw.CHAIN_TOOLS,
+                              gw.DF_DECK_TO_SF_TOOL, gw.DF_HOTSPOTS_TO_SF_TOOL, gw.TO_CLUSTER_TOOL, *gw.CHAIN_TOOLS, gw.FORGE_TO_SF_TOOL, gw.FORGE_TO_DF_TOOL,
                               gw.GAS_TRANSPORT_TOOL, gw.RELIAB_TOOL, gw.RA_REPORT_FORMAT_TOOL, *gw.PROCEDURE_TOOLS)}
 
     def seen(groups):
@@ -22886,3 +22886,240 @@ def test_RL_D39_REST_로_바로_넣은_뒤에는_그_앱의_응답_캐시를_비
         run, want = (lambda: kit(carryover_key=_A2D_KEY)), "heax-kooremapper_mcp"
     out, err = run()
     assert err is False and seen == [want], (out, seen)
+
+
+# ── 부품 앱의 STEP · 덱 → StepForge · DynaForge(HWAXPortal docs/forge-transfer) ────────────────────────────────────────────────────────────
+# 가짜 부품 앱은 server/portal.py 의 문지기 꼴이다 — x-forwarded-prefix 와 Bearer 가 맞아야 하고, 거절은 {"detail": 글}. 가짜 StepForge 는 app/rest.py 의
+# GET /projects(부분 일치) · GET /projects/{id}?raw= · POST /projects/intake · /projects/{id}/files, 가짜 DynaForge 는 sessions/routes.py 의 봉투 꼴이다.
+import io  # noqa: E402
+import zipfile  # noqa: E402
+
+_FT_STEP = b"ISO-10303-21;\nHEADER;\nENDSEC;\nEND-ISO-10303-21;\n"
+_FT_DECK = b"$ BatteryForge\n*KEYWORD\n*INCLUDE\nmat.k\n*END\n"
+_FT_MAT = b"*KEYWORD\n*MAT_ELASTIC\n1,1.0,2.0,0.3\n*END\n"
+
+
+def _ft_zip(**files) -> bytes:
+    b = io.BytesIO()
+    with zipfile.ZipFile(b, "w") as z:
+        for n, d in files.items():
+            z.writestr(n, d)
+    return b.getvalue()
+
+
+def _ft_kit(monkeypatch, *, user="a@x.com", service=None, bearer="Bearer hwax-pat", allowed=lambda k: True, served=None, projects=None, raw=(), sessions=None,
+            hook=None, url="http://127.0.0.1:8751/mcp/"):
+    rec = {"forge": [], "sf": [], "df": [], "made": [], "stored": {k: dict(v) for k, v in (sessions or {}).items()}, "mints": []}
+    files = {"/api/jobs/j1/files/cell.step": ("", _FT_STEP), "/api/jobs/j1/files/cell.k": ("", _FT_MAT),
+             "/api/jobs/j1/bundle": ("attachment; filename*=UTF-8''%EB%B0%B0%ED%84%B0%EB%A6%AC_r1.zip",
+                                     _ft_zip(**{"mat.k": _FT_MAT, "main.k": _FT_DECK, "cell.step": _FT_STEP, "input.json": "{}"})), **(served or {})}
+    monkeypatch.setitem(gw.REST, "dyna-forge", {"base": "http://df.test", "per_user": "kooremapper_mcp"})
+    monkeypatch.setitem(gw.REST, "step-forge", {"base": "http://hub.test/apps/step_forge", "inject": {"header": "Authorization", "value": "Bearer hub-svc"}})
+    monkeypatch.setitem(gw.PER_USER_SSO, "kooremapper_mcp", {})
+    monkeypatch.setitem(gw.backends, "batteryforge", gw._Backend("batteryforge", url, {}))
+    monkeypatch.setattr(gw, "route", {"heaxstep_forge_project_tree": ("heax-step_forge", "project_tree"), "run_operation": ("heax-kooremapper_mcp", "run_operation")})
+    for n, v in (("_request_user", user), ("_request_groups", []), ("_request_service", service), ("_caller_bearer", bearer)):
+        monkeypatch.setattr(gw, n, lambda v=v: v)
+    monkeypatch.setattr(gw, "_backend_allowed", lambda k, g: allowed(k))
+
+    async def mint(app_id, email):
+        rec["mints"].append((app_id, email))
+        return f"tok-{len(rec['mints'])}", None
+
+    async def user_pat(app_id, email, *, stale=None, notes=None):
+        rec["mints"].append((app_id, email, stale))
+        return f"tok-{len(rec['mints'])}"
+    monkeypatch.setattr(gw, "_rest_mint", mint)
+    monkeypatch.setattr(gw, "_user_pat", user_pat)
+    monkeypatch.setattr(gw, "_forget_user_pat", lambda *a: None)
+
+    def ok(data, code=200):
+        return httpx.Response(code, json={"success": True, "data": data})
+
+    async def handler(q: httpx.Request):
+        host, path, h = q.url.host, q.url.path, q.headers
+        got = hook(q, rec) if hook else None
+        if got is not None:
+            return got
+        if host == "127.0.0.1":
+            rec["forge"].append((q.method, str(q.url), dict(h)))
+            if h.get("x-forwarded-prefix") != "/batteryforge" or h.get("authorization") != "Bearer hwax-pat":
+                return httpx.Response(403, json={"detail": "HWAX 포털로 접속하세요."})
+            if path not in files:
+                return httpx.Response(404, json={"detail": "결과 파일을 찾을 수 없습니다."})
+            name, data = files[path]
+            return httpx.Response(200, content=data, headers={"content-disposition": name} if name else {})
+        if host == "hub.test":
+            rec["sf"].append((q.method, path, dict(h)))
+            if h.get("authorization") != "Bearer hub-svc" or "x-heax-sso-assertion" in h:
+                return httpx.Response(401, json={"detail": "단언은 정해진 경로에서만"})
+            p = path.removeprefix("/apps/step_forge/api/projects")
+            if q.method == "GET" and p == "":
+                return httpx.Response(200, json={"projects": [x for x in projects or [] if q.url.params["query"].lower() in x["name"].lower()], "count": 0})
+            if q.method == "GET":
+                return httpx.Response(200, json={"project": {}, "raw_exists": [n for n in q.url.params.get_list("raw") if n in raw], "raw_any": bool(raw)})
+            body = await q.aread()
+            rec["made"].append((p, body))
+            return httpx.Response(200, json={"project_id": "P9", "job_id": "J1", "kind": "parse"} if p == "/intake" else {"relpath": "cell.step"})
+        rec["df"].append((q.method, path, dict(h)))
+        p = path.removeprefix("/api/v1/sessions")
+        if q.method == "GET" and p == "":
+            return ok({"items": [], "total": 0})
+        if q.method == "POST" and p == "":
+            rec["made"].append(json.loads(await q.aread()))
+            rec["stored"]["S9"] = {}
+            return ok({"id": "S9"}, 201)
+        sid = p.split("/")[1]
+        if sid not in rec["stored"]:
+            return httpx.Response(404, json={"success": False, "message": "세션을 찾을 수 없습니다."})
+        if q.method == "GET":
+            return ok([{"id": i, "filename": n, "sha256": hashlib.sha256(b).hexdigest()} for i, (n, b) in enumerate(rec["stored"][sid].items())])
+        out = []
+        for n, b in _a2d_parse_multipart(q, await q.aread()):
+            rec["stored"][sid][n] = b
+            out.append({"id": 70 + len(out), "filename": n, "sha256": hashlib.sha256(b).hexdigest()})
+        return ok(out, 201)
+
+    class _H(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request):
+            return await handler(request)
+    monkeypatch.setattr(gw.httpx, "AsyncClient", lambda **kw: _REAL_ASYNC_CLIENT(transport=_H(), **kw))
+
+    def run(tool, **a):
+        fn = {"sf": gw._forge_to_step_forge, "df": gw._forge_to_dynaforge}[tool]
+        res = asyncio.run(fn({"app": "batteryforge", **a}))
+        return json.loads(res.content[0].text), res.is_error
+    return run, rec
+
+
+_FT_S, _FT_K, _FT_B = (f"/batteryforge/api/jobs/j1/{x}" for x in ("files/cell.step", "files/cell.k", "bundle"))
+
+
+def test_FT_STEP_을_그_사람_토큰으로_받아_담당자를_적은_새_과제로_보낸다(monkeypatch):
+    run, rec = _ft_kit(monkeypatch)
+    out, err = run("sf", paths=[_FT_S], project_name="셀 하나")
+    assert not err and out["project_id"] == "P9" and out["owner"] == "a@x.com" and out["job_id"] == "J1", out
+    (_m, url, h), = rec["forge"]
+    assert url == "http://127.0.0.1:8751/api/jobs/j1/files/cell.step" and h["authorization"] == "Bearer hwax-pat" and h["x-forwarded-prefix"] == "/batteryforge"
+    assert [m for m, _p, _h in rec["sf"]] == ["GET", "POST"] and all(x[2]["x-forwarded-user"] == "a@x.com" for x in rec["sf"])
+    (p, body), = rec["made"]
+    assert p == "/intake" and _FT_STEP in body and "셀 하나".encode() in body and b"a@x.com" in body and b"\r\n\r\nparse\r\n" in body and "BatteryForge 에서 보냄".encode() in body
+    assert "heaxstep_forge_project_tree(project_id='P9')" in out["next"] and "hwax-pat" not in json.dumps(out), "이 박스의 도구 이름 · 토큰은 답에 없다"
+
+
+def test_FT_묶음이면_STEP_만_보내고_두고_온_것을_말한다(monkeypatch):
+    run, rec = _ft_kit(monkeypatch, served={"/api/jobs/j2/bundle": ("", _ft_zip(**{"a.step": _FT_STEP, "sub/b.stp": _FT_STEP + b"\n", "main.k": _FT_DECK}))})
+    out, err = run("sf", paths=[_FT_B], project_name="A")
+    assert not err and [f["name"] for f in out["files"]] == ["cell.step"] and out["left_out"] == ["mat.k", "main.k", "input.json"], out
+    out, err = run("sf", paths=["/batteryforge/api/jobs/j2/bundle"], project_name="B")
+    name, data = next((n, b) for n, b in _a2d_parse_multipart(httpx.Request("POST", "http://x", headers={"content-type": rec["sf"][-1][2]["content-type"]}), rec["made"][-1][1]) if n)
+    assert not err and name == "batteryforge.zip" and out["files_count"] == 2, out
+    assert sorted(zipfile.ZipFile(io.BytesIO(data)).namelist()) == ["a.step", "sub/b.stp"], "여러 개는 zip 하나로 — 새 과제는 파일 하나를 받는다"
+
+
+def test_FT_같은_이름의_과제나_파일이_있으면_만들지_않는다(monkeypatch):
+    run, rec = _ft_kit(monkeypatch, projects=[{"id": "P1", "name": "셀"}, {"id": "P2", "name": "셀 둘"}], raw=["cell.step"])
+    out, err = run("sf", paths=[_FT_S], project_name="셀")
+    assert err and out["code"] == "name_taken" and out["existing"] == [{"project_id": "P1", "name": "셀"}] and not rec["made"], out
+    out, err = run("sf", paths=[_FT_S], project_id="P1")
+    assert err and out["code"] == "file_exists" and out["existing"] == ["cell.step"] and not rec["made"], out
+    run, rec = _ft_kit(monkeypatch)
+    out, err = run("sf", paths=[_FT_S], project_id="P1")
+    assert not err and rec["made"][0][0] == "/P1/files" and "run_job(project_id='P1', kind='parse')" in out["next"] and "owner" not in out, out
+
+
+def test_FT_덱_묶음을_새_세션에_인클루드까지_올린다(monkeypatch):
+    run, rec = _ft_kit(monkeypatch)
+    out, err = run("df", paths=[_FT_B], session_name="셀 덱", folder="cell", origin_session_id="S1")
+    assert not err and out["session_id"] == "S9" and out["uploaded"] == 2 and out["left_out"] == ["cell.step", "input.json"] and "missing_includes" not in out, out
+    assert rec["stored"]["S9"] == {"cell/mat.k": _FT_MAT, "cell/main.k": _FT_DECK}, "폴더째 · 바이트 그대로"
+    assert rec["made"] == [{"name": "셀 덱", "description": "BatteryForge 에서 보냄", "derived_from": {"session_id": "S1", "app": "BatteryForge", "actor": "ai"}}]
+    assert rec["mints"] == [("kooremapper_mcp", "a@x.com")] and all(h["authorization"] == "Bearer tok-1" for _m, _p, h in rec["df"]), "그 사람의 자격으로"
+    assert "place_fragment" in out["next"] and all(f["file_id"] >= 70 for f in out["files"])
+
+
+def test_FT_있는_세션에는_같은_것은_건너뛰고_다른_것이_있으면_올리지_않는다(monkeypatch):
+    run, rec = _ft_kit(monkeypatch, sessions={"S1": {"cell.k": _FT_MAT}, "S2": {"cell.k": b"*KEYWORD\n"}})
+    out, err = run("df", paths=[_FT_K], session_id="S1")
+    assert not err and out["uploaded"] == 0 and out["skipped"] == 1 and not [m for m, _p, _h in rec["df"] if m == "POST"], out
+    out, err = run("df", paths=[_FT_K, _FT_B], session_id="S2")
+    assert err and out["code"] == "file_exists" and out["existing"] == ["cell.k"] and rec["stored"]["S2"] == {"cell.k": b"*KEYWORD\n"}, out
+    out, err = run("df", paths=[_FT_K], session_id="S7")
+    assert err and out["code"] == "no_session", out
+
+
+def test_FT_함께_오지_않은_인클루드를_말한다(monkeypatch):
+    run, _rec = _ft_kit(monkeypatch, served={"/api/x": ("attachment; filename*=UTF-8''%EA%B3%B5%EA%B0%9C%20%EC%85%80.k", _FT_DECK)})
+    out, err = run("df", paths=["/batteryforge/api/x"], session_name="x")
+    assert not err and out["missing_includes"] == ["batteryforge.k → mat.k"] and out["files"][0]["name"] == "batteryforge.k", "한글뿐인 이름도 확장자는 남는다"
+
+
+def test_FT_새_세션에_올리지_못하면_그_세션을_알려_준다(monkeypatch):
+    def hook(q, rec):
+        if q.url.host == "df.test" and q.method == "POST" and q.url.path.endswith("/files"):
+            return httpx.Response(503, json={"message": "바쁘다"})
+    run, _rec = _ft_kit(monkeypatch, hook=hook)
+    out, err = run("df", paths=[_FT_K], session_name="x")
+    assert err and out["code"] == "upload_failed" and out["session_id"] == "S9" and out["retry"] is True and "session_id 로 다시" in out["detail"], out
+
+
+def test_FT_죽은_DynaForge_자격은_만들기_전에_새로_받는다(monkeypatch):
+    def hook(q, rec):
+        if q.url.host == "df.test" and q.headers["authorization"] == "Bearer tok-1":
+            return httpx.Response(401, json={"detail": "만료"})
+    run, rec = _ft_kit(monkeypatch, hook=hook)
+    out, err = run("df", paths=[_FT_K], session_name="x")
+    assert not err and len([m for m in rec["made"]]) == 1 and out["uploaded"] == 1, out
+
+
+def test_FT_이름에_확장자가_없으면_붙여서_보낸다(monkeypatch):
+    run, _rec = _ft_kit(monkeypatch, served={"/api/items/1/step": ("", _FT_STEP), "/api/items/1/deck": ("", _FT_MAT)})
+    assert run("sf", paths=["/batteryforge/api/items/1/step"], project_name="x")[0]["files"][0]["name"] == "step.step"
+    assert run("df", paths=["/batteryforge/api/items/1/deck"], session_name="x")[0]["files"][0]["name"] == "deck.k"
+
+
+@pytest.mark.parametrize("tool, kw, code, seen", [
+    ("sf", {"paths": [_FT_K], "project_name": "x"}, "refused", "STEP 이 아니다"),
+    ("df", {"paths": [_FT_S], "session_name": "x"}, "refused", "덱 이 아니다"),
+    ("sf", {"paths": ["/batteryforge/api/jobs/j1/files/none.step"], "project_name": "x"}, "refused", "결과 파일을 찾을 수 없습니다"),
+    ("sf", {"paths": ["/thermalforge/api/x"], "project_name": "x"}, "refused", "주소 꼴"),
+    ("sf", {"paths": [_FT_S], "project_name": "x", "project_id": "P1"}, "bad_args", "하나만"),
+    ("sf", {"paths": [_FT_S]}, "bad_args", "하나만"),
+    ("sf", {"paths": [], "project_name": "x"}, "bad_args", "paths"),
+    ("sf", {"paths": [_FT_S], "project_name": "x", "run": "mesh"}, "bad_args", "run"),
+    ("sf", {"app": "dropforge", "paths": [_FT_S], "project_name": "x"}, "bad_args", "app"),
+    ("df", {"paths": [_FT_K], "session_id": "S1", "origin_session_id": "S2"}, "bad_args", "새 세션"),
+    ("df", {"paths": [_FT_K], "session_name": "x", "folder": "../a"}, "bad_args", "folder"),
+])
+def test_FT_틀리면_받는_앱에_아무것도_쓰지_않는다(monkeypatch, tool, kw, code, seen):
+    run, rec = _ft_kit(monkeypatch, sessions={"S1": {}})
+    out, err = run(tool, **kw)
+    assert err and out["code"] == code and seen in out["error"], out
+    assert not rec["made"] and not rec["stored"]["S1"]
+
+
+def test_FT_사람만_부르고_두_앱의_권한이_다_있어야_하며_토큰은_이_장비_안으로만_간다(monkeypatch):
+    for kw, code in (({"service": {"job": "auto-pipeline"}}, "forbidden"), ({"user": ""}, "no_identity"), ({"allowed": lambda k: k != "batteryforge"}, "forbidden"),
+                     ({"allowed": lambda k: k != "step-forge"}, "forbidden"), ({"bearer": ""}, "refused"), ({"url": "http://10.0.0.9:8751/mcp/"}, "not_configured")):
+        run, rec = _ft_kit(monkeypatch, **kw)
+        out, err = run("sf", paths=[_FT_S], project_name="x")
+        assert err and out["code"] == code and not rec["forge"] and not rec["sf"], (kw, out)
+
+
+def test_FT_도구는_부품_앱과_받는_다리가_있을_때만_보이고_쓰기로_막힌다(monkeypatch):
+    names = {"forge_step_to_step_forge", "forge_deck_to_dynaforge"}
+    seen = lambda: names & {t.name for t in gw._local_tools()}  # noqa: E731
+    for k in gw._ff.FORGES:
+        monkeypatch.delitem(gw.backends, k, raising=False)
+    monkeypatch.setitem(gw.REST, "dyna-forge", {})
+    monkeypatch.setitem(gw.REST, "step-forge", {})
+    assert not seen()
+    monkeypatch.setitem(gw.backends, "pcbforge", gw._Backend("pcbforge", "http://127.0.0.1:8745/mcp/", {}))
+    assert seen() == names and names <= set(_gate_call(monkeypatch, "/tools-map")[1]["map"])
+    apps = json.loads(asyncio.run(gw._list_tool_apps({"app": "_gateway", "include_tools": True})).content[0].text)
+    assert all(n in json.dumps(apps) for n in names)
+    monkeypatch.delitem(gw.REST, "dyna-forge")
+    assert seen() == {"forge_step_to_step_forge"}
+    for t in (gw.FORGE_TO_SF_TOOL, gw.FORGE_TO_DF_TOOL):
+        assert gw._readonly_denial(t.name, {}).startswith("read_only: "), "안쪽에서 앱 REST 로 바로 넣으니 들머리에서 막는다"
+        assert not gw._routine_read(t, "_gateway", t.name) and all(p.get("description") for p in t.input_schema["properties"].values())

@@ -483,6 +483,24 @@
       "apps": ["heax-step_forge", "heax-kooremapper_mcp"],
       "source": "HWAXPortal docs/cad-revision-loop(HB-RL1a · HB-RL1b · HB-RL3 — 개정 이월 사슬 · RL-D23 · RL-D29) · StepForge 이월 a87 ~ a89 · D-720 덱 등록 · 자동 이월 · DynaForge 12-20 파생 세션 · 계보 · StepForge D-736(176fda66) 새 파트 빼기 · 제자리에서 밀린 덱"
     },
+    "part-app-to-analysis": {
+      "title": "부품 앱의 STEP · 덱을 StepForge · DynaForge 로 보내기",
+      "summary": "PackageForge · InterconnectForge · ThermalForge · MagneticsForge · PCBForge · BatteryForge 가 지은 STEP 은 StepForge 과제로, LS-DYNA 덱은 DynaForge 세션으로 서버끼리 옮긴다. 그 앱의 도구에서 내려받기 주소를 받아 그대로 넘긴다 — 파일 바이트는 모델을 지나지 않는다. 받는 자리는 새로 만들고, 같은 이름의 과제나 다른 내용의 파일이 있으면 아무것도 쓰지 않는다.",
+      "triggers": ["부품 앱 보내", "배터리 stepforge", "배터리 dynaforge", "패키지 stepforge", "패키지 dynaforge", "커넥터 stepforge", "커넥터 dynaforge", "케이블 stepforge", "베이퍼챔버 stepforge", "베이퍼챔버 dynaforge", "코일 stepforge", "코일 dynaforge", "기판 stepforge", "기판 dynaforge"],
+      "entry": ["_gateway", "forge_step_to_step_forge"],
+      "steps": [
+        {"backend": "_gateway", "tool": "forge_step_to_step_forge", "why": "STEP(묶음이면 그 안의 STEP 만)을 새 StepForge 과제로 보내고 형상 읽기까지 건다(쓰기 — 담당자는 부르는 사람)"},
+        {"backend": "heax-step_forge", "tool": "job_status", "why": "형상 읽기가 끝났는지 본다"},
+        {"backend": "heax-step_forge", "tool": "project_tree", "why": "들어온 파트를 본다"},
+        {"backend": "_gateway", "tool": "forge_deck_to_dynaforge", "why": "덱과 그 덱이 부르는 파일을 그 사람의 새 DynaForge 세션에 올린다(쓰기 — 빠진 인클루드는 missing_includes)"},
+        {"backend": "heax-kooremapper_mcp", "tool": "get_session", "why": "들어온 파일을 본다"},
+        {"backend": "heax-kooremapper_mcp", "tool": "run_operation", "why": "부품 덱을 세트 덱에 앉힐 때 — place_fragment(쓰기 — 잡)"}
+      ],
+      "confirm_writes": [["_gateway", "forge_step_to_step_forge"], ["_gateway", "forge_deck_to_dynaforge"], ["heax-kooremapper_mcp", "run_operation"]],
+      "samples": ["이 배터리 셀 STEP 을 StepForge 로 보내줘", "방금 만든 커넥터 덱 DynaForge 세션으로 옮겨줘"],
+      "apps": ["heax-step_forge", "heax-kooremapper_mcp"],
+      "source": "HWAXPortal docs/forge-transfer(12-26)"
+    },
     "cad-simplified-follow": {
       "title": "새 상세 CAD 를 앞 간소화 CAD 와 같은 규칙으로 간소화",
       "summary": "손으로 간소화한 CAD 를 그 상세 CAD 에 한 번 이어 두면, 상세 CAD 의 다음 개정이 설 때 StepForge 가 앞 간소화에서 읽은 규칙으로 새 간소화 CAD 를 짓고 등록한 해석 덱의 이월까지 스스로 건다. 규칙으로 정할 수 없는 파트가 있으면 멈추고(held) 사람에게 묻는다 — 상태와 사람이 볼 줄만 짧게 읽는다.",

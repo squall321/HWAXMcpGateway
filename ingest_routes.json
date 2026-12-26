@@ -198,6 +198,38 @@
    "max_bytes": 10485760,
    "source": "PackageForge packageforge_upload_instructions(코드 e818113)",
    "declared_by": "PackageForge checklist.md 「포털 토큰과 MCP 호출자 구분」 · 2026-12-25"
+  },
+  "virtualdeviceforge-file": {
+   "site": "virtualdeviceforge",
+   "app": "virtualdeviceforge",
+   "label": "제조사의 자료표 PDF 하나. 요청 하나에 파일 하나",
+   "method": "POST",
+   "path": "/virtualdeviceforge/api/files",
+   "portal_gate": false,
+   "token": "portal_pat",
+   "token_note": "게이트웨이에 쓰는 포털 토큰을 그대로 Authorization: Bearer 로. 읽기 전용 토큰은 403",
+   "content_type": "application/octet-stream",
+   "fields": "쿼리 name(파일 이름) · 본문은 파일 그대로(폼 아님). 답의 sha 를 다음 도구의 file 에 넣는다",
+   "max_file_bytes": 104857600,
+   "max_bytes": 104857600,
+   "source": "VirtualDeviceForge virtualdeviceforge_upload_instructions",
+   "declared_by": "VirtualDeviceForge 세션 · 2026-12-26"
+  },
+  "siliconforge-file": {
+   "site": "siliconforge",
+   "app": "siliconforge",
+   "label": "칩의 부품 묶음 파일이나 다른 앱의 요청 파일 하나. 요청 하나에 파일 하나",
+   "method": "POST",
+   "path": "/siliconforge/api/files",
+   "portal_gate": false,
+   "token": "portal_pat",
+   "token_note": "게이트웨이에 쓰는 포털 토큰을 그대로 Authorization: Bearer 로. 읽기 전용 토큰은 403",
+   "content_type": "application/octet-stream",
+   "fields": "쿼리 name(파일 이름) · 본문은 파일 그대로(폼 아님). 답의 sha 를 다음 요청에 넣는다(칩 등록 · 요청 올리기는 siliconforge_upload_instructions 의 then)",
+   "max_file_bytes": 104857600,
+   "max_bytes": 104857600,
+   "source": "SiliconForge siliconforge_upload_instructions",
+   "declared_by": "SiliconForge 코드 288ba70 · 2026-12-26"
   }
  }
 }

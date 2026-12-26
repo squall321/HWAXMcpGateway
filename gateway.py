@@ -3581,6 +3581,12 @@ APP_META: dict[str, dict] = {
     "dropforge": {"label": "DropForge",
                   "description": "각도별 낙하 시험 — LS-DYNA 덱 하나로 간소 모델을 자동으로 만들어 각도마다 낙하를 돌리고, "
                                  "높이 · 바닥 · 부품 재질의 영향을 견주고, 고른 각도를 상세 해석(KMM DROP_ATTITUDE) 입력으로 넘긴다."},
+    "siliconforge": {"label": "SiliconForge",
+                     "description": "칩 속 설계와 확인 — CPU · 메모리 · 아날로그 회로 블록의 핀과 게이트를 읽고, 어셈블리 프로그램을 "
+                                    "명령 모델 · RTL · 게이트로 돌려 견주고, 값을 고쳐 새 개정을 만들고 부품 묶음을 낸다."},
+    "virtualdeviceforge": {"label": "VirtualDeviceForge",
+                           "description": "사서 쓰는 부품 — 제조사 자료표(데이터시트)에서 옮긴 핀과 전기 값을 찾아 견주고, "
+                                          "동작 모델을 시험대에 돌려 보고, 시스템에 꽂을 부품 묶음을 낸다."},
     "_gateway": {"label": "게이트웨이 공통",
                  "description": "앱·도구 카탈로그와 대화 저장 등 게이트웨이 자체 기능."},
 }
@@ -15777,8 +15783,8 @@ async def _call_as_user(b: "_Backend", original: str, arguments: dict, token: st
 # 물고 있어 호출마다 다른 신원이 닿지 않는다 — 그래서 MCP 심의는 늘 서비스 계정 시야로 돌았고,
 # 사용자별 스코프 앱(DynaForge 등)이 "내 것이 하나도 없다" 로 답했다(실측 2026-09-12).
 # 대상 백엔드는 호출당 단발 세션을 연다(핸드셰이크 비용 — 심의는 호출 빈도가 낮아 감당된다).
-# 부품 포지 여섯과 DropForge 는 고친 사람을 이메일로 적고 공유 범위를 사람으로 가른다 — 신원이 없으면 MCP 로는 읽기만 된다(HWAXPortal docs/forge-rollout/rest-credential).
-_IDENTITY_FWD_DEFAULT = "hwax-deliberation,packageforge,interconnectforge,thermalforge,magneticsforge,batteryforge,pcbforge,dropforge"
+# 부품 포지 여섯과 DropForge · SiliconForge · VirtualDeviceForge 는 고친 사람을 이메일로 적고 공유 범위를 사람으로 가른다 — 신원이 없으면 MCP 로는 읽기만 된다(HWAXPortal docs/forge-rollout/rest-credential).
+_IDENTITY_FWD_DEFAULT = "hwax-deliberation,packageforge,interconnectforge,thermalforge,magneticsforge,batteryforge,pcbforge,dropforge,siliconforge,virtualdeviceforge"
 IDENTITY_FWD = {k.strip() for k in os.environ.get(
     "IDENTITY_FWD_BACKENDS", _IDENTITY_FWD_DEFAULT).split(",") if k.strip()}
 

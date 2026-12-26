@@ -22908,7 +22908,7 @@ def _ft_zip(**files) -> bytes:
 
 
 def _ft_kit(monkeypatch, *, user="a@x.com", service=None, bearer="Bearer hwax-pat", allowed=lambda k: True, served=None, projects=None, raw=(), sessions=None,
-            hook=None, url="http://127.0.0.1:8751/mcp/"):
+            mine=None, hook=None, url="http://127.0.0.1:8751/mcp/"):
     rec = {"forge": [], "sf": [], "df": [], "made": [], "stored": {k: dict(v) for k, v in (sessions or {}).items()}, "mints": []}
     files = {"/api/jobs/j1/files/cell.step": ("", _FT_STEP), "/api/jobs/j1/files/cell.k": ("", _FT_MAT),
              "/api/jobs/j1/bundle": ("attachment; filename*=UTF-8''%EB%B0%B0%ED%84%B0%EB%A6%AC_r1.zip",
@@ -22964,11 +22964,12 @@ def _ft_kit(monkeypatch, *, user="a@x.com", service=None, bearer="Bearer hwax-pa
         rec["df"].append((q.method, path, dict(h)))
         p = path.removeprefix("/api/v1/sessions")
         if q.method == "GET" and p == "":
-            return ok({"items": [], "total": 0})
+            assert q.url.params["scope"] == "mine"
+            return ok({"items": [x for x in mine or [] if q.url.params["q"].casefold() in x["name"].casefold()], "total": 0})
         if q.method == "POST" and p == "":
             rec["made"].append(json.loads(await q.aread()))
             rec["stored"]["S9"] = {}
-            return ok({"id": "S9"}, 201)
+            return ok({"id": "S9", "visibility": "department"}, 201)
         sid = p.split("/")[1]
         if sid not in rec["stored"]:
             return httpx.Response(404, json={"success": False, "message": "세션을 찾을 수 없습니다."})
@@ -23031,7 +23032,7 @@ def test_FT_같은_이름의_과제나_파일이_있으면_만들지_않는다(m
 def test_FT_덱_묶음을_새_세션에_인클루드까지_올린다(monkeypatch):
     run, rec = _ft_kit(monkeypatch)
     out, err = run("df", paths=[_FT_B], session_name="셀 덱", folder="cell", origin_session_id="S1")
-    assert not err and out["session_id"] == "S9" and out["uploaded"] == 2 and out["left_out"] == ["cell.step", "input.json"] and "missing_includes" not in out, out
+    assert not err and out["session_id"] == "S9" and out["visibility"] == "department" and out["uploaded"] == 2 and out["left_out"] == ["cell.step", "input.json"] and "missing_includes" not in out, out
     assert rec["stored"]["S9"] == {"cell/mat.k": _FT_MAT, "cell/main.k": _FT_DECK}, "폴더째 · 바이트 그대로"
     assert rec["made"] == [{"name": "셀 덱", "description": "BatteryForge 에서 보냄", "derived_from": {"session_id": "S1", "app": "BatteryForge", "actor": "ai"}}]
     assert rec["mints"] == [("kooremapper_mcp", "a@x.com")] and all(h["authorization"] == "Bearer tok-1" for _m, _p, h in rec["df"]), "그 사람의 자격으로"
@@ -23046,6 +23047,12 @@ def test_FT_있는_세션에는_같은_것은_건너뛰고_다른_것이_있으�
     assert err and out["code"] == "file_exists" and out["existing"] == ["cell.k"] and rec["stored"]["S2"] == {"cell.k": b"*KEYWORD\n"}, out
     out, err = run("df", paths=[_FT_K], session_id="S7")
     assert err and out["code"] == "no_session", out
+
+
+def test_FT_같은_이름의_내_세션이_있으면_둘째를_만들지_않는다(monkeypatch):
+    run, rec = _ft_kit(monkeypatch, mine=[{"id": "S1", "name": "셀 덱", "file_count": 0}, {"id": "S2", "name": "셀 덱 둘", "file_count": 3}])
+    out, err = run("df", paths=[_FT_K], session_name="셀 덱")
+    assert err and out["code"] == "name_taken" and out["existing"] == [{"session_id": "S1", "files": 0}] and not rec["made"], out
 
 
 def test_FT_함께_오지_않은_인클루드를_말한다(monkeypatch):
@@ -23080,7 +23087,7 @@ def test_FT_이름에_확장자가_없으면_붙여서_보낸다(monkeypatch):
 
 @pytest.mark.parametrize("tool, kw, code, seen", [
     ("sf", {"paths": [_FT_K], "project_name": "x"}, "refused", "STEP 이 아니다"),
-    ("df", {"paths": [_FT_S], "session_name": "x"}, "refused", "덱 이 아니다"),
+    ("df", {"paths": [_FT_S], "session_name": "x"}, "refused", "덱이 아니다"),
     ("sf", {"paths": ["/batteryforge/api/jobs/j1/files/none.step"], "project_name": "x"}, "refused", "결과 파일을 찾을 수 없습니다"),
     ("sf", {"paths": ["/thermalforge/api/x"], "project_name": "x"}, "refused", "주소 꼴"),
     ("sf", {"paths": [_FT_S], "project_name": "x", "project_id": "P1"}, "bad_args", "하나만"),

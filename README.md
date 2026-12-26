@@ -639,7 +639,7 @@ STEP 은 StepForge 과제로 · LS-DYNA 덱은 DynaForge 세션으로 서버끼�
 - 앱에서는 부르는 사람의 포털 토큰으로 받는다. 토큰은 이 장비 안(loopback)에 등록된 앱 주소로만 보낸다. **사람만** 부르고 읽기 전용 토큰은 못 부른다.
 - StepForge 에는 허브 자격으로 넣고 담당자 칸에 그 사람을 적는다(사람 단언은 정해진 경로에서만 받는다). DynaForge 에는 그 사람의 자격으로 넣는다.
 - 묶음(zip)이면 STEP 만, 또는 덱과 덱이 `*INCLUDE` 로 부르는 파일만 넣고 나머지는 `left_out` 으로 말한다. 함께 오지 않은 인클루드는 `missing_includes`.
-- 덮지 않는다 — 같은 이름의 과제(`name_taken`) · 같은 자리의 다른 파일(`file_exists`)이 있으면 아무것도 쓰지 않는다. DynaForge 의 같은 자리 · 같은 바이트는 건너뛴다.
+- 덮지 않는다 — 같은 이름의 과제 · 내 세션(`name_taken`) · 같은 자리의 다른 파일(`file_exists`)이 있으면 아무것도 쓰지 않는다. DynaForge 의 같은 자리 · 같은 바이트는 건너뛴다.
 - 설정은 없다. 부품 앱이 하나라도 등록되어 있고 `rest.step-forge` · `rest.dyna-forge` 가 있으면 각각 목록에 뜬다. 상한은 파일 512 MB · 합 2 GB · 파일 200개다.
 
 ## 결과 손잡이 — 큰 도구 결과를 머리 + 손잡이로(선택, 기본 꺼짐 — HWAXPortal docs/token-saving offload-v2 §3-2 B · TS-3 · TS-6)

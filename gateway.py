@@ -9726,8 +9726,8 @@ FORGE_TO_DF_TOOL = types.Tool(
     description=(
         "부품 앱(PackageForge · InterconnectForge · ThermalForge · MagneticsForge · BatteryForge · PCBForge)이 만든 LS-DYNA 덱을 DynaForge 세션으로 서버끼리 옮긴다 — 파일 내용이 "
         "모델을 지나지 않는다.\n언제 쓰나 — 「이 덱을 DynaForge 에서 열어 줘」. 먼저 그 앱의 도구로 내려받기 주소를 받는다.\n부르는 사람의 권한으로 받고 그 사람의 세션에만 올린다. "
-        "묶음(zip)이면 덱과 덱이 *INCLUDE 로 부르는 파일만 폴더째 넣고 나머지는 left_out 으로 말한다. 세션의 같은 자리에 다른 파일이 있으면 하나도 올리지 않는다. 함께 오지 않은 "
-        "인클루드는 missing_includes 로 말한다. STEP 은 forge_step_to_step_forge."
+        "새 세션을 누가 보는지는 DynaForge 기본값을 따르고 visibility 로 알려 준다(department 면 같은 부서도 본다). 묶음(zip)이면 덱과 덱이 *INCLUDE 로 부르는 파일만 폴더째 넣고 나머지는 left_out 으로 말한다. 세션의 같은 자리에 다른 파일이 있으면 하나도 올리지 않는다. 함께 오지 않은 "
+        "인클루드는 missing_includes 로 말한다. 같은 이름의 내 세션이 있으면 새로 만들지 않고 알려 준다. STEP 은 forge_step_to_step_forge."
     ),
     inputSchema={
         "type": "object",
@@ -9761,13 +9761,13 @@ async def _forge_fetch(app: str, paths: list, want: str, tmps: list) -> tuple[li
     """앱에서 그 사람 토큰으로 받아 want(step · deck)만 고른다 → ([{name, file, bytes, sha256}], 두고 온 이름들). 하나라도 못 받으면 Bad · Later · Refused."""
     label, auth = _ff.FORGES[app], _caller_bearer()
     if not auth:
-        raise _ff.Bad("포털 토큰이 없는 호출이다", f"{label} 은 사람의 포털 토큰으로만 파일을 내준다 — 포털 토큰으로 게이트웨이에 붙는다")
+        raise _ff.Bad("포털 토큰이 없는 호출이다", f"{label} 는 사람의 포털 토큰으로만 파일을 내준다 — 포털 토큰으로 게이트웨이에 붙는다")
     b = backends.get(app)
     u = urlsplit(b.url) if b is not None else None
     if u is None or u.hostname not in ("127.0.0.1", "localhost", "::1"):
-        raise _dc.Refused("not_configured", f"{label} 이 이 게이트웨이에 이 장비 안의 앱으로 등록되어 있지 않다")
+        raise _dc.Refused("not_configured", f"{label} 가 이 게이트웨이에 이 장비 안의 앱으로 등록되어 있지 않다")
     got, left, total = [], [], 0
-    word = "STEP" if want == "step" else "LS-DYNA 덱"
+    word = "STEP 이" if want == "step" else "LS-DYNA 덱이"
     async with httpx.AsyncClient(timeout=httpx.Timeout(DF_XFER_TIMEOUT_S, connect=10.0), follow_redirects=False) as cli:
         for raw in dict.fromkeys(str(p) for p in paths):
             path = _ff.app_path(app, raw)
@@ -9781,7 +9781,7 @@ async def _forge_fetch(app: str, paths: list, want: str, tmps: list) -> tuple[li
                         why = r.json().get("detail")
                     except (ValueError, AttributeError):
                         why = None
-                    say = f"{label} 이 파일을 주지 않았다(HTTP {r.status_code}) — {_clip(why if isinstance(why, str) else json.dumps(why, ensure_ascii=False) if why else path, 300)}"
+                    say = f"{label} 가 파일을 주지 않았다(HTTP {r.status_code}) — {_clip(why if isinstance(why, str) else json.dumps(why, ensure_ascii=False) if why else path, 300)}"
                     raise _dc.Later(say) if _http_again(r.status_code) else _dc.Refused("refused", say)
                 async for chunk in r.aiter_bytes():
                     n += len(chunk)
@@ -9794,7 +9794,7 @@ async def _forge_fetch(app: str, paths: list, want: str, tmps: list) -> tuple[li
             if kind == "zip":
                 some, rest = await anyio.to_thread.run_sync(_ff.unpack, f, want, tmps, _forge_includes)
                 if not some:
-                    raise _ff.Bad(f"받은 묶음에 {word} 이 없다({name[:80]})", f"안에 든 것 — {', '.join(rest[:10])[:300]}")
+                    raise _ff.Bad(f"받은 묶음에 {word} 없다({name[:80]})", f"안에 든 것 — {', '.join(rest[:10])[:300]}")
                 got += some
                 left += rest
             elif kind == want:
@@ -9803,7 +9803,7 @@ async def _forge_fetch(app: str, paths: list, want: str, tmps: list) -> tuple[li
                 size, sha = await anyio.to_thread.run_sync(_ff.digest, f)
                 got.append({"name": name, "file": f, "bytes": size, "sha256": sha})
             else:
-                raise _ff.Bad(f"받은 파일이 {word} 이 아니다({name[:80]})", "그 앱의 도구가 파일의 내려받기 주소로 알려 준 것을 준다")
+                raise _ff.Bad(f"받은 파일이 {word} 아니다({name[:80]})", "그 앱의 도구가 파일의 내려받기 주소로 알려 준 것을 준다")
             if sum(x["bytes"] for x in got) > _ff.TOTAL_MAX:
                 raise _ff.Bad("크기 상한을 넘는다 — 하나도 보내지 않았다(파일마다 512 MB · 합 2 GB)")
     once: dict[str, dict] = {}
@@ -9950,18 +9950,29 @@ async def _forge_to_dynaforge(a: dict) -> types.CallToolResult:
                 if r.status_code not in (200, 201):
                     raise _dc.Refused("refused", f"DynaForge 가 받지 않았다(HTTP {r.status_code}) — {_df_detail(r)}")
                 return (r.json() or {}).get("data")
-            made = False
+            made, seen = False, None
             if sid:
                 have = {str(x.get("filename")): str(x.get("sha256") or "").lower() for x in (await io._get(f"{quote(sid, safe='')}/files")).json().get("data") or [] if isinstance(x, dict)}
                 to = sid
             else:
-                if (await cli.get(io.base, params={"limit": 1}, headers=await io._headers())).status_code == 401:
-                    await io._headers(stale=True)                # 자격이 죽었으면 만들기 전에 새로 받는다 — 만들기 요청을 되풀이하지 않게
+                look = {"q": name, "scope": "mine", "limit": 200}
+                r = await cli.get(io.base, params=look, headers=await io._headers())
+                if r.status_code == 401:                         # 자격이 죽었으면 만들기 전에 새로 받는다 — 만들기 요청을 되풀이하지 않게
+                    r = await cli.get(io.base, params=look, headers=await io._headers(stale=True))
+                if r.status_code != 200:
+                    raise _dc.Later(f"DynaForge 가 HTTP {r.status_code} 로 답했다 — {_df_detail(r)}")
+                same = [{"session_id": x.get("id"), "files": x.get("file_count")} for x in ((r.json() or {}).get("data") or {}).get("items") or []
+                        if isinstance(x, dict) and str(x.get("name") or "").strip() == name]
+                if same:                                         # 답을 못 받고 다시 부른 호출이 세션을 둘 만들지 않게(부품 앱이 덱을 짓는 데 1분 가까이 걸릴 때가 있다)
+                    raise _dc.Refused("name_taken", f"같은 이름의 내 DynaForge 세션이 이미 있다({name[:80]}) — 새로 만들지 않았다", {
+                        "existing": same[:5], "detail": "앞서 보낸 것이면 그대로 쓴다. 파일이 빠졌으면 session_name 대신 그 session_id 로 다시 부른다(같은 파일은 건너뛴다). "
+                                                        "다른 덱이면 다른 이름으로 보낸다"})
                 body = {"name": name, "description": f"{_ff.FORGES[app]} 에서 보냄"}
                 if origin:
                     body["derived_from"] = {"session_id": origin, "app": _ff.FORGES[app], "actor": "ai"}
                 s = await post(io.base, json=body)
-                to, have, made = str((s if isinstance(s, dict) else {}).get("id") or ""), {}, True
+                s = s if isinstance(s, dict) else {}
+                to, have, made, seen = str(s.get("id") or ""), {}, True, s.get("visibility")
                 if not to:
                     raise _dc.Later("DynaForge 세션 답에 id 가 없다")
             clash = [t for x, t in rows if t in have and have[t] != x["sha256"]]
@@ -9987,7 +9998,7 @@ async def _forge_to_dynaforge(a: dict) -> types.CallToolResult:
         _cache_flush_backend(DF_XFER_BACKEND)            # REST 로 바로 넣었다 — get_session 이 넣기 전 목록을 주지 않게
         lost = await anyio.to_thread.run_sync(_ff.lost_includes, [x["name"] for x in got], got, _forge_includes)
         run_op = _rt_exposed(DF_XFER_BACKEND, "run_operation") or "run_operation"
-        return {"session_id": to, **({"session_name": name} if name else {}), "uploaded": len(send), "skipped": len(rows) - len(send),
+        return {"session_id": to, **({"session_name": name, "visibility": seen} if name else {}), "uploaded": len(send), "skipped": len(rows) - len(send),
                 "files": [{"name": t, "bytes": x["bytes"], "sha256": x["sha256"][:12], **({"file_id": ids[t]} if ids.get(t) is not None else {})} for x, t in rows[:FORGE_SHOW]],
                 "files_count": len(rows), **({"missing_includes": lost[:FORGE_SHOW]} if lost else {}),
                 "next": f"DynaForge {_rt_exposed(DF_XFER_BACKEND, 'get_session') or 'get_session'}(session_id='{to}') — 이 덱은 {run_op} 의 args 에 파일 이름으로 준다. 부품 덱을 세트 덱에 넣는 "

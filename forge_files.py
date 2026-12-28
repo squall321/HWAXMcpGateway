@@ -1,5 +1,6 @@
 # 부품 앱(Forge)이 내준 파일에서 STEP · 해석 덱을 골라 임시 파일로 푸는 일(HWAXPortal docs/forge-transfer)
-"""게이트웨이 도구 forge_step_to_step_forge · forge_deck_to_dynaforge 가 쓴다. 앱을 부르는 일은 gateway.py 가 하고 여기는 주소와 파일만 본다.
+"""게이트웨이 도구 forge_step_to_step_forge · forge_deck_to_dynaforge · step_forge_set_to_dynaforge 가 쓴다. 앱을 부르는 일은 gateway.py 가 하고 여기는
+주소와 파일만 본다.
 
   · 주소는 앱의 도구가 알려 준 글자를 받는다(`/<앱>/api/…`). 다른 앱 · /api/ 밖 · `..` 는 거절한다.
   · 종류는 이름이 아니라 내용으로 가린다. zip 이면 필요한 파일만 풀고, 두고 온 파일의 이름을 말한다.
@@ -10,6 +11,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import posixpath
 import re
 import tempfile
@@ -28,6 +30,11 @@ HEAD = 256 * 1024                   # 덱의 첫 키워드를 찾는 앞부분 �
 STEP_EXT = (".step", ".stp")
 DECK_EXT = (".k", ".key", ".dyn")
 CHUNK = 1 << 20
+# 세트의 구성과 상세 묶음(HWAXPortal docs/forge-cad/contract.md) — 받는 DynaForge 의 상한과 같은 값
+SET_CONFIG_MAX = 4 * 1024 * 1024
+SET_BUNDLES_TOTAL = 1000 * 1024 * 1024
+SET_BUNDLES_MAX = 200
+SET_DOC_MAX = 8 * 1024 * 1024
 
 
 class Bad(Exception):
@@ -166,3 +173,41 @@ def pack(files: list[dict], tmps: list):
             x["file"].seek(0)
     out.seek(0)
     return out
+
+
+def set_config(raw: bytes, project_id: str) -> tuple[dict, list[str]]:
+    """구성 글 setconfig/1 → (구성, 켠 자리가 쓰는 묶음의 지문들 — 자리 차례, 같은 것은 한 번). moved · refit 은 원래 모양으로 짓는 자리라 묶음이 필요 없다."""
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        doc = None
+    if not isinstance(doc, dict) or doc.get("schema") != "setconfig/1" or not isinstance(doc.get("slots"), list):
+        raise Bad("StepForge 가 준 구성이 setconfig/1 꼴이 아니다", "받는 규격이 바뀌었으면 게이트웨이를 맞춘다")
+    if str(doc.get("project") or "") != project_id:
+        raise Bad("받은 구성이 다른 과제의 것이다", f"물은 과제 {project_id} · 구성의 과제 {str(doc.get('project'))[:64]}")
+    want: dict[str, None] = {}
+    for s in doc["slots"]:
+        s = s if isinstance(s, dict) else {}
+        if s.get("use") != "detail" or (s.get("status") or "ok") not in ("ok", "waiting"):
+            continue
+        sha = str((s.get("detail") or {}).get("sha256") or "").lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", sha):
+            raise Bad(f"켠 자리에 묶음의 지문이 없다({str(s.get('slot'))[:120]})")
+        want[sha] = None
+    if len(want) > SET_BUNDLES_MAX:
+        raise Bad(f"켠 자리의 묶음이 {len(want)}개다 — 한 번에 {SET_BUNDLES_MAX}개까지 넘긴다")
+    return doc, list(want)
+
+
+def check_bundle(f, sha: str) -> None:
+    """상세 묶음 zip 의 지문(맨 위 setdetail.json 바이트의 sha256)이 구성에 적힌 것과 같은가. 나머지 칸과 조각의 지문은 DynaForge 가 본다."""
+    try:
+        with zipfile.ZipFile(f) as z, z.open("setdetail.json") as src:
+            raw = src.read(SET_DOC_MAX + 1)
+    except (zipfile.BadZipFile, zlib.error, KeyError, RuntimeError, NotImplementedError, OSError, EOFError) as e:
+        raise Bad(f"상세 묶음 {sha[:12]} 을 열지 못했다", str(e)[:200]) from None
+    if len(raw) > SET_DOC_MAX:
+        raise Bad(f"상세 묶음 {sha[:12]} 의 setdetail.json 이 {SET_DOC_MAX // 1024 ** 2} MB 를 넘는다")
+    if (got := hashlib.sha256(raw).hexdigest()) != sha:
+        raise Bad("상세 묶음의 지문이 구성에 적힌 것과 다르다 — 하나도 보내지 않았다", f"받은 {got[:16]}… · 구성 {sha[:16]}…")
+    f.seek(0)

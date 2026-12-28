@@ -642,6 +642,16 @@ STEP 은 StepForge 과제로 · LS-DYNA 덱은 DynaForge 세션으로 서버끼�
 - 덮지 않는다 — 같은 이름의 과제 · 내 세션(`name_taken`) · 같은 자리의 다른 파일(`file_exists`)이 있으면 아무것도 쓰지 않는다. DynaForge 의 같은 자리 · 같은 바이트는 건너뛴다.
 - 설정은 없다. 부품 앱이 하나라도 등록되어 있고 `rest.step-forge` · `rest.dyna-forge` 가 있으면 각각 목록에 뜬다. 상한은 파일 512 MB · 합 2 GB · 파일 200개다.
 
+### 세트에서 켠 상세를 덱에 — `step_forge_set_to_dynaforge`(HWAXPortal docs/forge-cad 7절)
+
+StepForge 과제의 구성(`setconfig/1` — 자리마다 부품 상세를 켜고 끈 것)과 켠 자리의 상세 묶음(`setdetail/1` zip)을 받아, DynaForge 의
+`POST /api/v1/sessions/{원본}/set-deck` 에 한 요청으로 넘긴다. 짓는 일과 거절은 DynaForge 가 한다.
+
+- StepForge 는 허브 자격으로 읽고, DynaForge 는 부르는 사람의 자격으로 부른다. **사람만** 부르고 읽기 전용 토큰은 못 부른다.
+- 묶음은 `setdetail.json` 의 sha256 을 구성과 맞댄다. 하나라도 못 받거나 다르면 아무것도 보내지 않는다.
+- 사람이 고를 것이 있으면 실패가 아니라 `state: choice_needed` 와 `needs` 로 답한다. 고른 값을 `choices` 에 실어 다시 부른다.
+- 설정은 없다. 두 REST 다리가 있고 DynaForge 가 `build_set_deck` 을 내는 판일 때만 목록에 뜬다. 상한은 구성 4 MB · 묶음의 합 1,000 MB · 200개다.
+
 ## 결과 손잡이 — 큰 도구 결과를 머리 + 손잡이로(선택, 기본 꺼짐 — HWAXPortal docs/token-saving offload-v2 §3-2 B · TS-3 · TS-6)
 
 개인 Claude 의 토큰은 도구 결과가 문맥에 그대로 쌓이는 양에서 나온다. 켜면 큰 결과의 원문을 주인만 보는 저장소에 두고 Claude 에는 앞머리와 손잡이만

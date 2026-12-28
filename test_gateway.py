@@ -215,7 +215,7 @@ def test_visible_tools(monkeypatch):
                               gw.BROWSE_EXPERTS_TOOL, gw.USE_EXPERTS_TOOL, gw.VERIFY_TOOL,
                               gw.REST_CATALOG_TOOL, gw.REST_CALL_TOOL, *gw.ROUTINE_TOOLS, *gw.INSIGHT_TOOLS,
                               *gw.FIGURE_TOOLS, gw.KIT_GET_TOOL, gw.ONTO_LOOKUP_TOOL, gw.ARTIFACT_TO_STE_TOOL, gw.ARTIFACT_TO_DF_TOOL,
-                              gw.DF_DECK_TO_SF_TOOL, gw.DF_HOTSPOTS_TO_SF_TOOL, gw.TO_CLUSTER_TOOL, *gw.CHAIN_TOOLS, gw.FORGE_TO_SF_TOOL, gw.FORGE_TO_DF_TOOL,
+                              gw.DF_DECK_TO_SF_TOOL, gw.DF_HOTSPOTS_TO_SF_TOOL, gw.TO_CLUSTER_TOOL, *gw.CHAIN_TOOLS, gw.FORGE_TO_SF_TOOL, gw.FORGE_TO_DF_TOOL, gw.SET_TO_DF_TOOL,
                               gw.GAS_TRANSPORT_TOOL, gw.RELIAB_TOOL, gw.RA_REPORT_FORMAT_TOOL, *gw.PROCEDURE_TOOLS)}
 
     def seen(groups):
@@ -23130,6 +23130,193 @@ def test_FT_도구는_부품_앱과_받는_다리가_있을_때만_보이고_쓰
     for t in (gw.FORGE_TO_SF_TOOL, gw.FORGE_TO_DF_TOOL):
         assert gw._readonly_denial(t.name, {}).startswith("read_only: "), "안쪽에서 앱 REST 로 바로 넣으니 들머리에서 막는다"
         assert not gw._routine_read(t, "_gateway", t.name) and all(p.get("description") for p in t.input_schema["properties"].values())
+
+
+# ── StepForge 의 구성 → DynaForge 의 켠 덱(HWAXPortal docs/forge-cad 7절) ──────────────────────────────────────────────────────────
+# 가짜 DynaForge 는 sessions/routes.py 의 POST /sessions/{id}/set-deck 꼴이다 — multipart(config · bundles · choices · name), 거절은 봉투의 data 에 {error, detail, …}.
+def _sd_zip(doc: bytes, **files) -> bytes:
+    return _ft_zip(**{"setdetail.json": doc, "detail.step": _FT_STEP, **files})
+
+
+_SD_A, _SD_B = _sd_zip(b'{"schema": "setdetail/1", "part": {"item": "a"}}'), _sd_zip(b'{"schema": "setdetail/1", "part": {"item": "b"}}')
+_SD_SHA_A, _SD_SHA_B = (hashlib.sha256(zipfile.ZipFile(io.BytesIO(z)).read("setdetail.json")).hexdigest() for z in (_SD_A, _SD_B))
+
+
+def _sd_slot(path, sha, use="detail", status="ok"):
+    return {"slot": path, "rel": path.split("/", 2)[-1], "use": use, "status": status, "detail": {"app": "interconnect_forge", "item": "i", "version": 1, "sha256": sha}}
+
+
+def _sd_config(slots, project="P1", **kw):
+    return {"schema": "setconfig/1", "id": "C1", "project": project, "name": "상세 넣음", "choice_key": "k1", "slots": slots, "built": {"state": "built", "project": "P1B"}, **kw}
+
+
+def _sd_kit(monkeypatch, *, user="a@x.com", service=None, allowed=lambda k: True, config=None, configs=None, bundles=None, answer=None, dead=(), hook=None):
+    rec = {"sf": [], "df": [], "posts": [], "mints": [], "flushed": []}
+    config = config or _sd_config([_sd_slot("/세트/b", _SD_SHA_B), _sd_slot("/세트/a", _SD_SHA_A), _sd_slot("/세트/a2", _SD_SHA_A), _sd_slot("/세트/off", "0" * 64, use="original"),
+                                   _sd_slot("/세트/moved", "1" * 64, status="moved"), _sd_slot("/세트/refit", "2" * 64, status="refit")])
+    bundles = {_SD_SHA_A: _SD_A, _SD_SHA_B: _SD_B} if bundles is None else bundles
+    monkeypatch.setitem(gw.REST, "dyna-forge", {"base": "http://df.test", "per_user": "kooremapper_mcp"})
+    monkeypatch.setitem(gw.REST, "step-forge", {"base": "http://hub.test/apps/step_forge", "inject": {"header": "Authorization", "value": "Bearer hub-svc"}})
+    monkeypatch.setitem(gw.PER_USER_SSO, "kooremapper_mcp", {})
+    monkeypatch.setattr(gw, "route", {"df_get_job": ("heax-kooremapper_mcp", "get_job"), "build_set_deck": ("heax-kooremapper_mcp", "build_set_deck")})
+    for n, v in (("_request_user", user), ("_request_groups", []), ("_request_service", service)):
+        monkeypatch.setattr(gw, n, lambda v=v: v)
+    monkeypatch.setattr(gw, "_backend_allowed", lambda k, g: allowed(k))
+    monkeypatch.setattr(gw, "_cache_flush_backend", rec["flushed"].append)
+
+    async def mint(app_id, email):
+        rec["mints"].append(email)
+        return f"tok-{len(rec['mints'])}", None
+    monkeypatch.setattr(gw, "_rest_mint", mint)
+
+    async def handler(q: httpx.Request):
+        path, h = q.url.path, q.headers
+        got = hook(q, rec) if hook else None
+        if got is not None:
+            return got
+        if q.url.host == "hub.test":
+            rec["sf"].append(path)
+            if h.get("authorization") != "Bearer hub-svc" or h.get("x-forwarded-user") != "a@x.com":
+                return httpx.Response(401, json={"detail": "자격"})
+            p = path.removeprefix("/apps/step_forge/api/projects/P1/")
+            if p == "set-configs":
+                return httpx.Response(200, json={"configs": configs if configs is not None else [{"id": "C1", "name": "상세 넣음", "on": 3, "who": "x"}]})
+            if p == "set-configs/C1":
+                return httpx.Response(200, json=config)
+            sha = p.removeprefix("details/").removesuffix("/bundle")
+            return httpx.Response(200, content=bundles[sha]) if sha in bundles else httpx.Response(404, json={"detail": "그런 상세가 없다"})
+        rec["df"].append((q.method, path, h["authorization"]))
+        if h["authorization"] in dead:
+            return httpx.Response(401, json={"detail": "만료"})
+        if q.method == "GET":
+            return httpx.Response(200, json={"data": []}) if path == "/api/v1/sessions/S1/files" else httpx.Response(404, json={"message": "세션을 찾을 수 없습니다."})
+        assert path == "/api/v1/sessions/S1/set-deck"
+        body = await q.aread()
+        rec["posts"].append((body, [(n, b) for n, b in _a2d_parse_multipart(q, body) if n]))
+        code, data, msg = answer or (201, {"session_id": "S9", "file_id": None, "job_id": "J9", "job_state": "queued", "state": "draft", "created": True, "base_session_id": "S1",
+                                           "on": [{"slot": "/세트/a", "level": "full", "pids": [40]}], "cad_only": [{"slot": "/세트/b", "why": "조각이 없음"}],
+                                           "refit": [{"slot": "/세트/refit"}], "unused_bundles": []}, "짓습니다")
+        return httpx.Response(code, json={"success": code < 400, "data": data, "message": msg})
+
+    class _H(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request):
+            return await handler(request)
+    monkeypatch.setattr(gw.httpx, "AsyncClient", lambda **kw: _REAL_ASYNC_CLIENT(transport=_H(), **kw))
+
+    def run(**a):
+        res = asyncio.run(gw._set_to_dynaforge({"project_id": "P1", "session_id": "S1", **a}))
+        return json.loads(res.content[0].text), res.is_error
+    return run, rec
+
+
+def test_SD_구성과_켠_자리의_묶음을_한_요청으로_넘긴다(monkeypatch):
+    run, rec = _sd_kit(monkeypatch)
+    out, err = run(session_name="켠 덱")
+    assert not err and out["session_id"] == "S9" and out["job_id"] == "J9" and out["state"] == "draft" and out["bundles"] == 2, out
+    assert out["on"] and out["cad_only"] == [{"slot": "/세트/b", "why": "조각이 없음"}] and out["refit"] and out["cad"] == {"state": "built", "project_id": "P1B"}
+    (body, files), = rec["posts"]
+    assert [n for n, _b in files] == ["setconfig.json", f"{_SD_SHA_B[:12]}.zip", f"{_SD_SHA_A[:12]}.zip"], "두 자리가 쓰는 묶음은 한 번 · 끈 자리와 moved · refit 은 묶음이 없다"
+    assert files[1][1] == _SD_B and files[2][1] == _SD_A and json.loads(files[0][1])["choice_key"] == "k1", "바이트 그대로"
+    assert "켠 덱".encode() in body and b'name="choices"' not in body, "고른 것이 없으면 그 칸을 보내지 않는다"
+    assert "df_get_job(job_id='J9')" in out["next"] and rec["flushed"] == ["heax-kooremapper_mcp"] and "tok-" not in json.dumps(out) and "hub-svc" not in json.dumps(out)
+
+
+def test_SD_고를_것은_실패가_아니라_물을_목록이고_고른_값은_그대로_간다(monkeypatch):
+    needs = [{"slot": "/세트/a", "what": "level", "why": "여럿", "options": ["full", "lump"]}]
+    run, rec = _sd_kit(monkeypatch, answer=(422, {"error": "choice_needed", "detail": "d", "needs": needs, "parts": [{"pid": i, "name": "p"} for i in range(300)]}, "골라야 합니다"))
+    out, err = run()
+    assert not err and out["state"] == "choice_needed" and out["needs"] == needs and out["created"] is False and "사람에게" in out["next"], out
+    assert len(out["parts"]) == 200 and out["parts_count"] == 300 and not rec["flushed"], "잘랐으면 전체 수를 말한다"
+    run, rec = _sd_kit(monkeypatch)
+    out, err = run(config_id="C1", choices={"/세트/a": {"level": "full", "pids": [40], "alone": True}}, deck_file_id=7, deck_units="t-mm-s")
+    sent = rec["posts"][0][0].split(b'name="choices"\r\n\r\n', 1)[1].split(b"\r\n--", 1)[0]
+    assert not err and json.loads(sent) == {"slots": {"/세트/a": {"level": "full", "pids": [40], "alone": True}}, "deck_file_id": 7, "deck_units": "t-mm-s"}
+    assert "/apps/step_forge/api/projects/P1/set-configs" not in rec["sf"], "구성을 적었으면 목록을 묻지 않는다"
+
+
+def test_SD_모두_끈_구성은_묶음_없이_보내고_새_세션이_없다고_말한다(monkeypatch):
+    run, rec = _sd_kit(monkeypatch, config=_sd_config([_sd_slot("/세트/a", _SD_SHA_A, use="original")]),
+                       answer=(200, {"session_id": "S1", "file_id": 3, "job_id": None, "state": "off", "created": False, "on": [], "cad_only": [], "refit": []}, "원본"))
+    out, err = run()
+    assert not err and out["state"] == "off" and out["file_id"] == 3 and out["bundles"] == 0 and "원본 덱 그대로" in out["next"] and len(rec["posts"][0][1]) == 1, out
+
+
+@pytest.mark.parametrize("kw, code, seen", [
+    ({"bundles": {_SD_SHA_A: _SD_A}}, "refused", "그런 상세가 없다"),
+    ({"bundles": {_SD_SHA_A: _SD_A, _SD_SHA_B: _SD_A}}, "refused", "지문이 구성에 적힌 것과 다르다"),
+    ({"bundles": {_SD_SHA_A: _SD_A, _SD_SHA_B: b"PK broken"}}, "refused", "열지 못했다"),
+    ({"bundles": {_SD_SHA_A: _SD_A, _SD_SHA_B: _ft_zip(**{"x/setdetail.json": "{}"})}}, "refused", "열지 못했다"),
+    ({"config": _sd_config([], project="P2")}, "refused", "다른 과제"),
+    ({"config": {"schema": "setconfig/2", "project": "P1", "slots": []}}, "refused", "setconfig/1 꼴"),
+    ({"config": _sd_config([_sd_slot("/세트/a", "../../secret")])}, "refused", "지문이 없다"),
+    ({"configs": []}, "no_config", "구성이 없다"),
+    ({"configs": [{"id": "C1", "name": "가", "on": 1}, {"id": "C2", "name": "나", "on": 0}]}, "which_config", "config_id"),
+])
+def test_SD_하나라도_어긋나면_DynaForge_에_보내지_않는다(monkeypatch, kw, code, seen):
+    run, rec = _sd_kit(monkeypatch, **kw)
+    out, err = run()
+    assert err and out["code"] == code and seen in out["error"] and not rec["posts"], out
+    if code == "which_config":
+        assert out["configs"] == [{"id": "C1", "name": "가", "on": 1}, {"id": "C2", "name": "나", "on": 0}] and out["configs_count"] == 2
+
+
+def test_SD_묶음의_합이_상한을_넘으면_멈춘다(monkeypatch):
+    monkeypatch.setattr(gw._ff, "SET_BUNDLES_TOTAL", len(_SD_A) + len(_SD_B) - 1)
+    run, rec = _sd_kit(monkeypatch)
+    out, err = run()
+    assert err and out["code"] == "refused" and "크기 상한" in out["error"] and not rec["posts"], out
+
+
+def test_SD_DynaForge_의_거절은_낱말과_칸을_그대로_알린다(monkeypatch):
+    run, rec = _sd_kit(monkeypatch, answer=(409, {"error": "pid_shared", "detail": "번호 40 을 두 자리가 씁니다", "slots": ["/세트/a", "/세트/c"]}, "pid_shared: 번호 40 을 두 자리가 씁니다"))
+    out, err = run()
+    assert err and out["code"] == "pid_shared" and "번호 40" in out["error"] and out["slots"] == ["/세트/a", "/세트/c"] and not rec["flushed"], out
+    run, rec = _sd_kit(monkeypatch, answer=(503, {}, "바쁘다"))
+    out, err = run()
+    assert err and out["code"] == "upstream" and out["retry"] is True, out
+
+
+def test_SD_볼_수_없는_세션이면_묶음을_받지_않고_죽은_자격은_새로_받아_다시_보낸다(monkeypatch):
+    run, rec = _sd_kit(monkeypatch)
+    out, err = run(session_id="S7")
+    assert err and out["code"] == "no_session" and not rec["sf"], out
+
+    def late(q, rec):                       # 묶음을 받는 사이에 끝난 자격 — 보낼 때만 401 이다
+        if q.method == "POST" and q.headers["authorization"] == "Bearer tok-1":
+            return httpx.Response(401, json={"detail": "만료"})
+    run, rec = _sd_kit(monkeypatch, hook=late)
+    out, err = run()
+    assert not err and out["session_id"] == "S9" and [n for n, _b in rec["posts"][0][1]][0] == "setconfig.json" and rec["posts"][0][1][1][1] == _SD_B, "다시 보낼 때 파일을 처음부터 읽는다"
+
+
+def test_SD_사람만_부르고_두_앱의_권한이_다_있어야_한다(monkeypatch):
+    for kw, code in (({"service": {"job": "auto-pipeline"}}, "forbidden"), ({"user": ""}, "no_identity"), ({"allowed": lambda k: k != "step-forge"}, "forbidden"),
+                     ({"allowed": lambda k: k != "dyna-forge"}, "forbidden")):
+        run, rec = _sd_kit(monkeypatch, **kw)
+        out, err = run()
+        assert err and out["code"] == code and not rec["sf"] and not rec["df"], (kw, out)
+    run, rec = _sd_kit(monkeypatch)
+    for bad in ({"project_id": "../x"}, {"session_id": ""}, {"config_id": "a/b"}, {"choices": ["x"]}):
+        out, err = run(**bad)
+        assert err and out["code"] == "bad_args" and not rec["sf"] and not rec["df"], (bad, out)
+
+
+def test_SD_도구는_DynaForge_가_켠_덱을_짓는_판일_때만_보이고_쓰기로_막힌다(monkeypatch):
+    name = gw.SET_TO_DF_TOOL.name
+    seen = lambda: name in {t.name for t in gw._local_tools()}  # noqa: E731
+    monkeypatch.setitem(gw.REST, "dyna-forge", {})
+    monkeypatch.setitem(gw.REST, "step-forge", {})
+    monkeypatch.setattr(gw, "route", {})
+    assert not seen(), "옛 DynaForge 면 늘 실패하는 도구다"
+    monkeypatch.setattr(gw, "route", {"build_set_deck": ("heax-kooremapper_mcp", "build_set_deck")})
+    monkeypatch.setattr(gw, "exposed_tools", [_tool("build_set_deck")])
+    assert seen() and name in _gate_call(monkeypatch, "/tools-map")[1]["map"]
+    assert name in json.dumps(json.loads(asyncio.run(gw._list_tool_apps({"app": "_gateway", "include_tools": True})).content[0].text))
+    monkeypatch.delitem(gw.REST, "step-forge")
+    assert not seen()
+    t = gw.SET_TO_DF_TOOL
+    assert gw._readonly_denial(t.name, {}).startswith("read_only: ") and not gw._routine_read(t, "_gateway", t.name)
+    assert all(p.get("description") for p in t.input_schema["properties"].values())
 
 
 # ── 부품 앱이 포털 중계로 부르는 REST 다리(HWAXPortal docs/forge-cad FC-35) ─────────────────────────────────────────

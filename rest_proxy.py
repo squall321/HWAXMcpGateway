@@ -8,9 +8,12 @@ not in the published revoked-jti denylist), then forwards `/api/<site>/<path>` t
 site's REST base injecting the site's OWN service credential. Sub-sites are never changed.
 """
 
+import json
 import logging
 import os
+import re
 import time
+from urllib.parse import quote, unquote
 
 import anyio
 import httpx
@@ -56,6 +59,36 @@ class PatExpired(Exception):
     """서명은 맞는데 수명이 끝난 토큰 — 틀린 토큰(None)과 가른다."""
 
 
+# StepForge 의 POST 가운데 이 다리가 여는 것(HWAXPortal docs/forge-cad FC-35) — 부품 앱이 포털 중계로 부른다. 나머지 POST 는 그대로 닫혀 있다.
+#   read    목록 · 이름을 본문으로 받아 POST 일 뿐 남기는 것이 없다. 읽기 전용 토큰도 된다
+#   export  그 파트의 STEP 을 산출물로 남긴다. 읽기 전용 토큰은 안 된다
+#   person  상세를 세트에 등록한다. 부르는 사람의 서명 단언을 실어 보내고, 못 받으면 보내지 않는다(서비스 자격으로 쓰지 않는다)
+_STEP_FORGE_POSTS = (
+    (re.compile(r"api/part-history"), "read"),
+    (re.compile(r"api/projects/[^/]+/part-location"), "read"),
+    (re.compile(r"api/projects/[^/]+/export-part-step"), "export"),
+    (re.compile(r"api/projects/[^/]+/details"), "person"),
+)
+_READ_BODY_MAX = 256 * 1024      # read · export 의 본문(JSON) 상한 — 경로 목록과 이름뿐이다
+
+
+def opened_post(site: str, method: str, path: str) -> str | None:
+    """이 요청이 위 표의 POST 인가 — read | export | person, 아니면 None."""
+    if site != "step-forge" or method.upper() != "POST":
+        return None
+    return next((kind for at, kind in _STEP_FORGE_POSTS if at.fullmatch(path.strip("/"))), None)
+
+
+def leaves_base(path: str) -> bool:
+    """경로가 그 사이트의 주소 밖으로 나가나 — `..` 마디가 있으면 참. httpx 가 `..` 를 접으므로 허브처럼 한 주소에 앱이 여럿이면
+    그 사이트에 실은 자격이 다른 앱의 주소로 간다. 앞단이 한 번 더 풀 수 있어 %2e 로 적은 것도 본다."""
+    for _ in range(4):
+        if ".." in re.split(r"[/\\]", path):
+            return True
+        path = unquote(path)
+    return False
+
+
 def credential_mode(conf: dict) -> str:
     """이 사이트를 **누구 명의로** 부르는가. `per_user` | `inject` | `none`.
 
@@ -99,8 +132,8 @@ def allowed_methods(conf: dict) -> list[str] | None:
     # plat:aidatahub 를 함의한다)이 변경 op 를 그대로 부를 수 있었다.
     #
     # ⚠ `delegate` · `write_paths`(StepForge — HWAXPortal docs/core-link §5)는 여기서 열지 않는다. 그 쓰기는 MCP 다리(`gateway._rest_call`)만
-    # 부르는 사람의 서명 단언을 실어 보낸다. 이 프록시(`/api/<site>/`)는 단언을 싣지 않으므로 그런 사이트도 GET · HEAD 그대로다 — 열면 서비스
-    # 토큰(inject)으로 쓰기가 나간다.
+    # 부르는 사람의 서명 단언을 실어 보낸다. 이 프록시(`/api/<site>/`)는 위 `_STEP_FORGE_POSTS` 의 넷만 따로 열고(쓰기 하나는 단언과 함께)
+    # 그 밖은 GET · HEAD 그대로다 — 메서드째 열면 서비스 토큰(inject)으로 쓰기가 나간다.
     return None if credential_mode(conf) == "per_user" else ["GET", "HEAD"]
 
 class PortalPatVerifier:
@@ -157,11 +190,16 @@ class PortalPatVerifier:
 
 
 class RestProxy:
-    def __init__(self, rest_conf: dict, portal_conf: dict, audit, allow=None, mint=None, deny_text=None, proofs=None, forget=None):
+    def __init__(self, rest_conf: dict, portal_conf: dict, audit, allow=None, mint=None, deny_text=None, proofs=None, forget=None,
+                 person=None, person_forget=None):
         # `forget(app_id, email, tok)` — per_user 사이트가 우리가 실은 토큰을 401 로 거절하면 그 토큰을 캐시에서 버린다(gateway._forget_user_pat,
         # HWAXPortal docs/request-1027 HG-04). 흘려보낸 본문이라 안에서 다시 보내지 않는다 — 응답에 X-Gateway-Token-Evicted 를 달아
         # 게이트웨이 자신의 401(PAT 거절)과 가른다. 호출자가 다시 보내면 새 토큰으로 간다.
         self.forget = forget
+        # `person(app_id, email) -> (헤더, 단언)` — 사람 명의로만 여는 쓰기(_STEP_FORGE_POSTS 의 person)에 싣는다. 없으면 그 경로는 503 이다.
+        # `person_forget(app_id, email, 단언)` — 위층이 401 · 403 으로 거절한 단언을 캐시에서 버린다(다시 보내지는 않는다 — 쓰기다).
+        self.person = person
+        self.person_forget = person_forget
         # `proofs(app_id, email, pat_groups) -> {헤더: 값}` — per_user 사이트에 실을 소속 · plat 증명(gateway._rest_proofs). MCP 경로와
         # 같은 규칙을 게이트웨이에서 주입받는다. 없으면 싣지 않는다(앱은 범위 토큰 없음으로 본다 — 닫힌 쪽).
         self.proofs = proofs
@@ -231,6 +269,9 @@ class RestProxy:
         ip = getattr(request.client, "host", None)
         # 감사의 도구 칸 — 토큰 없이도 보낼 수 있는 줄이라 요청이 정한 길이를 그대로 싣지 않는다(검토 1차).
         what = f"{request.method[:10]} /{path[:200]}"
+        if leaves_base(path):
+            self.audit(what, site, False, "path leaves the site", 0, ip=ip)
+            return JSONResponse({"error": "bad path", "detail": "경로에 `..` 를 쓸 수 없다."}, status_code=400)
         auth = request.headers.get("authorization", "")
         token = auth[7:].strip() if auth[:7].lower() == "bearer " else ""
         if not token:
@@ -260,7 +301,8 @@ class RestProxy:
         # 아직 호출 0건이라, 닫아도 깨지는 사용처가 없다).
         # inject 가 없는 사이트는 권한 상승이 없으므로 종전대로 둔다.
         allowed = allowed_methods(conf)
-        if allowed is not None and request.method.upper() not in {m.upper() for m in allowed}:
+        opened = opened_post(site, request.method, path)
+        if opened is None and allowed is not None and request.method.upper() not in {m.upper() for m in allowed}:
             self.audit(what, site, False, "method not allowed", 0,
                        caller=who, ip=ip, via="pat")
             return JSONResponse(
@@ -270,7 +312,7 @@ class RestProxy:
                 status_code=405)
 
         # 읽기 전용 PAT(scopes 에 read 만)는 GET · HEAD 만 — MCP 의 rest_call 과 같은 규칙(HWAXPortal docs/followups-1017 결정 5).
-        if is_read_only(claims) and request.method.upper() not in ("GET", "HEAD"):
+        if is_read_only(claims) and request.method.upper() not in ("GET", "HEAD") and opened != "read":
             self.audit(what, site, False, "read-only", 0, caller=who, ip=ip, via="pat")
             return JSONResponse({"error": "read-only token",
                                  "detail": "읽기 전용 토큰(scopes 에 read 만)은 GET · HEAD 만 부른다."}, status_code=403)
@@ -294,7 +336,8 @@ class RestProxy:
                         pass
                 return JSONResponse({"error": f"forbidden: {site}", "detail": detail}, status_code=403)
 
-        url = conf["base"].rstrip("/") + "/" + path.lstrip("/")
+        # 풀린 경로를 다시 적는다 — 그대로 이으면 이름에 든 `?` · `#` · `%` 가 질의 · 조각 · 다른 글자로 읽혀 엉뚱한 주소가 된다.
+        url = conf["base"].rstrip("/") + "/" + quote(path.lstrip("/"), safe="/:@!$&'()*+,;=~")
         _skip = _HOP | _NEVER_FORWARD
         headers = {k: v for k, v in request.headers.items() if k.lower() not in _skip}
         email = str(claims.get("email") or "").strip().lower()
@@ -329,6 +372,40 @@ class RestProxy:
         elif mode == "inject":
             headers[conf["inject"]["header"]] = conf["inject"]["value"]  # the site's OWN service credential
         headers["x-forwarded-user"] = email                # identity hint (site may ignore)
+        asserted = None
+        if opened == "person":
+            dlg = str(conf.get("delegate") or "")
+            if not email:
+                return JSONResponse({"error": "PAT 에 이메일이 없다", "detail": f"{site} 의 이 쓰기는 본인 명의로만 간다."}, status_code=401)
+            try:
+                if self.person is None or not dlg:
+                    raise RuntimeError(f"rest.{site}.delegate 가 없다(STEPFORGE_SSO_SECRET 을 적고 provision-config.sh 를 다시 돌린다)")
+                header, asserted = await self.person(dlg, email)
+            except Exception as e:  # noqa: BLE001
+                self.audit(what, site, False, f"assertion: {e!r}", 0, caller=who, ip=ip, via="pat")
+                return JSONResponse({"error": "assertion unavailable", "detail": f"{email} 명의의 서명을 받지 못했다 — {str(e)[:300]}"},
+                                    status_code=503)
+            headers[header] = asserted
+        sent = None
+        if opened in ("read", "export"):
+            sent, no = b"", None
+            async for chunk in request.stream():
+                sent += chunk
+                if len(sent) > _READ_BODY_MAX:
+                    break
+            try:
+                asked = json.loads(sent) if len(sent) <= _READ_BODY_MAX else None
+            except ValueError:
+                asked = None
+            if len(sent) > _READ_BODY_MAX:
+                no = (413, "body too large", f"본문은 {_READ_BODY_MAX // 1024} KB 까지다.")
+            elif not isinstance(asked, dict):
+                no = (400, "bad body", "본문은 JSON 객체여야 한다.")
+            elif asked.get("store_zones"):       # part-location 이 남기는 단 하나 — 이 다리는 읽기만 연다
+                no = (405, "method not allowed for this path", "store_zones 는 구역을 저장한다 — 여기서는 읽기만 된다.")
+            if no:
+                self.audit(what, site, False, no[1], 0, caller=who, ip=ip, via="pat")
+                return JSONResponse({"error": no[1], "detail": no[2]}, status_code=no[0])
         # ⚠ **요청도 응답도 버퍼링하지 않는다.** 종전엔 `await request.body()` 가 업로드 전량을 메모리에 받았고
         #   응답도 `up.content` 로 통째였다 — 2GB k파일이 이 경로로 못 가던 확정 원인이고(2026-09-24 적대 검토),
         #   result.zip 을 받으면 게이트웨이가 그만큼 부풀었다. 요청은 request.stream() 을 그대로 흘리고,
@@ -340,7 +417,7 @@ class RestProxy:
         try:
             # 같은 키를 여러 번 준 쿼리(`?tags=a&tags=b`)를 접지 않는다 — dict() 는 마지막 값만 남겼다.
             req = self._client.build_request(request.method, url, params=request.query_params.multi_items(),
-                                             content=_body(), headers=headers)
+                                             content=_body() if sent is None else sent, headers=headers)
             up = await self._client.send(req, stream=True)
         except (httpx.ReadTimeout, httpx.WriteTimeout, httpx.PoolTimeout):
             # 느린 것과 안 닿는 것을 가른다(rest_call 과 같은 자세) — 연결 시간 초과(ConnectTimeout)는 아래 502 다. 응답 머리가 온 뒤의
@@ -356,6 +433,8 @@ class RestProxy:
         evicted = mode == "per_user" and up.status_code == 401 and self.forget is not None
         if evicted:
             self.forget(str(conf["per_user"]), email, tok)
+        if asserted is not None and up.status_code in (401, 403) and self.person_forget is not None:
+            self.person_forget(str(conf["delegate"]), email, asserted)
         self.audit(what, site, up.status_code < 400, None,
                    round((time.monotonic() - t0) * 1000), caller=who, ip=ip, via="pat",
                    note="token-evicted" if evicted else None)

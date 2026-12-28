@@ -45,7 +45,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 # 메서드 허용 규칙의 정본. REST 프록시 라우트와 MCP 다리가 **같은 함수**를 봐야 한다.
 # (rest_proxy 는 gateway 를 import 하지 않으므로 이 방향은 순환이 아니다.)
 from rest_proxy import (EXPIRED_BODY, JWKS_TIMEOUT_S, REST_PROXY_UPSTREAM_TIMEOUT_S, PatExpired, allowed_methods, credential_mode,
-                        is_read_only)
+                        is_read_only, leaves_base)
 import design_chain as _dc                # 설계 후보 사슬의 표와 걸음(HWAXPortal docs/cad-revision-loop HB-RL4) — 표준 라이브러리만 읽는다
 import forge_files as _ff                  # 부품 앱의 파일 고르기 · 풀기(HWAXPortal docs/forge-transfer) — 표준 라이브러리만 읽는다
 import usage_rollup as _usage_rollup    # 이용 통계 창구의 셈(/usage-rollup) — 표준 라이브러리만 읽는 모듈이다(이 파일을 읽지 않는다)
@@ -7055,6 +7055,9 @@ async def _rest_call(args: dict) -> types.CallToolResult:
         return _rest_text({"error": f"forbidden: {site}", "detail": _deny_text(site, groups)})
     if not path:
         return _rest_text({"error": "path 가 비었다", "detail": "rest_catalog 로 경로를 먼저 확인하라."})
+    if leaves_base(path):
+        _audit(f"rest_call {method} {_clip(path, 200)}", site, False, "path leaves the site", 0, caller=caller)
+        return _rest_text({"error": "bad path", "status": 400, "detail": "경로에 `..` 를 쓸 수 없다."})
     if not path.startswith("/"):
         path = "/" + path
     allowed = allowed_methods(conf)
@@ -15187,6 +15190,13 @@ def _forget_rest_assertion(app_id: str, kind: str, subject: str, tok: str) -> No
         _REST_ASSERTIONS.pop((app_id, kind, subject), None)
 
 
+async def _rest_person(app_id: str, email: str) -> tuple[str, str]:
+    """REST 다리(`/api/<site>/`)가 사람 명의 쓰기에 실을 (헤더, 단언) — MCP 다리(`_rest_call`)와 같은 기계다."""
+    if app_id not in REST_SSO:
+        raise RuntimeError(f"rest_sso.{app_id} 설정이 없다(STEPFORGE_SSO_SECRET)")
+    return REST_SSO[app_id].get("token_header") or "X-Heax-Sso-Assertion", await _rest_assertion(app_id, "e", email)
+
+
 # ── 포털 PAT 건네기 — 위임 발급 응답의 `portal_pat_wanted` 에 토큰 교환을 대신 건다(HWAXPortal docs/risk-credentials §4.2·C-2) ──
 # 리스크 앱은 사람이 시작한 잡을 그 사람의 포털 PAT 로만 돌린다(U-3). Claude 로 온 사람은 그 PAT 를 앱에 등록한 적이 없다 — 그래서
 # 앱이 바란다고 하면, 호출자가 **직접 낸** 포털 PAT 를 증거로 포털 `POST /auth/pat/exchange` 에서 같은 사람의 더 좁은 PAT 를 받아
@@ -18503,7 +18513,8 @@ def main():
     if REST:
         from rest_proxy import RestProxy
         proxy = RestProxy(REST, PORTAL, _audit, allow=_rest_allowed, mint=_rest_mint, deny_text=_rest_deny_text,
-                          proofs=_rest_proofs, forget=_forget_user_pat)
+                          proofs=_rest_proofs, forget=_forget_user_pat, person=_rest_person,
+                          person_forget=lambda app_id, email, tok: _forget_rest_assertion(app_id, "e", email, tok))
         star.router.routes[:0] = proxy.routes()
         log.info("REST proxy enabled: %d sites (%s)", len(REST), ", ".join(REST))
     for app in _portal_pat_misconfigured():

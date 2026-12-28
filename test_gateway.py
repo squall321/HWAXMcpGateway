@@ -23130,3 +23130,127 @@ def test_FT_도구는_부품_앱과_받는_다리가_있을_때만_보이고_쓰
     for t in (gw.FORGE_TO_SF_TOOL, gw.FORGE_TO_DF_TOOL):
         assert gw._readonly_denial(t.name, {}).startswith("read_only: "), "안쪽에서 앱 REST 로 바로 넣으니 들머리에서 막는다"
         assert not gw._routine_read(t, "_gateway", t.name) and all(p.get("description") for p in t.input_schema["properties"].values())
+
+
+# ── 부품 앱이 포털 중계로 부르는 REST 다리(HWAXPortal docs/forge-cad FC-35) ─────────────────────────────────────────
+# step-forge 는 허브 서비스 자격(inject)을 싣는 사이트다. 여는 POST 는 넷뿐이고, 등록 하나는 부르는 사람의 단언이 있어야 나간다.
+_LINK_SITE = {"base": "https://hub.test/apps/step_forge", "inject": {"header": "Authorization", "value": "Bearer hub"}, "delegate": "step_forge"}
+
+
+def _link(monkeypatch, path, *, method="POST", body=b"{}", scopes=("upload",), conf=None, site="step-forge", status=200, person="ok", query=b""):
+    """`/api/<site>/<path>` 한 번 → (응답, 위층이 받은 요청 | None, 그 본문, 버린 단언, 감사 줄)."""
+    from starlette.requests import Request
+    got, gone = [], []
+
+    async def upstream(req):
+        got.append((req, await req.aread()))
+        return httpx.Response(status, json={"ok": True})
+
+    async def assertion(app_id, email):
+        if person != "ok":
+            raise RuntimeError(person)
+        return "X-Heax-Sso-Assertion", f"sfsso_{app_id}_{email}"
+    p = rest_proxy.RestProxy({site: conf or _LINK_SITE}, {"audience_ok": [site]}, gw._audit, person=assertion,
+                             person_forget=lambda *a: gone.append(a))
+    p._verify = lambda token, s: {"sub": "S-1", "email": "U@corp.com", "jti": "j", "groups": [], "scopes": list(scopes)}
+    p._revoked_set = _noop_async(set())
+    p._client = _REAL_ASYNC_CLIENT(transport=httpx.MockTransport(upstream))
+    parts = [{"type": "http.request", "body": body, "more_body": False}]
+
+    async def receive():
+        return parts.pop(0) if parts else {"type": "http.disconnect"}
+    resp = asyncio.run(p.handle(Request({
+        "type": "http", "method": method, "path": f"/api/{site}/{path}", "query_string": query, "client": ("203.0.113.5", 0),
+        "headers": [(b"authorization", b"Bearer me"), (b"content-type", b"application/json"), (b"x-heax-sso-assertion", b"sfsso_stolen")],
+        "path_params": {"site": site, "path": path}}, receive)))
+    req, sent = got[0] if got else (None, None)
+    return resp, req, sent, gone, _rows()[-1]
+
+
+@pytest.mark.parametrize("path", ["../../other_app/api/x", "api/../../../api/admin", "api/%2e%2e/%2e%2e/other", "api/%252e%252e/x", "api\\..\\x", ".."])
+def test_주소가_사이트_밖으로_나가는_경로는_보내지_않는다(monkeypatch, path):
+    """httpx 가 `..` 를 접는다 — 막지 않으면 허브 서비스 자격이 실린 채 같은 허브의 다른 앱 주소로 간다."""
+    resp, req, _sent, _gone, row = _link(monkeypatch, path, method="GET")
+    assert resp.status_code == 400 and req is None and row["error"] == "path leaves the site"
+
+
+@pytest.mark.parametrize("path", ["../../other_app/api/x", "/api/%2e%2e/%2e%2e/x"])
+def test_rest_call_도_사이트_밖으로_나가는_경로를_거절한다(_rest, monkeypatch, path):
+    monkeypatch.setattr(gw, "REST", {"step-forge": _LINK_SITE})
+    monkeypatch.setattr(gw, "_request_groups", lambda: [])
+    monkeypatch.setattr(gw, "_backend_allowed", lambda s, g: True)
+    monkeypatch.setattr(gw.httpx, "AsyncClient", lambda **kw: pytest.fail("보내면 안 된다"))
+    out = asyncio.run(gw._rest_call({"site": "step-forge", "path": path}))
+    assert json.loads(out.content[0].text)["error"] == "bad path"
+
+
+def test_점이_든_이름은_그대로_가고_특수문자는_다시_적어_보낸다(monkeypatch):
+    _r, req, *_ = _link(monkeypatch, "api/projects/p..1/files/a#b?c%2.step", method="GET", query=b"q=1&q=2")
+    assert str(req.url) == "https://hub.test/apps/step_forge/api/projects/p..1/files/a%23b%3Fc%252.step?q=1&q=2"
+    _r, req, *_ = _link(monkeypatch, "api/projects/과제/tree", method="GET")
+    assert req.url.raw_path == b"/apps/step_forge/api/projects/%EA%B3%BC%EC%A0%9C/tree"
+
+
+@pytest.mark.parametrize("path, read_only", [("api/part-history", True), ("api/projects/p1/part-location", True), ("api/projects/p1/export-part-step", False)])
+def test_StepForge_의_읽는_POST_셋만_열고_읽기_토큰은_남기는_것이_없는_둘까지다(monkeypatch, path, read_only):
+    resp, req, sent, _gone, row = _link(monkeypatch, path, body=b'{"part": "A"}')
+    assert resp.status_code == 200 and sent == b'{"part": "A"}' and req.headers["authorization"] == "Bearer hub"
+    assert "x-heax-sso-assertion" not in req.headers and req.headers["x-forwarded-user"] == "u@corp.com" and row["ok"]
+    resp, req, *_ = _link(monkeypatch, path, scopes=("read",))
+    assert (resp.status_code, req is not None) == ((200, True) if read_only else (403, False))
+
+
+@pytest.mark.parametrize("path, method", [("api/projects/p1/export-step", "POST"), ("api/projects/p1/part-location/x", "POST"), ("api/part-history", "PUT"),
+                                          ("api/projects/a/b/details", "POST"), ("api/projects/p1", "DELETE"), ("api/onto-link", "POST")])
+def test_표에_없는_쓰기는_그대로_405_다(monkeypatch, path, method):
+    resp, req, *_ = _link(monkeypatch, path, method=method)
+    assert resp.status_code == 405 and req is None
+
+
+def test_다른_사이트의_같은_경로는_열리지_않는다(monkeypatch):
+    resp, req, *_ = _link(monkeypatch, "api/part-history", site="ai-data-hub", conf={"base": "http://upstream.invalid"})
+    assert resp.status_code == 405 and req is None
+
+
+@pytest.mark.parametrize("body, code", [(b'{"store_zones": true}', 405), (b'{"store_zones": "true"}', 405), (b'{"store_zones": false}', 200),
+                                        (b"[1]", 400), (b"{", 400), (b'{"a": "' + b"x" * 300_000 + b'"}', 413)],
+                         ids=["true", "글자", "false", "목록", "깨짐", "큼"])
+def test_읽는_POST_는_본문을_보고_구역_저장을_막는다(monkeypatch, body, code):
+    resp, req, *_ = _link(monkeypatch, "api/projects/p1/part-location", body=body)
+    assert resp.status_code == code and (req is not None) == (code == 200)
+
+
+def test_상세_등록은_부르는_사람의_단언을_실어_본문을_그대로_흘린다(monkeypatch):
+    resp, req, sent, gone, row = _link(monkeypatch, "api/projects/p1/details", body=b"zip-bytes", status=201)
+    assert resp.status_code == 201 and sent == b"zip-bytes" and not gone and row["ok"]
+    assert req.headers.get_list("x-heax-sso-assertion") == ["sfsso_step_forge_u@corp.com"], "부르는 쪽이 실어 온 단언은 버리고 게이트웨이가 받은 것만 간다"
+    assert req.headers["authorization"] == "Bearer hub"
+
+
+def test_상세_등록은_단언이_없으면_보내지_않고_읽기_토큰도_안_된다(monkeypatch):
+    resp, req, _s, _g, row = _link(monkeypatch, "api/projects/p1/details", person="창구가 답하지 않는다")
+    assert resp.status_code == 503 and req is None and row["error"].startswith("assertion: ")
+    resp, req, *_ = _link(monkeypatch, "api/projects/p1/details", conf={k: v for k, v in _LINK_SITE.items() if k != "delegate"})
+    assert resp.status_code == 503 and req is None, "서비스 자격으로 내려가 쓰지 않는다"
+    resp, req, *_ = _link(monkeypatch, "api/projects/p1/details", scopes=("read",))
+    assert resp.status_code == 403 and req is None
+
+
+@pytest.mark.parametrize("status, dropped", [(401, True), (403, True), (400, False), (413, False)])
+def test_위층이_단언을_거절하면_캐시에서_버린다(monkeypatch, status, dropped):
+    resp, _req, _s, gone, _row = _link(monkeypatch, "api/projects/p1/details", status=status)
+    assert resp.status_code == status and gone == ([("step_forge", "u@corp.com", "sfsso_step_forge_u@corp.com")] if dropped else [])
+
+
+def test_사람_단언은_MCP_다리와_같은_기계에서_받는다(monkeypatch):
+    seen = []
+
+    async def mint(app_id, kind, subject):
+        seen.append((app_id, kind, subject))
+        return "sfsso_x"
+    monkeypatch.setattr(gw, "_rest_assertion", mint)
+    monkeypatch.setattr(gw, "REST_SSO", {"step_forge": {}})
+    assert asyncio.run(gw._rest_person("step_forge", "u@corp.com")) == ("X-Heax-Sso-Assertion", "sfsso_x") and seen == [("step_forge", "e", "u@corp.com")]
+    monkeypatch.setattr(gw, "REST_SSO", {})
+    with pytest.raises(RuntimeError, match="STEPFORGE_SSO_SECRET"):
+        asyncio.run(gw._rest_person("step_forge", "u@corp.com"))

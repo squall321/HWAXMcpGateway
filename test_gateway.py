@@ -23676,6 +23676,26 @@ def test_AM_원장에서_읽은_바이트를_그대로_서명해_나른다(monke
     assert not any(x in json.dumps(out) for x in ("tok-", "hub-svc", sig))
 
 
+def test_AM_배포_정보는_승인한_개정이_올라온_과제의_것이다(monkeypatch):
+    asked = []
+
+    async def design(pid, cid=""):
+        asked.append((pid, cid))
+        return (_dz("D"), "") if pid == "N2" else (None, "StepForge 에 적힌 배포 정보가 없다")
+    monkeypatch.setattr(gw, "_sf_design", design)
+    took = (201, {"session_id": "S9", "created": True, "ledger": True, "design": {"lines": 1}}, "받았습니다")
+    run, rec = _am_kit(monkeypatch, receipt=_am_receipt(step_project_id="N2"), answer=took)
+    out, err = run()
+    (_h, _b, files), = rec["posts"]
+    assert not err and asked == [("N2", "")] and out["design"] == {"lines": 1} and json.loads(files["design.json"]) == _dz("D"), "장부의 과제(P1)에 묻지 않는다"
+    for rc, kw, why in ((_am_receipt(step_project_id="N2"), {}, "받지 않는다"), (_am_receipt(step_project_id="N3"), {"answer": took}, "적힌 배포 정보가 없다"),
+                        (_am_receipt(), {"answer": took}, "과제가 적혀 있지 않다")):
+        run, rec = _am_kit(monkeypatch, receipt=rc, **kw)
+        out, err = run()
+        assert not err and out["session_id"] == "S9" and out["design"]["lines"] == 0 and why in out["design"]["why"], "모델은 간다"
+        assert ("design.json" in rec["posts"][0][2]) is (why == "받지 않는다"), out
+
+
 @pytest.mark.parametrize("kw, seen", [
     ({"model": b"{}"}, "명세의 지문"), ({"deck": b"*KEYWORD\n"}, "덱의 지문"),
     ({"receipt": _am_receipt(schema="cadreceipt/2")}, "cadreceipt/1 꼴"), ({"receipt": b"<html>"}, "cadreceipt/1 꼴"), ({"receipt": _am_receipt(targets={})}, "cadreceipt/1 꼴"),

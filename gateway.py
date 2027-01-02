@@ -10469,6 +10469,7 @@ async def _set_to_dynaforge(a: dict) -> types.CallToolResult:
 #  · 두 파일의 지문을 받는 도중에 재고 하나라도 receipt 와 다르면 아무것도 보내지 않는다.
 #  · 같은 승인이면 DynaForge 가 앞의 세션을 준다 — 끊긴 뒤 다시 불러도 둘이 되지 않는다.
 #  · 넣은 뒤 receipt 를 한 번 더 읽는다. 나르는 사이에 더 새로운 개정이 선택됐으면 그렇다고 말한다(세션은 지우지 않는다).
+#  · 배포 정보는 승인한 개정이 올라온 새 과제(receipt 의 step_project_id)의 것이다. 앞 과제의 차수를 붙이지 않는다.
 SF_APPROVED = "/api/cad-reviews/{review_id}/models/{sha256}/{file}"
 SF_APPROVED_LIST = "list_approved_models"       # 승인한 모델의 목록 — 이 도구에 줄 두 값이 여기서 나온다
 APPROVED_TO_DF_TOOL = types.Tool(
@@ -10540,6 +10541,8 @@ async def _approved_to_dynaforge(a: dict) -> types.CallToolResult:
                 _ff.same_digest("명세", got, sha)
                 deck, n_deck, got = await pull("model.k", "덱을", _ff.FILE_MAX)
                 _ff.same_digest("덱", got, rec["deck_sha256"])
+                of = str(rec.get("step_project_id") or "")
+                ddoc, dwhy = await _sf_design(of) if of else (None, "승인 기록에 새 개정의 과제가 적혀 있지 않다")
 
                 async def post(stale: bool) -> httpx.Response:
                     for f in (model, deck):
@@ -10547,7 +10550,7 @@ async def _approved_to_dynaforge(a: dict) -> types.CallToolResult:
                     return await cli.post(f"{io.base.rsplit('/', 1)[0]}/approved-models", data={"name": name} if name else {},
                                           headers={**await io._headers(stale=stale), RECEIPT_PROOF_HEADER: _receipt_proof(sso["secret"], caller, raw)},
                                           files=[("receipt", ("receipt.json", raw, "application/json")), ("model", ("model.json", model, "application/json")),
-                                                 ("deck", ("model.k", deck, "application/octet-stream"))])
+                                                 ("deck", ("model.k", deck, "application/octet-stream")), *([_design_part(ddoc)] if ddoc else [])])
                 r = await post(False)
                 if r.status_code == 401:                             # 받는 동안 자격이 끝났을 수 있다 — 같은 승인은 두 번 받지 않아 다시 보내도 된다
                     r = await post(True)
@@ -10594,7 +10597,7 @@ async def _approved_to_dynaforge(a: dict) -> types.CallToolResult:
         nxt = f"나르는 사이에 더 새로운 개정이 선택됐다 — 이 세션은 앞 개정의 모델이라고 사람에게 말하고, {SF_APPROVED_LIST} 로 지금 것을 찾는다. " + nxt
     return done(True, **{k: data.get(k) for k in ("session_id", "created", "ledger", "review_id", "project_id", "revision_id", "approved_sha256") if data.get(k) is not None},
                 files=(data.get("files") if isinstance(data.get("files"), list) else [])[:FORGE_SHOW], parts=len(rec["targets"]), bytes=n_model + n_deck,
-                still_current=still, **({"still_current_why": why} if why else {}), next=nxt)
+                still_current=still, **({"still_current_why": why} if why else {}), design=_design_told(ddoc, dwhy, data, "DynaForge"), next=nxt)
 
 
 # ── 설계 후보 → 설계안 → 이월 → DynaForge 덱 → 해석 → 연구 원장(HWAXPortal docs/cad-revision-loop/hb-rl4-design.md · 결정 RL-D41) ──────────

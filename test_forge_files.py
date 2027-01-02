@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import json
 import re
 import zipfile
 
@@ -121,3 +122,43 @@ def test_여러_STEP_은_zip_하나로_묶는다():
     with zipfile.ZipFile(ff.pack(files, [])) as z:
         assert z.namelist() == ["a.step", "sub/b.step"] and z.read("sub/b.step") == STEP + b"sub/b.step"
     assert files[0]["file"].read() == STEP + b"a.step", "보낸 뒤에도 처음부터 읽힌다"
+
+
+def design(**top):
+    return json.dumps({"from": [{"platform": "batteryforge", "item": "b_1", "pad": "x" * 9}], **top, "schema": "design/1"}).encode()
+
+
+def test_배포_정보는_같은_이름의_덱과_함께만_온다():
+    z = zipped(**{"a/main.k": DECK, "a/main.design.json": design(), "a/b.k": DECK, "a/b.k.design.json": design(), "design.json": design(), "x.design.json": design()})
+    got, left = ff.unpack(z, "deck", [], incs)
+    assert [g["name"] for g in got] == ["a/main.k", "a/b.k", "a/main.design.json", "a/b.k.design.json"] and left == ["design.json", "x.design.json"]
+    got, left = ff.unpack(zipped(**{"c.step": STEP, "c.design.json": design(pad="y" * ff.DESIGN_MAX)}), "step", [], incs)
+    assert [g["name"] for g in got] == ["c.step"] and left == ["c.design.json"], "너무 큰 것은 두고 온다"
+
+
+def test_배포_정보는_파일_수_상한에_들지_않는다(monkeypatch):
+    monkeypatch.setattr(ff, "FILES_MAX", 2)
+    got, _left = ff.unpack(zipped(**{f"{n}{e}": b for n in "ab" for e, b in ((".k", DECK), (".design.json", design()))}), "deck", [], incs)
+    assert len(got) == 4
+
+
+def test_배포_정보인지는_칸이_뒤에_있어도_안다():
+    long = design(note="n" * ff.HEAD * 2)
+    assert ff.kind_of(io.BytesIO(long)) == "design" and ff.kind_of(io.BytesIO(b'\xef\xbb\xbf {"schema": "setconfig/1"}')) is None
+    assert ff.design_doc(b"\xef\xbb\xbf" + design())["from"][0]["item"] == "b_1"
+
+
+def test_배포_정보의_지문은_첫_파일로_보고_모은_줄은_같은_것을_한_번만_적는다():
+    doc = ff.design_doc(design(deck={"files": [{"file": "a.k", "sha256": "AB"}, {"file": "b.k", "sha256": "cd"}]}))
+    assert ff.design_fits(doc, {"ab"}) and not ff.design_fits(doc, {"cd"}) and ff.design_fits(ff.design_doc(design()), {"zz"}), "지문이 없으면 이름으로만 이은 것이다"
+    assert not ff.design_fits({"from": [], "deck": {"files": ["x"]}}, {"ab"})
+    both = ff.design_join([doc, ff.design_doc(design())])
+    assert len(both["from"]) == 1 and set(both) == {"schema", "from"}
+    raw = ff.design_bytes(both, "dir/a.k", "ab")
+    assert raw == ff.design_bytes(both, "dir/a.k", "ab") and json.loads(raw)["deck"] == {"files": [{"file": "a.k", "sha256": "ab"}]}
+
+
+@pytest.mark.parametrize("raw", [b"", b"[]", b"{", b"\xff", b'{"schema": "design/2", "from": []}', b'{"schema": "design/1"}', b'{"schema": "design/1", "from": [1]}'])
+def test_꼴이_아닌_배포_정보는_까닭을_말한다(raw):
+    with pytest.raises(ff.Bad, match="design/1 꼴이 아니다"):
+        ff.design_doc(raw)

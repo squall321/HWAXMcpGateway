@@ -35,10 +35,59 @@ SET_CONFIG_MAX = 4 * 1024 * 1024
 SET_BUNDLES_TOTAL = 1000 * 1024 * 1024
 SET_BUNDLES_MAX = 200
 SET_DOC_MAX = 8 * 1024 * 1024
+# 배포 정보 design/1 — 어느 과제의 어느 차수로 만든 것인지. 덱과 모양 옆에 두는 글이다(HWAXPortal docs/forge-intake/contract.md 9절)
+DESIGN_EXT = ".design.json"
+DESIGN_MAX = 1024 * 1024
+DESIGN_LINES = 200
 
 
 class Bad(Exception):
     """이 파일 · 주소로는 보낼 수 없다 — (까닭, 자세히)."""
+
+
+def is_design(name: str) -> bool:
+    return name.lower().endswith(DESIGN_EXT)
+
+
+def beside(name: str) -> tuple[str, str]:
+    """그 덱 · 모양 옆에 두는 배포 정보의 이름 — phone.k 면 phone.design.json, 그다음 phone.k.design.json."""
+    return posixpath.splitext(name)[0] + DESIGN_EXT, name + DESIGN_EXT
+
+
+def design_doc(raw: bytes) -> dict:
+    """design/1 글 → 표. 쓸 수 없으면 Bad(까닭) — 부른 쪽은 덱만 옮기고 그 까닭을 답에 적는다."""
+    if len(raw) > DESIGN_MAX:
+        raise Bad("배포 정보 파일이 1 MB를 넘는다")
+    try:
+        doc = json.loads(raw.decode("utf-8-sig"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        doc = None
+    if not isinstance(doc, dict) or doc.get("schema") != "design/1" or not isinstance(doc.get("from"), list) or not all(isinstance(x, dict) for x in doc["from"]):
+        raise Bad("배포 정보 파일이 design/1 꼴이 아니다")
+    if len(doc["from"]) > DESIGN_LINES:
+        raise Bad(f"배포 정보가 {len(doc['from'])}줄이다 — {DESIGN_LINES}줄까지 싣는다")
+    return doc
+
+
+def design_fits(doc: dict, shas: set[str]) -> bool:
+    """이 배포 정보가 지금 옮기는 파일의 것인가 — 적힌 첫 지문(주 덱 · 모양)으로 본다. 지문을 적지 않았으면 이름으로만 이은 것이라 True 다."""
+    at = next((doc[k] for k in ("deck", "shape") if isinstance(doc.get(k), dict)), None)
+    rows = at.get("files") if at is not None else None
+    if not isinstance(rows, list) or not rows:
+        return True
+    return isinstance(rows[0], dict) and str(rows[0].get("sha256") or "").lower() in shas
+
+
+def design_join(docs: list[dict]) -> dict:
+    """요청에 함께 싣는 design/1 하나 — 줄을 차례로 모으고 같은 줄은 한 번만. 묶음과 한 요청에 가므로 지문 칸은 적지 않는다."""
+    once = {json.dumps(x, ensure_ascii=False, sort_keys=True): x for d in docs for x in d["from"]}
+    return {"schema": "design/1", "from": list(once.values())}
+
+
+def design_bytes(doc: dict, name: str = "", sha256: str = "") -> bytes:
+    """design/1 → 파일 바이트. name 과 sha256 을 주면 옆 파일의 지문(deck.files)을 적는다. 같은 내용이면 늘 같은 바이트다."""
+    out = {"schema": "design/1", **({"deck": {"files": [{"file": posixpath.basename(name), "sha256": sha256}]}} if name else {}), "from": doc["from"]}
+    return json.dumps(out, ensure_ascii=False, sort_keys=True).encode()
 
 
 def app_path(app: str, raw) -> str:
@@ -66,9 +115,13 @@ def told_name(disposition: str, path: str) -> str:
 
 
 def kind_of(f) -> str | None:
-    """받은 바이트의 종류 — zip · step · deck, 모르면 None. 파일은 처음으로 되감는다."""
+    """받은 바이트의 종류 — zip · step · deck · design(배포 정보), 모르면 None. 파일은 처음으로 되감는다."""
     f.seek(0)
     head = f.read(HEAD)
+    if head.removeprefix(b"\xef\xbb\xbf").lstrip().startswith(b"{"):
+        head += f.read(DESIGN_MAX)                       # schema 칸이 줄들 뒤에 있을 수 있다
+        f.seek(0)
+        return "design" if re.search(rb'"schema"\s*:\s*"design/1"', head) else None
     f.seek(0)
     if head.startswith(b"PK\x03\x04"):
         return "zip"
@@ -101,6 +154,7 @@ def _rel(name: str) -> str | None:
 
 def unpack(f, want: str, tmps: list, includes) -> tuple[list[dict], list[str]]:
     """zip 에서 want(step · deck)만 푼다 → ([{name, file, bytes, sha256}], 두고 온 이름들). 덱이면 *INCLUDE 가 가리키는 다른 확장자 파일도 데려온다.
+    푼 파일 옆의 배포 정보(design/1)도 데려온다 — 1 MB 를 넘으면 두고 온다.
     includes(파일) — 그 덱의 *INCLUDE 이름들."""
     try:
         z = zipfile.ZipFile(f)
@@ -120,7 +174,7 @@ def unpack(f, want: str, tmps: list, includes) -> tuple[list[dict], list[str]]:
     taken, seen, total = [], set(todo), 0
     while todo:
         name = todo.pop(0)
-        if len(taken) >= FILES_MAX:
+        if not is_design(name) and sum(not is_design(x["name"]) for x in taken) >= FILES_MAX:
             raise Bad(f"옮길 파일이 {FILES_MAX}개를 넘는다", "묶음 대신 파일 주소를 골라 준다")
         out = tempfile.TemporaryFile()
         tmps.append(out)
@@ -137,7 +191,12 @@ def unpack(f, want: str, tmps: list, includes) -> tuple[list[dict], list[str]]:
         total += size
         n, sha = digest(out)
         taken.append({"name": name, "file": out, "bytes": n, "sha256": sha})
-        if want == "deck":
+        if name.lower().endswith(ext):
+            side = next((s for s in beside(name) if s in named and s not in seen and named[s].file_size <= DESIGN_MAX), None)
+            if side:
+                seen.add(side)
+                todo.append(side)
+        if want == "deck" and not is_design(name):
             for inc in includes(out):
                 rel = _rel(posixpath.join(posixpath.dirname(name), inc))
                 for cand in (rel, _rel(inc)):

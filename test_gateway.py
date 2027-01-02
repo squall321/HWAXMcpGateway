@@ -22264,7 +22264,8 @@ def test_RL_D41_후보에서_덱까지_한_부름에_잇고_파생은_그_사람
         assert json.loads(form["linked_cad"]) == plan["cad"]["new"] and form["rebind"] == "geometric" and form["name"].startswith("[설계안] main-"), form
         assert "dev_rev" not in form, "개발 단계는 앞 세션 것을 물려받는다"
         assert [f for n, f, _c in parts if n == "files"] == ["fragment_3.k"]
-    assert all(h["authorization"] == "Bearer tok-1" and h["x-forwarded-user"] == "a@x.com" for _m, _p, h in app.http)
+    sent = [(p, h) for _m, p, h in app.http if not p.endswith("/design")]
+    assert sent and all(h["authorization"] == "Bearer tok-1" and h["x-forwarded-user"] == "a@x.com" for _p, h in sent)
     assert all(m[:2] == ("kooremapper_mcp", "a@x.com") for m in app.mints)
     again = _decks(chain_id=out["chain_id"])
     assert again["rows"] == out["rows"] and app.n("run_job") == 1 and len(app.derives) == 2, "다 된 사슬은 앱을 다시 부르지 않는다"
@@ -23325,6 +23326,154 @@ def test_SD_도구는_DynaForge_가_켠_덱을_짓는_판일_때만_보이고_�
     t = gw.SET_TO_DF_TOOL
     assert gw._readonly_denial(t.name, {}).startswith("read_only: ") and not gw._routine_read(t, "_gateway", t.name)
     assert all(p.get("description") for p in t.input_schema["properties"].values())
+
+
+# ── 배포 정보 design/1 이 덱 · 모양과 함께 간다(HWAXPortal docs/forge-intake 9절) ─────────────────────────────────────────────────────
+# 받는 앱이 그 칸을 아는 판이면 답에 design {lines} 을 적는다. 옛 판은 칸을 그냥 지나친다 — 그때 갔다고 말하지 않는지를 본다.
+def _dz(label="C", **top):
+    return {"schema": "design/1", "from": [{"platform": "batteryforge", "item": "b_31", "name": "배터리", "version": 3, "revision": {"label": label}, "releases": []}], **top}
+
+
+def _dz_raw(data=None, label="C", key="deck"):
+    return json.dumps(_dz(label, **({key: {"files": [{"file": "x", "sha256": hashlib.sha256(data).hexdigest()}]}} if data is not None else {})), ensure_ascii=False).encode()
+
+
+def _dz_hub(answer):
+    """StepForge 의 design 주소에만 답하는 갈고리 — answer(경로) 는 응답이나 None."""
+    seen = []
+
+    def hook(q, _rec=None):
+        if q.url.host == "hub.test" and q.url.path.endswith("/design"):
+            seen.append(q.url.path.removeprefix("/apps/step_forge/api/projects/"))
+            return answer(seen[-1]) if callable(answer) else answer
+    return hook, seen
+
+
+def _dz_form(body: bytes) -> dict:
+    return json.loads(body.split(b'name="design"', 1)[1].split(b"\r\n\r\n", 1)[1].split(b"\r\n--", 1)[0])
+
+
+def test_DZ_켠_세트의_배포_정보는_구성의_것이고_받은_앱이_말한_만큼만_갔다고_한다(monkeypatch):
+    hook, seen = _dz_hub(httpx.Response(200, json=_dz(deck={"files": []})))
+    made = {"session_id": "S9", "job_id": "J9", "state": "draft", "created": True, "on": []}
+    run, rec = _sd_kit(monkeypatch, hook=hook, answer=(201, {**made, "design": {"lines": 1}}, "짓습니다"))
+    out, err = run()
+    (body, files), = rec["posts"]
+    assert not err and seen == ["P1/set-configs/C1/design"] and out["design"] == {"lines": 1}, out
+    assert files[-1][0] == "design.json" and json.loads(files[-1][1]) == _dz(), "지문을 모르는 요청이라 deck 칸을 싣지 않는다"
+    run, rec = _sd_kit(monkeypatch, hook=hook, answer=(201, made, "짓습니다"))
+    out, err = run()
+    assert not err and out["design"]["lines"] == 0 and "받지 않는다" in out["design"]["why"], "옛 DynaForge"
+    run, rec = _sd_kit(monkeypatch, hook=hook, answer=(200, {"session_id": "S1", "state": "off", "created": False, "on": []}, "원본"))
+    assert "design" not in run()[0], "지은 덱이 없다"
+
+
+@pytest.mark.parametrize("resp, seen", [
+    (httpx.Response(404, json={"detail": "Not Found"}), "주소가 없다"), (httpx.Response(500), "HTTP 500"), (httpx.Response(200, json={"schema": "design/1", "from": []}), "적힌 배포 정보가 없다"),
+    (httpx.Response(200, text="<html>"), "design/1 꼴이 아니다"), (httpx.Response(200, json={"schema": "design/1", "from": [{}] * 201}), "200줄까지"),
+    (httpx.Response(200, content=b'{"x": "' + b"a" * (1 << 20) + b'"}'), "1 MB"),
+])
+def test_DZ_배포_정보를_받지_못해도_덱은_가고_까닭을_말한다(monkeypatch, resp, seen):
+    hook, _seen = _dz_hub(resp)
+    run, rec = _sd_kit(monkeypatch, hook=hook)
+    out, err = run()
+    assert not err and out["session_id"] == "S9" and out["design"]["lines"] == 0 and seen in out["design"]["why"], out
+    assert [n for n, _b in rec["posts"][0][1]][-1].endswith(".zip"), "빈 칸을 보내지 않는다"
+
+
+def test_DZ_이월_파생에는_새_과제의_것을_싣는다(monkeypatch):
+    monkeypatch.setitem(gw.REST, "step-forge", {"base": "http://hub.test/apps/step_forge", "inject": {"header": "Authorization", "value": "Bearer hub-svc"}})
+    asked = []
+
+    async def design(pid, cid=""):
+        asked.append((pid, cid))
+        return _dz("D"), ""
+    monkeypatch.setattr(gw, "_sf_design", design)
+    run, rec, _w = _c2d_kit(monkeypatch, derive=lambda n: httpx.Response(201, json={"data": {"session_id": "S9", "created": True, "state": "final", "design": {"lines": 1}}}))
+    out, err = run()
+    assert not err and asked == [("P2", "")] and out["design"] == {"lines": 1}, "앞 과제(P1)의 차수를 새 덱에 붙이지 않는다"
+    assert [json.loads(c) for n, _f, c in rec["derived"][0] if n == "design"] == [_dz("D")]
+
+
+def test_DZ_세션으로_옮긴_덱과_이월_계획_옆에_지문을_적어_둔다(monkeypatch):
+    asked = []
+
+    async def design(pid, cid=""):
+        asked.append(pid)
+        return _dz(), ""
+    monkeypatch.setattr(gw, "_sf_design", design)
+    run, rec, _w = _a2d_kit(monkeypatch, extra={("fragment", "9"): ("piece.k", b"*KEYWORD\n*END\n")})
+    out, err = run(items=[{"kind": "fragment", "ref": "9"}, {"kind": "kfile"}])
+    assert not err and out["uploaded"] == 2 and out["design"] == {"lines": 1} and set(rec["stored"]) == {"piece.k", "assembled.k", "assembled.design.json"}, "조각에는 붙이지 않는다"
+    side = json.loads(rec["stored"]["assembled.design.json"])
+    assert side == _dz(deck={"files": [{"file": "assembled.k", "sha256": hashlib.sha256(rec["stored"]["assembled.k"]).hexdigest()}]}) and rec["posts"] == 1
+    out, err = run(items=[{"kind": "kfile"}])
+    assert not err and out["skipped"] == 1 and rec["posts"] == 1 and out["design"] == {"lines": 1}, "다시 불러도 같다"
+    rec["stored"]["assembled.design.json"] = b"{}"
+    out, err = run(items=[{"kind": "kfile"}])
+    assert not err and rec["stored"]["assembled.design.json"] == b"{}" and out["design"]["kept"] == ["assembled.design.json"] and out["design"]["lines"] == 0, "덮지 않는다"
+
+    run, rec, _w = _a2d_kit(monkeypatch)
+    out, err = run(carryover_key=_A2D_KEY)
+    assert not err and "새 과제가 적혀 있지 않다" in out["design"]["why"] and len(rec["stored"]) == 4, out
+    real = json.loads
+    monkeypatch.setattr(gw.json, "loads", lambda s, *a, **k: {**d, "cad": {"new": {"project_id": "P3"}}} if isinstance(d := real(s, *a, **k), dict) and d.get("format") else d)
+    asked.clear()
+    run, rec, want = _a2d_kit(monkeypatch)
+    out, err = run(carryover_key=_A2D_KEY)
+    name = f"{out['folder']}/plan.design.json"
+    assert not err and asked == ["P3"] and real(rec["stored"][name])["deck"]["files"] == [{"file": "plan.json", "sha256": hashlib.sha256(want["plan.json"]).hexdigest()}]
+    assert out["uploaded"] == 4 and name not in {f["name"] for f in out["files"]}, "묶음 목록에는 넣지 않는다 — DynaForge 가 계획 옆에서 찾는다"
+
+
+def test_DZ_부품_앱의_덱_옆에_있는_것을_함께_올린다(monkeypatch):
+    z = _ft_zip(**{"d/main.k": _FT_DECK, "d/mat.k": _FT_MAT, "d/main.design.json": _dz_raw(_FT_DECK), "d/other.design.json": _dz_raw(), "d/input.json": "{}"})
+    run, rec = _ft_kit(monkeypatch, served={"/api/z": ("", z), "/api/one.k": ("", _FT_MAT), "/api/design": ("", _dz_raw(_FT_MAT))})
+    out, err = run("df", paths=["/batteryforge/api/z"], session_name="x")
+    assert not err and set(rec["stored"]["S9"]) == {"d/main.k", "d/mat.k", "d/main.design.json"} and out["files_count"] == 2 and out["design"] == {"lines": 1}, out
+    assert out["left_out"] == ["d/other.design.json", "d/input.json"] and json.loads(rec["stored"]["S9"]["d/main.design.json"]) == json.loads(_dz_raw(_FT_DECK))
+    out, err = run("df", paths=["/batteryforge/api/one.k", "/batteryforge/api/design"], session_name="y", folder="one")
+    assert not err and {n.rsplit("/", 1)[-1] for n in rec["stored"]["S9"]} == {"one.k", "one.design.json"}, "따로 받은 것은 덱의 이름을 따른다"
+    out, err = run("df", paths=["/batteryforge/api/one.k"], session_name="z")
+    assert not err and out["design"] == {"why": "그 앱이 배포 정보를 함께 주지 않았다", "lines": 0}, out
+    out, err = run("df", paths=["/batteryforge/api/design"], session_name="w")
+    assert err and out["code"] == "refused" and "덱이 없다" in out["error"], out
+
+
+def test_DZ_다른_덱의_것이면_올리지_않고_덱은_간다(monkeypatch):
+    run, rec = _ft_kit(monkeypatch, served={"/api/one.k": ("", _FT_MAT), "/api/design": ("", _dz_raw(_FT_DECK))})
+    out, err = run("df", paths=["/batteryforge/api/one.k", "/batteryforge/api/design"], session_name="y")
+    assert not err and set(rec["stored"]["S9"]) == {"one.k"} and out["design"]["lines"] == 0 and "지문" in out["design"]["why"], out
+
+
+def test_DZ_부품_앱의_모양은_과제의_폼_칸으로_간다(monkeypatch):
+    served = {"/api/a.step": ("", _FT_STEP), "/api/design": ("", _dz_raw(_FT_STEP, key="shape"))}
+    run, rec = _ft_kit(monkeypatch, served=served)
+    out, err = run("sf", paths=["/batteryforge/api/a.step", "/batteryforge/api/design"], project_name="x")
+    path, body = rec["made"][0]
+    assert not err and path == "/intake" and _dz_form(body) == _dz() and out["files_count"] == 1, out
+    assert out["design"]["lines"] == 0 and "StepForge 판은 배포 정보를 받지 않는다" in out["design"]["why"], "답에 design 이 없으면 갔다고 말하지 않는다"
+
+    def hook(q, _rec):
+        if q.url.host == "hub.test" and q.method == "POST":
+            return httpx.Response(200, json={"project_id": "P1", "design": {"lines": 1}})
+    run, rec = _ft_kit(monkeypatch, served=served, hook=hook)
+    out, err = run("sf", paths=["/batteryforge/api/a.step", "/batteryforge/api/design"], project_id="P1")
+    assert not err and out["design"] == {"lines": 1}, out
+    run, rec = _ft_kit(monkeypatch, served=served)
+    out, err = run("sf", paths=["/batteryforge/api/a.step"], project_name="x")
+    assert not err and b'name="design"' not in rec["made"][0][1], out
+
+
+def test_DZ_덱을_등록할_때_지문이_맞는_것만_싣는다(monkeypatch):
+    deck = {"model.k": _D2S_B}
+    run, rec, _f = _d2s_kit(monkeypatch, files={**deck, "model.design.json": _dz_raw(_D2S_B)})
+    out, err = run()
+    assert not err and [json.loads(c) for n, _f, c in rec["posted"][0] if n == "design"] == [_dz()] and "받지 않는다" in out["design"]["why"], out
+    for files, why in (({**deck, "model.design.json": _dz_raw(_D2S_A)}, "지문이 이 덱과 다르다"), (deck, "배포 정보 파일이 없다"), ({**deck, "model.k.design.json": b"{"}, "꼴이 아니다")):
+        run, rec, _f = _d2s_kit(monkeypatch, files=files)
+        out, err = run()
+        assert not err and out["deck_id"] and "design" not in {n for n, _f, _c in rec["posted"][0]} and out["design"]["lines"] == 0 and why in out["design"]["why"], out
 
 
 # ── 부품 앱이 포털 중계로 부르는 REST 다리(HWAXPortal docs/forge-cad FC-35) ─────────────────────────────────────────

@@ -8348,6 +8348,60 @@ def _df_folder_ok(folder: str) -> bool:
     return 0 < len(parts) <= 4 and all(_DF_SEG.fullmatch(p) for p in parts)
 
 
+# 배포 정보 design/1(HWAXPortal docs/forge-intake/contract.md 9절) — 어느 과제의 어느 차수로 만든 덱인지가 덱 · 모양과 함께 간다. 함께 가는 것이 덱을 멈추지
+# 않는다. 받지 못했거나 꼴이 틀렸으면 덱만 옮기고 답의 design 에 몇 줄이 갔는지와 가지 않은 까닭을 적는다.
+async def _sf_design(project_id: str, config_id: str = "") -> tuple[dict | None, str]:
+    """StepForge 과제(구성을 주면 그 구성)의 배포 정보 → (design/1, 까닭). 보낼 줄이 없으면 (None, 까닭)이고 예외를 내지 않는다."""
+    conf = REST.get(SF_REST_SITE)
+    if not conf or credential_mode(conf) != "inject":
+        return None, f"StepForge 다리가 설정되지 않아 배포 정보를 받지 못했다(게이트웨이 rest.{SF_REST_SITE} 의 inject)"
+    url = f"{str(conf['base']).rstrip('/')}/api/projects/{quote(project_id, safe='')}" + (f"/set-configs/{quote(config_id, safe='')}" if config_id else "") + "/design"
+    who = _request_user()
+    hdrs = {"accept": "application/json", conf["inject"]["header"]: conf["inject"]["value"], **({"x-forwarded-user": who} if who else {})}
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0), follow_redirects=False) as cli:
+            r = await cli.get(url, headers=hdrs)
+        if r.status_code in (404, 405):
+            return None, "StepForge 에 배포 정보를 내주는 주소가 없다(옛 판이거나 그 과제가 없다)"
+        if r.status_code != 200:
+            return None, f"StepForge 가 배포 정보를 주지 않았다(HTTP {r.status_code})"
+        doc = _ff.design_doc(r.content)
+    except _ff.Bad as e:
+        return None, str(e.args[0])
+    except httpx.HTTPError as e:
+        return None, f"StepForge 에서 배포 정보를 받지 못했다({type(e).__name__})"
+    return (doc, "") if doc["from"] else (None, "StepForge 에 적힌 배포 정보가 없다")
+
+
+def _design_part(doc: dict) -> tuple[str, tuple[str, bytes, str]]:
+    return "design", ("design.json", _ff.design_bytes(doc), "application/json")
+
+
+def _design_told(doc: dict | None, why: str, answer, app: str) -> dict:
+    """답에 싣는 design — 몇 줄이 갔나. 받는 앱이 답에 design 을 적지 않으면 그 칸을 모르는 옛 판이라 갔다고 말하지 않는다."""
+    if doc is None:
+        return {"lines": 0, "why": why}
+    got = answer.get("design") if isinstance(answer, dict) else None
+    if not isinstance(got, dict):
+        return {"lines": 0, "why": f"지금의 {app} 판은 배포 정보를 받지 않는다 — 덱과 모양만 옮겼다"}
+    n = got.get("lines")
+    return {"lines": n if type(n) is int else len(doc["from"]), **({"why": str(got["why"])[:200]} if got.get("why") else {})}
+
+
+def _design_sides(sides: list[dict], have: dict[str, str]) -> tuple[list[dict], dict]:
+    """세션에 올릴 배포 정보 파일 [{name, raw, lines}] → (올릴 것, 답에 싣는 design). 다른 내용이 이미 있으면 덮지 않고 그대로 둔다."""
+    send, kept, lines = [], [], 0
+    for s in sides:
+        sha = hashlib.sha256(s["raw"]).hexdigest()
+        if s["name"] in have and have[s["name"]].lower() != sha:
+            kept.append(s["name"])
+            continue
+        lines += s["lines"]
+        if s["name"] not in have:
+            send.append({**s, "sha256": sha})
+    return send, {"lines": lines, **({"kept": kept[:DF_XFER_SHOW], "why": "세션에 다른 배포 정보 파일이 이미 있어 그대로 두었다"} if kept else {})}
+
+
 async def _sf_fetch_into(dl: str, project_id: str, kind: str, ref: str, out) -> dict:
     """StepForge download_artifact 조각을 끝까지 받아 out(이진 파일)에 쓴다 → {filename, kind, ref, bytes, sha256}. 조각마다 file_sha256 이 처음과
     같아야 하고, 끝에 잰 sha256 · 바이트가 맞아야 한다. 실패는 _SteUploadAbort(까닭)."""
@@ -8504,7 +8558,7 @@ async def _artifact_to_dynaforge(a: dict) -> types.CallToolResult:
         # ① 받기 — 전부 받아 지문을 맞춘 뒤에야 올린다(반쪽 묶음을 세션에 남기지 않는다)
         try:
             if key:
-                _plan, staged = await _co_stage(dl, project_id, key, tmps)
+                plan, staged = await _co_stage(dl, project_id, key, tmps)
                 plan_key = staged[0]["sha256"][:12]          # 계약 §1 plan_key — DynaForge 파생 연산과 같은 자리 이름(DF-RL1)
                 folder = folder or f"carryover/{plan_key}"
             else:
@@ -8514,6 +8568,14 @@ async def _artifact_to_dynaforge(a: dict) -> types.CallToolResult:
         targets = [f"{folder}/{s['name']}" if folder else s["name"] for s in staged]
         if len(set(targets)) != len(targets):
             return done(False, error="옮길 파일의 세션 이름이 겹친다", detail="items 의 filename 으로 이름을 가른다")
+        # 옆에 둘 배포 정보 — 이월 묶음이면 plan.json 옆에 새 과제의 것(앞 과제의 것이 아니다), 그 밖이면 덱(kfile)마다
+        new = (plan.get("cad") or {}).get("new") if key and isinstance(plan.get("cad"), dict) else None
+        of = str((new if isinstance(new, dict) else {}).get("project_id") or "") if key else project_id
+        mains = [(s, t) for i, (s, t) in enumerate(zip(staged, targets)) if (i == 0 if key else items[i]["kind"] == "kfile")]
+        ddoc, dwhy = await _sf_design(of) if of and mains else (None, "계획에 새 과제가 적혀 있지 않다" if mains else "")
+        sides = [{"name": _ff.beside(t)[0], "raw": _ff.design_bytes(ddoc, t, s["sha256"]), "lines": len(ddoc["from"])} for s, t in mains] if ddoc else []
+        sides = [x for x in sides if x["name"] not in targets]
+        design = {"lines": 0, "why": dwhy} if dwhy else None
         total = sum(s["bytes"] for s in staged)
 
         # ② 그 사람의 DynaForge 자격 — 서비스 자격으로 조용히 내려가지 않는다
@@ -8558,10 +8620,13 @@ async def _artifact_to_dynaforge(a: dict) -> types.CallToolResult:
                         return done(False, error="세션의 같은 자리에 다른 파일이 있다 — 하나도 올리지 않았다", conflicts=conflicts[:DF_XFER_SHOW],
                                     detail="다른 folder 를 주거나 그 파일을 지운 뒤 다시 부른다(DynaForge 는 같은 이름을 <이름>_1 로 바꿔 넣어 계획이 "
                                            "가리키는 이름이 깨진다)")
-                    if uploaded:
+                    if sides:
+                        sides, design = _design_sides(sides, have)
+                    if uploaded or sides:
                         for s, _t in uploaded:
                             s["file"].seek(0)
-                        r = await cli.post(base, headers=hdrs, files=[("files", (t, s["file"], "application/octet-stream")) for s, t in uploaded])
+                        r = await cli.post(base, headers=hdrs, files=[*(("files", (t, s["file"], "application/octet-stream")) for s, t in uploaded),
+                                                                      *(("files", (x["name"], x["raw"], "application/json")) for x in sides)])
                         if r.status_code not in (200, 201):
                             return done(False, error="DynaForge 가 파일을 받지 않았다", status=r.status_code, detail=_df_detail(r))
                         _cache_flush_backend(DF_XFER_BACKEND)      # REST 로 바로 넣었다 — get_session 이 옮기기 전 파일 목록을 주지 않게(RL-D39)
@@ -8605,7 +8670,7 @@ async def _artifact_to_dynaforge(a: dict) -> types.CallToolResult:
         nxt = f"DynaForge 세션 {session_id} 의 {folder or '맨 위'} 에 있다 — {run_op} 의 args 에 그 파일 이름(폴더 포함)을 준다"
     return done(True, session_id=session_id, folder=folder or None, uploaded=len(uploaded), skipped=len(skipped), bytes=total,
                 files=listed[:DF_XFER_SHOW], truncated=len(listed) > DF_XFER_SHOW,
-                **({"plan": f"{folder}/plan.json", "plan_key": plan_key} if key else {}),
+                **({"plan": f"{folder}/plan.json", "plan_key": plan_key} if key else {}), **({"design": design} if design else {}),
                 **({"file_ids": file_ids} if derive_op else {}), next=nxt)
 
 
@@ -9044,6 +9109,20 @@ async def _dynaforge_deck_to_step_forge(a: dict) -> types.CallToolResult:
                 fl += [(SF_DECK_FIELDS["includes"], (rel.rsplit("/", 1)[-1], f, "application/octet-stream")) for rel, f, _n, _s in staged[1:]]
                 form = {SF_DECK_FIELDS["include_paths"]: [rel for rel, _f, _n, _s in staged[1:]],
                         SF_DECK_FIELDS["source_kind"]: "dynaforge_session", SF_DECK_FIELDS["session_id"]: session_id}
+                side = next((n for n in _ff.beside(deck) if n in files), None)
+                ddoc, dwhy = None, "세션의 덱 옆에 배포 정보 파일이 없다"
+                if side:
+                    resp = await cli.get(f"{dbase}/{int(files[side]['id'])}/download", headers=dh) if int(files[side].get("size_bytes") or 0) <= _ff.DESIGN_MAX else None
+                    try:
+                        if resp is None or resp.status_code != 200:
+                            raise _ff.Bad("배포 정보 파일을 받지 못했다" if resp is not None else "배포 정보 파일이 1 MB를 넘는다")
+                        ddoc = _ff.design_doc(resp.content)
+                        if not _ff.design_fits(ddoc, {staged[0][3]}):
+                            raise _ff.Bad("배포 정보 파일의 지문이 이 덱과 다르다")
+                    except _ff.Bad as e:
+                        ddoc, dwhy = None, str(e.args[0])
+                if ddoc:
+                    form["design"] = _ff.design_bytes(_ff.design_join([ddoc])).decode()
                 no = await _deck_service_gate(cli, sess_url, dh, project_id) if svc is not None else None     # 받는 동안 바뀌었을 수 있다
                 if no:
                     return done(False, code=no[0], error=no[1], **({"status": no[2]} if no[2] else {}))
@@ -9081,7 +9160,7 @@ async def _dynaforge_deck_to_step_forge(a: dict) -> types.CallToolResult:
                f"{watch}(project_id=<새 개정>, deck_id='{got['deck_id']}')로 본다")
     return done(True, project_id=project_id, deck_id=got["deck_id"], reused=bool(got.get("reused")), sha256=str(got.get("sha256") or "")[:12] or None,
                 main=main_rel, includes=incs[:DF_XFER_SHOW], includes_count=len(incs), truncated=len(incs) > DF_XFER_SHOW, bytes=sent,
-                **({"carryover_jobs": jobs[:DF_XFER_SHOW]} if jobs else {}), next=nxt)
+                **({"carryover_jobs": jobs[:DF_XFER_SHOW]} if jobs else {}), design=_design_told(ddoc, dwhy, got, "StepForge"), next=nxt)
 
 
 # ── DynaForge 리포트 핫스폿 → StepForge CAD 수정안(HWAXPortal docs/cad-revision-loop HB-RL4 · 계약 §9 · 결정 RL-D39) ─────────────────────
@@ -9320,8 +9399,10 @@ async def _co_derive(cli, sess_url: str, headers: dict, staged: list[dict], proj
     for s in staged:
         s["file"].seek(0)
     form = {"linked_cad": json.dumps({"project_id": project_id}), "rebind": "geometric", **{k: v for k, v in extra.items() if v}}
+    design, why = await _sf_design(project_id)           # 새 과제의 것이다 — 앞 세션의 차수를 물려받으면 앞 차수의 배포 번호가 새 덱에 붙는다
     files = [("plan", ("plan.json", staged[0]["file"], "application/json"))]
     files += [("files", (s["name"], s["file"], "application/octet-stream")) for s in staged[1:]]
+    files += [_design_part(design)] if design else []
     r = await cli.post(f"{sess_url}/derive", headers=headers, data=form, files=files)
     try:
         body = r.json()
@@ -9332,7 +9413,7 @@ async def _co_derive(cli, sess_url: str, headers: dict, staged: list[dict], proj
         word = str(got.get("error") or "")
         code = "upstream" if _http_again(r.status_code) else (word if re.fullmatch(r"[a-z_]{3,40}", word) else "refused")
         raise _DeriveRefused(code, r.status_code, _df_detail(r))
-    return got
+    return {**got, "design": _design_told(design, why, got, "DynaForge")}
 
 
 def _http_again(status: int) -> bool:
@@ -9431,7 +9512,7 @@ async def _carryover_to_dynaforge(a: dict) -> types.CallToolResult:
                 pass
     _cache_flush_backend(DF_XFER_BACKEND)
     return done(True, session_id=str(got["session_id"]), prior_session_id=prior, created=bool(got.get("created")), state=got.get("state"),
-                job_state=got.get("job_state"), **_co_new_parts(plan), **({"off_place": off} if off else {}), files_count=len(staged), bytes=total)
+                job_state=got.get("job_state"), **_co_new_parts(plan), **({"off_place": off} if off else {}), files_count=len(staged), bytes=total, design=got["design"])
 
 
 # ── DynaForge 덱 · StepForge 산출물 → 계산 클러스터 입력 영역(HWAXPortal docs/cad-revision-loop · 결정 RL-D46) ─────────────────────────────
@@ -9806,8 +9887,8 @@ async def _forge_fetch(app: str, paths: list, want: str, tmps: list) -> tuple[li
                     raise _ff.Bad(f"받은 묶음에 {word} 없다({name[:80]})", f"안에 든 것 — {', '.join(rest[:10])[:300]}")
                 got += some
                 left += rest
-            elif kind == want:
-                ext = _ff.STEP_EXT if want == "step" else _ff.DECK_EXT
+            elif kind in (want, "design"):
+                ext = (_ff.DESIGN_EXT,) if kind == "design" else _ff.STEP_EXT if want == "step" else _ff.DECK_EXT
                 name += "" if name.lower().endswith(ext) else ext[0]          # 받는 두 앱은 확장자로 종류를 가린다
                 size, sha = await anyio.to_thread.run_sync(_ff.digest, f)
                 got.append({"name": name, "file": f, "bytes": size, "sha256": sha})
@@ -9815,11 +9896,30 @@ async def _forge_fetch(app: str, paths: list, want: str, tmps: list) -> tuple[li
                 raise _ff.Bad(f"받은 파일이 {word} 아니다({name[:80]})", "그 앱의 도구가 파일의 내려받기 주소로 알려 준 것을 준다")
             if sum(x["bytes"] for x in got) > _ff.TOTAL_MAX:
                 raise _ff.Bad("크기 상한을 넘는다 — 하나도 보내지 않았다(파일마다 512 MB · 합 2 GB)")
+    if not any(not _ff.is_design(x["name"]) for x in got):
+        raise _ff.Bad(f"받은 것에 {word} 없다", "배포 정보만 보낼 수는 없다 — 그것과 함께 둘 파일의 주소도 준다")
     once: dict[str, dict] = {}
     for x in got:
         if once.setdefault(x["name"], x)["sha256"] != x["sha256"]:
             raise _ff.Bad(f"이름이 같고 내용이 다른 파일이 둘이다({x['name'][:80]})", "나눠서 부른다")
     return list(once.values()), left
+
+
+def _forge_designs(got: list[dict]) -> tuple[list[dict], list[tuple[str, dict]], str]:
+    """받은 것에서 배포 정보를 가른다 → (옮길 파일들, [(이름, design/1)], 쓰지 않은 까닭). 꼴이 틀렸거나 지문이 함께 온 파일과 다르면 쓰지 않는다."""
+    mains, docs, why = [x for x in got if not _ff.is_design(x["name"])], [], ""
+    shas = {x["sha256"] for x in mains}
+    for x in got:
+        if _ff.is_design(x["name"]):
+            try:
+                x["file"].seek(0)
+                doc = _ff.design_doc(x["file"].read(_ff.DESIGN_MAX + 1))
+                if not _ff.design_fits(doc, shas):
+                    raise _ff.Bad("배포 정보 파일의 지문이 함께 온 파일과 다르다")
+                docs.append((x["name"], doc))
+            except _ff.Bad as e:
+                why = str(e.args[0])
+    return mains, docs, why or ("" if docs else "그 앱이 배포 정보를 함께 주지 않았다")
 
 
 async def _forge_send(tool: types.Tool, a: dict, want: str, site: str, targets: tuple[str, str], put) -> types.CallToolResult:
@@ -9883,6 +9983,9 @@ async def _forge_to_step_forge(a: dict) -> types.CallToolResult:
             raise _dc.Refused("bad_args", "run 은 parse · pipeline · none 가운데 하나다")
         api = f"{str(conf['base']).rstrip('/')}/api/projects"
         hdrs = {"accept": "application/json", conf["inject"]["header"]: conf["inject"]["value"], "x-forwarded-user": caller}
+        got, docs, dwhy = _forge_designs(got)
+        design = _ff.design_join([d for _n, d in docs]) if docs else None
+        form = {"design": _ff.design_bytes(design).decode()} if design else {}
         async with httpx.AsyncClient(timeout=httpx.Timeout(DF_XFER_TIMEOUT_S, connect=10.0), follow_redirects=False) as cli:
 
             async def ask(method: str, url: str, **kw) -> dict:
@@ -9915,9 +10018,9 @@ async def _forge_to_step_forge(a: dict) -> types.CallToolResult:
             part = {"file": (fname, up, "application/octet-stream")}
             if name:
                 note = f"{_ff.FORGES[app]} 에서 보냄 · " + " · ".join(f"{x['name']} sha256 {x['sha256'][:12]}" for x in got)
-                made = await ask("POST", f"{api}/intake", data={"name": name, "owner": caller, "note": note[:1000], "run": run}, files=part)
+                made = await ask("POST", f"{api}/intake", data={"name": name, "owner": caller, "note": note[:1000], "run": run, **form}, files=part)
             else:
-                made = await ask("POST", f"{api}/{quote(pid, safe='')}/files", files=part)
+                made = await ask("POST", f"{api}/{quote(pid, safe='')}/files", data=form, files=part)
         _cache_flush_backend(STE_UPLOAD_SOURCE)          # REST 로 바로 넣었다 — list_projects 가 넣기 전 목록을 주지 않게
         to = str(made.get("project_id") or pid)
         tool = lambda t: _rt_exposed(STE_UPLOAD_SOURCE, t) or t  # noqa: E731
@@ -9926,7 +10029,8 @@ async def _forge_to_step_forge(a: dict) -> types.CallToolResult:
         else:
             nxt = f"StepForge {tool('run_job')}(project_id='{to}', kind='parse') 로 형상을 읽는다"
         return {"project_id": to, **({"project_name": name, "owner": caller} if name else {}), **({"job_id": made["job_id"]} if made.get("job_id") else {}),
-                "files": [{"name": x["name"], "bytes": x["bytes"], "sha256": x["sha256"][:12]} for x in got[:FORGE_SHOW]], "files_count": len(got), "next": nxt}
+                "files": [{"name": x["name"], "bytes": x["bytes"], "sha256": x["sha256"][:12]} for x in got[:FORGE_SHOW]], "files_count": len(got),
+                "design": _design_told(design, dwhy, made, "StepForge"), "next": nxt}
     return await _forge_send(FORGE_TO_SF_TOOL, a, "step", SF_REST_SITE, ("project_id", "project_name"), put)
 
 
@@ -9942,6 +10046,7 @@ async def _forge_to_dynaforge(a: dict) -> types.CallToolResult:
             raise _dc.Refused("bad_args", f"folder 꼴이 아니다({folder[:60]!r}) — 영숫자로 시작하는 마디 1 ~ 4개를 / 로 나눈다")
         if origin and (sid or not _DF_ID.fullmatch(origin)):
             raise _dc.Refused("bad_args", "origin_session_id 는 새 세션을 만들 때만 주는 DynaForge 세션 id 다")
+        got, docs, dwhy = _forge_designs(got)
         if len(got) == 1 and "/" not in got[0]["name"]:         # 낱개 파일은 아무도 이름으로 부르지 않는다 — DynaForge 가 받는 글자로만 맞춘다
             stem, dot, ext = got[0]["name"].rpartition(".")
             got[0]["name"] = (re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("._-")[:60].rstrip("._-") or app) + dot + ext
@@ -9949,6 +10054,11 @@ async def _forge_to_dynaforge(a: dict) -> types.CallToolResult:
         if odd:
             raise _ff.Bad(f"DynaForge 가 이름을 바꿔 적을 파일이 있다({odd[0][:80]!r}) — 하나도 올리지 않았다", "덱끼리 이름으로 부르므로 바꾸지 않는다. 그 앱에서 영문 · 숫자 이름으로 다시 만든다")
         rows = [(x, f"{folder}/{x['name']}" if folder else x["name"]) for x in got]
+        if len(got) == 1 and len(docs) == 1:                     # 주소를 따로 받은 배포 정보는 이름이 덱과 다를 수 있다 — 짝이 하나뿐이면 덱의 이름을 따른다
+            docs = [(_ff.beside(got[0]["name"])[0], docs[0][1])]
+        sides = [{"name": f"{folder}/{n}" if folder else n, "raw": json.dumps(d, ensure_ascii=False, sort_keys=True).encode(), "lines": len(d["from"])} for n, d in docs
+                 if all(_DF_SEG.fullmatch(p) for p in n.split("/"))]
+        dwhy = dwhy or ("배포 정보 파일의 이름을 DynaForge 가 받지 않는다(영문 · 숫자로 64자 안)" if len(sides) < len(docs) else "")
         io = _ChainIO(caller, groups)
         async with httpx.AsyncClient(timeout=httpx.Timeout(DF_XFER_TIMEOUT_S, connect=10.0), follow_redirects=False) as cli:
 
@@ -9988,12 +10098,14 @@ async def _forge_to_dynaforge(a: dict) -> types.CallToolResult:
             if clash:
                 raise _dc.Refused("file_exists", "세션의 같은 자리에 다른 파일이 있다 — 하나도 올리지 않았다", {"existing": clash[:FORGE_SHOW], "detail": "다른 folder 나 새 세션으로 보낸다"})
             send = [(x, t) for x, t in rows if t not in have]
+            extra, design = _design_sides(sides, have)
             ids: dict[str, object] = {}
-            if send:
+            if send or extra:
                 for x, _t in send:
                     x["file"].seek(0)
                 try:
-                    back = await post(f"{io.base}/{quote(to, safe='')}/files", files=[("files", (t, x["file"], "application/octet-stream")) for x, t in send])
+                    back = await post(f"{io.base}/{quote(to, safe='')}/files", files=[
+                        *(("files", (t, x["file"], "application/octet-stream")) for x, t in send), *(("files", (x["name"], x["raw"], "application/json")) for x in extra)])
                     by = {str(r.get("filename")): r for r in back or [] if isinstance(r, dict)}
                     wrong = [t for x, t in send if t not in by or str(by[t].get("sha256") or x["sha256"]).lower() != x["sha256"]]
                     if wrong:
@@ -10009,7 +10121,7 @@ async def _forge_to_dynaforge(a: dict) -> types.CallToolResult:
         run_op = _rt_exposed(DF_XFER_BACKEND, "run_operation") or "run_operation"
         return {"session_id": to, **({"session_name": name, "visibility": seen} if name else {}), "uploaded": len(send), "skipped": len(rows) - len(send),
                 "files": [{"name": t, "bytes": x["bytes"], "sha256": x["sha256"][:12], **({"file_id": ids[t]} if ids.get(t) is not None else {})} for x, t in rows[:FORGE_SHOW]],
-                "files_count": len(rows), **({"missing_includes": lost[:FORGE_SHOW]} if lost else {}),
+                "files_count": len(rows), "design": {**({"why": dwhy} if dwhy else {}), **design}, **({"missing_includes": lost[:FORGE_SHOW]} if lost else {}),
                 "next": f"DynaForge {_rt_exposed(DF_XFER_BACKEND, 'get_session') or 'get_session'}(session_id='{to}') — 이 덱은 {run_op} 의 args 에 파일 이름으로 준다. 부품 덱을 세트 덱에 넣는 "
                         "것은 operation place_fragment"}
     return await _forge_send(FORGE_TO_DF_TOOL, a, "deck", DF_XFER_SITE, ("session_id", "session_name"), put)
@@ -10139,6 +10251,7 @@ async def _set_to_dynaforge(a: dict) -> types.CallToolResult:
             io = _ChainIO(caller, groups)
             await io._get(f"{quote(sid, safe='')}/files")            # 볼 수 없는 세션이면 1 GB 를 받기 전에 안다
             raw, doc, got = await _set_fetch(pid, cid, caller, tmps)
+            ddoc, dwhy = await _sf_design(pid, str(doc.get("id") or cid))
             pick = {k: v for k, v in (("slots", choices), ("deck_file_id", a.get("deck_file_id")), ("deck_units", a.get("deck_units"))) if v}
             form = {**({"choices": json.dumps(pick, ensure_ascii=False)} if pick else {}), **({"name": name} if name else {})}
             async with httpx.AsyncClient(timeout=httpx.Timeout(DF_XFER_TIMEOUT_S, connect=10.0), follow_redirects=False) as cli:
@@ -10147,7 +10260,8 @@ async def _set_to_dynaforge(a: dict) -> types.CallToolResult:
                     for _sha, f, _n in got:
                         f.seek(0)
                     return await cli.post(f"{io.base}/{quote(sid, safe='')}/set-deck", headers=await io._headers(stale=stale), data=form, files=[
-                        ("config", ("setconfig.json", raw, "application/json")), *(("bundles", (f"{sha[:12]}.zip", f, "application/zip")) for sha, f, _n in got)])
+                        ("config", ("setconfig.json", raw, "application/json")), *(("bundles", (f"{sha[:12]}.zip", f, "application/zip")) for sha, f, _n in got),
+                        *([_design_part(ddoc)] if ddoc else [])])
                 r = await post(False)
                 if r.status_code == 401:                             # 받는 동안 자격이 끝났을 수 있다 — 같은 고름은 두 번 짓지 않아 다시 보내도 된다
                     r = await post(True)
@@ -10198,7 +10312,8 @@ async def _set_to_dynaforge(a: dict) -> types.CallToolResult:
                f"원본과 견주는 것은 {tool('compare_decks')}")
     return done(True, **{k: data.get(k) for k in ("session_id", "file_id", "job_id", "job_state", "state", "created", "base_session_id") if data.get(k) is not None},
                 config=config, cad={"state": built.get("state"), "project_id": built.get("project")}, **rows("on", FORGE_SHOW), **rows("cad_only", FORGE_SHOW),
-                **rows("refit", FORGE_SHOW), bundles=len(got), bytes=size, next=nxt)
+                **rows("refit", FORGE_SHOW), bundles=len(got), bytes=size,
+                **({} if data.get("state") == "off" else {"design": _design_told(ddoc, dwhy, data, "DynaForge")}), next=nxt)
 
 
 # ── 설계 후보 → 설계안 → 이월 → DynaForge 덱 → 해석 → 연구 원장(HWAXPortal docs/cad-revision-loop/hb-rl4-design.md · 결정 RL-D41) ──────────

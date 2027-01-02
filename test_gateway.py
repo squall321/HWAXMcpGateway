@@ -22896,6 +22896,102 @@ def test_RL_D39_덱_지문은_StepForge_원문과_같은_셈이다():
     assert ns["fingerprint"]("덱.k", _HS_SHA, _HS_INC)[0] == gw._deck_fingerprint("덱.k", _HS_SHA, _HS_INC)
 
 
+# ── DynaForge 파트 이용률 → StepForge 경량 창 후보 dynaforge_utilization_to_step_forge(HWAXPortal docs/cad-revision-loop 계약 §9.1 · RL-D51) ──────
+def _ut_row(pid, ratio=0.3, **kw):
+    return {"pid": pid, "ratio": ratio, "quantity": "von_mises", "peak": 100.0, "limit": 300.0, "unit": "MPa", "limit_source": "part_yield",
+            "cases": {"asked": 26, "counted": 26}, "complete": True, "where": {"elem": None, "run": "r1"}, "reason": None, **kw}
+
+
+def _ut_kit(monkeypatch, *, rows=None, decks=None, got=None, fail=()):
+    calls = []
+    decks = [_hs_deck()] if decks is None else decks
+    rows = [_ut_row(4)] if rows is None else rows
+    monkeypatch.setattr(gw, "route", {"df_util": ("heax-kooremapper_mcp", "report_part_utilization"),
+                                      **{n: ("heax-step_forge", n) for n in ("list_decks", "utilization_proposals")}})
+
+    async def body(name, args):
+        calls.append((name, json.loads(json.dumps(args))))
+        if name in fail:
+            return types.CallToolResult(content=[types.TextContent(type="text", text="권한이 없다")], isError=True)
+        if name == "df_util":
+            out = {"report_id": "R1", "kind": "sphere", "available": True, "deck": {"session_id": "S1", "file_id": 3, "sha256": _HS_SHA}, "total": len(rows),
+                   "offset": args["offset"], "rows": rows[args["offset"]:args["offset"] + args["limit"]], "rigid": [9], "notes": [], **(got or {})}
+        elif name == "list_decks":
+            out = {"decks": decks, "more_after": 0}
+        else:
+            out = {"state": "done", "view": args["view"]}
+        return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps(out))], isError=False)
+    monkeypatch.setattr(gw, "_call_tool_body", body)
+
+    def run(**kw):
+        res = asyncio.run(gw._dynaforge_utilization_to_step_forge({"report_id": "R1", "project_id": "P1", **kw}))
+        return json.loads(res.content[0].text), res.is_error
+    return run, calls
+
+
+def test_RL_D51_줄을_고치지_않고_덱만_채워_넘긴다(monkeypatch):
+    rows = [_ut_row(4), _ut_row(5, complete=False), _ut_row(6, None, reason="한계를 모른다")]
+    run, calls = _ut_kit(monkeypatch, rows=rows)
+    out, err = run()
+    assert err is False and (out["sent"], out["total"]) == (3, 3) and "next_offset" not in out and "note" not in out, out
+    name, args = calls[-1]
+    want = {"step_forge_project": "P1", "deck_id": _hs_deck()["deck_id"]}
+    assert name == "utilization_proposals" and args == {"project_id": "P1", "utilization": {"deck": want, "total": 3, "rows": rows}, "view": "summary"}
+    assert out["deck"] == {**want, "main_name": "main.k", "verified": True, "includes_checked": False}
+
+
+def test_RL_D51_이백_줄을_넘으면_한_쪽만_나르고_다음_자리를_말한다(monkeypatch):
+    rows = [_ut_row(i) for i in range(1, 451)]
+    run, calls = _ut_kit(monkeypatch, rows=rows)
+    out, _ = run()
+    assert (out["sent"], out["total"], out["next_offset"]) == (200, 450, 200)
+    out, _ = run(offset=400)
+    assert (out["sent"], out["total"]) == (50, 450) and "next_offset" not in out
+    assert [r["pid"] for r in calls[-1][1]["utilization"]["rows"]][:2] == [401, 402] and calls[-1][1]["utilization"]["total"] == 450
+
+
+def test_RL_D51_파트를_고르면_그_줄_하나와_원래_수를_넘긴다(monkeypatch):
+    run, calls = _ut_kit(monkeypatch, rows=[_ut_row(i) for i in range(1, 451)])
+    out, err = run(pid=430, face="P/x#f1", view="rows", cursor=0)
+    args = calls[-1][1]
+    assert err is False and [r["pid"] for r in args["utilization"]["rows"]] == [430] and args["utilization"]["total"] == 450 and "next_offset" not in out
+    assert (args["pid"], args["face"], args["view"], args["cursor"]) == (430, "P/x#f1", "rows", 0)
+    assert [a["offset"] for n, a in calls if n == "df_util"] == [0, 200, 400], "그 줄이 나올 때까지 쪽을 넘긴다"
+
+
+@pytest.mark.parametrize("kit, args, code", [
+    ({"rows": []}, {}, "no_rows"), ({}, {"pid": 77}, "no_rows"), ({}, {"pid": 9}, "no_rows"), ({"got": {"available": False, "kind": "deep"}}, {}, "no_utilization"),
+    ({"got": {"deck": None}}, {}, "deck_unknown"), ({"decks": []}, {}, "deck_not_registered"), ({"decks": [_hs_deck(), _hs_deck(includes=[])]}, {}, "deck_ambiguous"),
+    ({}, {"deck_id": "0" * 12}, "deck_unknown"), ({}, {"face": "P/x#f1"}, "bad_args"), ({}, {"pid": "x"}, "bad_args"), ({}, {"report_id": "../x"}, "bad_args"),
+    ({"fail": ("df_util",)}, {}, "upstream"), ({"fail": ("list_decks",)}, {}, "upstream"), ({"fail": ("utilization_proposals",)}, {}, "upstream")])
+def test_RL_D51_모르면_까닭을_말하고_후보를_받은_척하지_않는다(monkeypatch, kit, args, code):
+    run, calls = _ut_kit(monkeypatch, **kit)
+    out, err = run(**args)
+    assert err is True and out["code"] == code and "step_forge" not in out, out
+    assert kit.get("fail") == ("utilization_proposals",) or not [n for n, _a in calls if n == "utilization_proposals"]
+    if args.get("pid") == 9:
+        assert out["rigid"] is True and "강체" in out["error"]
+
+
+def test_RL_D51_덱이_같은_바이트가_아니면_말하고_리포트의_말도_옮긴다(monkeypatch):
+    far = _hs_deck(sha="ee" * 32)
+    run, _c = _ut_kit(monkeypatch, decks=[_hs_deck(), far], got={"notes": ["강체를 가르지 못했다"]})
+    out, err = run(deck_id=far["deck_id"])
+    assert err is False and out["deck"]["verified"] is False and out["note"][0] == "강체를 가르지 못했다" and "확인하지 못했다" in out["note"][1]
+
+
+def test_RL_D51_두_앱이_모두_아는_판에서만_읽기_도구로_뜬다(monkeypatch):
+    monkeypatch.setattr(gw, "REST", {"dyna-forge": {"base": "http://df.test"}, "step-forge": {"base": "http://hub.test"}})
+    both = {"u": ("heax-kooremapper_mcp", "report_part_utilization"), "p": ("heax-step_forge", "utilization_proposals")}
+    name = "dynaforge_utilization_to_step_forge"
+    for rt, rest, seen in ((both, None, True), ({"u": both["u"]}, None, False), ({"p": both["p"]}, None, False), (both, {"dyna-forge": {"base": "x"}}, False)):
+        monkeypatch.setattr(gw, "route", rt)
+        if rest is not None:
+            monkeypatch.setattr(gw, "REST", rest)
+        assert (name in {t.name for t in gw._local_tools()}) is seen, rt
+    assert gw.DF_UTIL_TO_SF_TOOL.annotations.read_only_hint is True and name in gw._LOCAL_READ and gw._readonly_denial(name, {}) == ""
+
+
 @pytest.mark.parametrize("which", ["deck", "derive", "artifact"])
 def test_RL_D39_REST_로_바로_넣은_뒤에는_그_앱의_응답_캐시를_비운다(monkeypatch, which):
     """비우지 않으면 list_decks · get_session 이 TTL(300초) 동안 넣기 전 목록을 준다 — 등록하고 곧바로 다시 부르면 「등록 안 됨」 이 된다."""

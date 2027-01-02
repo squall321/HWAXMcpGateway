@@ -21,7 +21,10 @@ from urllib.parse import unquote, urlsplit
 
 # 내려받을 STEP · 덱 주소가 있는 부품 앱. 게이트웨이 백엔드 키 = 포털 시스템 이름 = 주소의 첫 마디. DropForge 는 내주는 파일이 없어 없다
 FORGES = {"packageforge": "PackageForge", "interconnectforge": "InterconnectForge", "thermalforge": "ThermalForge",
-          "magneticsforge": "MagneticsForge", "batteryforge": "BatteryForge", "pcbforge": "PCBForge"}
+          "magneticsforge": "MagneticsForge", "batteryforge": "BatteryForge", "pcbforge": "PCBForge",
+          # 뒤에 더해진 앱 여섯 — 등록한 단품의 모양을 /api/refs/<번호>/shape.step 으로 내준다
+          "displayforge": "DisplayForge", "cameraforge": "CameraForge", "actuatorforge": "ActuatorForge",
+          "speakerforge": "SpeakerForge", "sensorforge": "SensorForge", "shieldingforge": "ShieldingForge"}
 FILE_MAX = 512 * 1024 * 1024
 TOTAL_MAX = 2 * 1024 * 1024 * 1024
 FILES_MAX = 200

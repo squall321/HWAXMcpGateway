@@ -3600,6 +3600,33 @@ APP_META: dict[str, dict] = {
     "virtualdeviceforge": {"label": "VirtualDeviceForge",
                            "description": "사서 쓰는 부품 — 제조사 자료표(데이터시트)에서 옮긴 핀과 전기 값을 찾아 견주고, "
                                           "동작 모델을 시험대에 돌려 보고, 시스템에 꽂을 부품 묶음을 낸다."},
+    "powerforge": {"label": "PowerForge",
+                   "description": "전원 회로 — 전압을 낮추는 변환기(벅)와 전원 리셋의 손실 · 전지 시간 · 꼭대기 전류 · 물결 전압을 계산하고, "
+                                  "설계를 견주고, 시스템에 꽂을 부품 묶음과 고를 부품의 조건표를 낸다."},
+    "displayforge": {"label": "DisplayForge",
+                     "description": "LED 와 화면 패널(OLED · LCD 디스플레이) — 패널의 층 구조를 찾아 읽고, 흐르는 전류와 밝기, 보이는 그림을 "
+                                    "계산하고, 해석 앱이 쓸 층 물성과 부품 묶음을 낸다."},
+    "cameraforge": {"label": "CameraForge",
+                    "description": "카메라 모듈 — 렌즈 · 이미지 센서 · 초점 구동기(VCM) · 홀더를 쌓은 공차, 초점과 심도, 구동기 이동 거리, "
+                                   "떨어뜨렸을 때 렌즈의 움직임을 계산하고 부품 묶음을 낸다."},
+    "actuatorforge": {"label": "ActuatorForge",
+                      "description": "전기를 움직임으로 바꾸는 부품 — 회전 모터 · 진동자(햅틱) · 카메라 초점 구동기의 힘과 움직임을 계산하고, "
+                                     "설계를 견주고, 부품 묶음을 낸다."},
+    "speakerforge": {"label": "SpeakerForge",
+                     "description": "스피커와 리시버 — 전기가 진동판의 움직임과 소리(음압)로 바뀌는 과정을 계산하고, 잰 임피던스 · 음압에 맞추고, "
+                                    "왜곡과 코일 온도를 보고, 부품 묶음을 낸다."},
+    "sensorforge": {"label": "SensorForge",
+                    "description": "센서 모듈 — 받은 온도 · 움직임 센서의 단품과 모듈을 등록하고, 온도 모듈이 공기를 얼마나 빨리 따라가고 "
+                                   "얼마나 틀리는지 계산하고, 부품 묶음을 낸다."},
+    "shieldingforge": {"label": "ShieldingForge",
+                       "description": "전자파 차폐 — 실드캔 · 차폐 시트 · 개스킷 · 접지 접촉이 전자파(EMI)를 얼마나 막는지 계산하고, 보드의 부품을 "
+                                      "덮을 자리를 보고, 부품 묶음을 낸다."},
+    "humanforge": {"label": "HumanForge",
+                   "description": "웨어러블 착용 검토 — 워치 · 링 · 글라스의 CAD 를 인체에 올려 겹침 · 거리 · 접촉 압력을 추정하고, "
+                                  "개정과 실착 기록(착용감 · 불편 부위)을 견준다."},
+    "performanceforge": {"label": "PerformanceForge",
+                         "description": "방열 설계가 성능에 주는 영향 — AP 패키지 · 기판 · 방열 설계를 바꿔 가며 온도와 클럭, 작업이 끝나는 시간을 "
+                                        "추정해 견준다(실기기 점수가 아니다)."},
     "_gateway": {"label": "게이트웨이 공통",
                  "description": "앱·도구 카탈로그와 대화 저장 등 게이트웨이 자체 기능."},
 }
@@ -9917,7 +9944,7 @@ _FORGE_PATHS = {"type": "array", "minItems": 1, "maxItems": FORGE_PATHS_MAX, "it
 FORGE_TO_SF_TOOL = types.Tool(
     name="forge_step_to_step_forge",
     description=(
-        "부품 앱(PackageForge · InterconnectForge · ThermalForge · MagneticsForge · BatteryForge · PCBForge)이 만든 STEP 을 StepForge 과제로 서버끼리 옮긴다 — 파일 "
+        "부품 앱(PackageForge · BatteryForge · CameraForge 등 — 전부는 app 칸의 목록)이 만든 STEP 을 StepForge 과제로 서버끼리 옮긴다 — 파일 "
         "내용이 모델을 지나지 않는다.\n언제 쓰나 — 「이 배터리 · 커넥터 모델을 StepForge 에 올려 줘」. 먼저 그 앱의 도구로 내려받기 주소를 받는다.\n부르는 사람의 권한으로 받고, "
         "새 과제의 담당자로 그 사람을 적는다. StepForge 과제는 StepForge 를 쓰는 사람이 모두 본다. 묶음(zip)이면 STEP 만 골라 넣고 나머지는 left_out 으로 말한다. 같은 이름의 과제가 "
         "있으면 새로 만들지 않고 그 과제를 알려 준다. 내용이 같은 과제가 있으면 그 과제에 배포 정보만 더한다(reused — 바꾼 것이 없으면 why 가 그렇게 말하고, 저장된 것과 다른 칸은 differs 에 있다). project_id 가 null 이고 holding_id 가 오면 StepForge 가 "
@@ -16394,8 +16421,8 @@ async def _call_as_user(b: "_Backend", original: str, arguments: dict, token: st
 # 물고 있어 호출마다 다른 신원이 닿지 않는다 — 그래서 MCP 심의는 늘 서비스 계정 시야로 돌았고,
 # 사용자별 스코프 앱(DynaForge 등)이 "내 것이 하나도 없다" 로 답했다(실측 2026-09-12).
 # 대상 백엔드는 호출당 단발 세션을 연다(핸드셰이크 비용 — 심의는 호출 빈도가 낮아 감당된다).
-# 부품 포지 여섯과 DropForge · SiliconForge · VirtualDeviceForge 는 고친 사람을 이메일로 적고 공유 범위를 사람으로 가른다 — 신원이 없으면 MCP 로는 읽기만 된다(HWAXPortal docs/forge-rollout/rest-credential).
-_IDENTITY_FWD_DEFAULT = "hwax-deliberation,packageforge,interconnectforge,thermalforge,magneticsforge,batteryforge,pcbforge,dropforge,siliconforge,virtualdeviceforge,heax-doc_forge"
+# 부품 포지와 DropForge · HumanForge 는 고친 사람을 이메일로 적고 공유 범위를 사람으로 가른다 — 신원이 없으면 MCP 로는 읽기만 된다(HWAXPortal docs/forge-rollout/rest-credential).
+_IDENTITY_FWD_DEFAULT = "hwax-deliberation,packageforge,interconnectforge,thermalforge,magneticsforge,batteryforge,pcbforge,dropforge,siliconforge,virtualdeviceforge,powerforge,displayforge,cameraforge,actuatorforge,speakerforge,sensorforge,shieldingforge,humanforge,performanceforge,heax-doc_forge"
 IDENTITY_FWD = {k.strip() for k in os.environ.get(
     "IDENTITY_FWD_BACKENDS", _IDENTITY_FWD_DEFAULT).split(",") if k.strip()}
 

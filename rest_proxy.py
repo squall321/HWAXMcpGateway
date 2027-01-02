@@ -64,12 +64,14 @@ class PatExpired(Exception):
 # StepForge 의 POST 가운데 이 다리가 여는 것(HWAXPortal docs/forge-cad FC-35) — 부품 앱이 포털 중계로 부른다. 나머지 POST 는 그대로 닫혀 있다.
 #   read    목록 · 이름을 본문으로 받아 POST 일 뿐 남기는 것이 없다. 읽기 전용 토큰도 된다
 #   export  그 파트의 STEP 을 산출물로 남긴다. 읽기 전용 토큰은 안 된다
-#   person  상세를 세트에 등록한다. 부르는 사람의 서명 단언을 실어 보내고, 못 받으면 보내지 않는다(서비스 자격으로 쓰지 않는다)
+#   person  상세를 세트에 등록한다 · 승인한 개정을 과제의 새 개정으로 올린다 · 반출을 승인한 모델을 맡긴다(approved-model.md). 부르는 사람의 서명 단언을 실어 보내고, 못 받으면 보내지 않는다(서비스 자격으로 쓰지 않는다)
 _STEP_FORGE_POSTS = (
     (re.compile(r"api/part-history"), "read"),
     (re.compile(r"api/projects/[^/]+/part-location"), "read"),
     (re.compile(r"api/projects/[^/]+/export-part-step"), "export"),
     (re.compile(r"api/projects/[^/]+/details"), "person"),
+    (re.compile(r"api/projects/[^/]+/cad-revisions"), "person"),
+    (re.compile(r"api/cad-reviews/[^/]+/models"), "person"),
 )
 _READ_BODY_MAX = 256 * 1024      # read · export 의 본문(JSON) 상한 — 경로 목록과 이름뿐이다
 

@@ -23547,7 +23547,8 @@ def test_StepForge_의_읽는_POST_셋만_열고_읽기_토큰은_남기는_것�
 
 
 @pytest.mark.parametrize("path, method", [("api/projects/p1/export-step", "POST"), ("api/projects/p1/part-location/x", "POST"), ("api/part-history", "PUT"),
-                                          ("api/projects/a/b/details", "POST"), ("api/projects/p1", "DELETE"), ("api/onto-link", "POST")])
+                                          ("api/projects/a/b/details", "POST"), ("api/projects/p1/cad-revisions/x", "POST"), ("api/cad-reviews/rv1/models/abc/receipt", "POST"),
+                                          ("api/cad-reviews/rv1", "POST"), ("api/projects/p1", "DELETE"), ("api/onto-link", "POST")])
 def test_표에_없는_쓰기는_그대로_405_다(monkeypatch, path, method):
     resp, req, *_ = _link(monkeypatch, path, method=method)
     assert resp.status_code == 405 and req is None
@@ -23566,19 +23567,24 @@ def test_읽는_POST_는_본문을_보고_구역_저장을_막는다(monkeypatch
     assert resp.status_code == code and (req is not None) == (code == 200)
 
 
-def test_상세_등록은_부르는_사람의_단언을_실어_본문을_그대로_흘린다(monkeypatch):
-    resp, req, sent, gone, row = _link(monkeypatch, "api/projects/p1/details", body=b"zip-bytes", status=201)
+_PERSON_POSTS = pytest.mark.parametrize("path", ["api/projects/p1/details", "api/projects/p1/cad-revisions", "api/cad-reviews/rv1/models"])
+
+
+@_PERSON_POSTS
+def test_상세_등록은_부르는_사람의_단언을_실어_본문을_그대로_흘린다(monkeypatch, path):
+    resp, req, sent, gone, row = _link(monkeypatch, path, body=b"zip-bytes", status=201)
     assert resp.status_code == 201 and sent == b"zip-bytes" and not gone and row["ok"]
     assert req.headers.get_list("x-heax-sso-assertion") == ["sfsso_step_forge_u@corp.com"], "부르는 쪽이 실어 온 단언은 버리고 게이트웨이가 받은 것만 간다"
     assert req.headers["authorization"] == "Bearer hub"
 
 
-def test_상세_등록은_단언이_없으면_보내지_않고_읽기_토큰도_안_된다(monkeypatch):
-    resp, req, _s, _g, row = _link(monkeypatch, "api/projects/p1/details", person="창구가 답하지 않는다")
+@_PERSON_POSTS
+def test_상세_등록은_단언이_없으면_보내지_않고_읽기_토큰도_안_된다(monkeypatch, path):
+    resp, req, _s, _g, row = _link(monkeypatch, path, person="창구가 답하지 않는다")
     assert resp.status_code == 503 and req is None and row["error"].startswith("assertion: ")
-    resp, req, *_ = _link(monkeypatch, "api/projects/p1/details", conf={k: v for k, v in _LINK_SITE.items() if k != "delegate"})
+    resp, req, *_ = _link(monkeypatch, path, conf={k: v for k, v in _LINK_SITE.items() if k != "delegate"})
     assert resp.status_code == 503 and req is None, "서비스 자격으로 내려가 쓰지 않는다"
-    resp, req, *_ = _link(monkeypatch, "api/projects/p1/details", scopes=("read",))
+    resp, req, *_ = _link(monkeypatch, path, scopes=("read",))
     assert resp.status_code == 403 and req is None
 
 

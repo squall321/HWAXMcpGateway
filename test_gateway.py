@@ -23586,6 +23586,31 @@ def test_DZ_부품_앱의_모양은_과제의_폼_칸으로_간다(monkeypatch):
     assert not err and b'name="design"' not in rec["made"][0][1], out
 
 
+def test_FT_내용이_같은_과제와_분류_전을_있는_그대로_말한다(monkeypatch):
+    served = {"/api/a.step": ("", _FT_STEP), "/api/design": ("", _dz_raw(_FT_STEP, key="shape"))}
+    say = {"code": 200}
+
+    def hook(q, _rec):
+        if q.url.host == "hub.test" and q.method == "POST":
+            return httpx.Response(say["code"], json=say["json"])
+    run, rec = _ft_kit(monkeypatch, served=served, hook=hook)
+    send = dict(paths=["/batteryforge/api/a.step", "/batteryforge/api/design"], project_name="새 이름")
+    say["json"] = {"project_id": "P1", "name": "셀", "reused": True, "job_id": None, "design": {"lines": 1}}
+    out, err = run("sf", **send)
+    assert not err and (out["project_id"], out["project_name"], out["reused"]) == ("P1", "셀", True) and "새로 만들지 않고" in out["why"] and "owner" not in out, "남의 과제일 수 있다"
+    assert "run_job" not in out["next"] and "project_tree" in out["next"] and out["design"] == {"lines": 1}, out
+    say["json"] = {**say["json"], "job_id": "J7"}
+    assert "J7" in run("sf", **send)[0]["next"]
+    say.update(code=202, json={"project_id": None, "name": "새 이름", "holding": {"id": "H1", "why_text": "답을 기다립니다"}, "job_id": None,
+                               "placed": {"do": "ask", "say": "어느 과제의 차수입니까.", "candidates": [{"project_id": "P1"}], "choices": [{"as": "new", "to": None}, {"as": "revision", "to": "P1"}]}})
+    out, err = run("sf", **send)
+    assert not err and (out["project_id"], out["holding_id"], out["why"]) == (None, "H1", "어느 과제의 차수입니까.") and len(out["choices"]) == 2 and out["candidates"] == [{"project_id": "P1"}], out
+    assert "intake_holding" in out["next"] and "H1" in out["next"] and out["files_count"] == 1 and "project_name" not in out, out
+    say.update(code=200, json={"project_id": None})
+    out, err = run("sf", **send)
+    assert err and out["code"] == "upstream" and "과제 번호가 없다" in out["error"], "번호가 없으면 성공이라고 하지 않는다"
+
+
 def test_DZ_덱을_등록할_때_지문이_맞는_것만_싣는다(monkeypatch):
     deck = {"model.k": _D2S_B}
     run, rec, _f = _d2s_kit(monkeypatch, files={**deck, "model.design.json": _dz_raw(_D2S_B)})

@@ -3406,8 +3406,9 @@ def test_부품_포지_여섯과_DropForge_에는_부른_사람을_싣는다(mon
     기본값에서 빠지면 조용히 읽기 전용이 되므로 못박는다. 이름표가 없는 앱이 끼면 오타다."""
     forges = {"packageforge", "interconnectforge", "thermalforge", "magneticsforge", "batteryforge", "pcbforge", "dropforge", "siliconforge", "virtualdeviceforge"}
     default = set(gw._IDENTITY_FWD_DEFAULT.split(","))
-    assert default == forges | {"hwax-deliberation"} and default <= set(gw.APP_META)
-    for key in sorted(forges):
+    hub = {"heax-doc_forge"}                            # 변환한 문서를 그 사람만 읽는다(DocForge R-D100). 허브 앱의 이름표는 APP_META 가 아니라 허브 등록에서 온다
+    assert default == forges | hub | {"hwax-deliberation"} and default - hub <= set(gw.APP_META)
+    for key in sorted(forges | hub):
         res, b, shots, row = _recon_kit(monkeypatch, key, fwd=default)
         assert not res.is_error and b.session.calls == [], f"{key}: 신원 없는 상주 세션으로 나갔다"
         assert len(shots) == 1 and _carries_identity(shots[0]), key

@@ -15979,7 +15979,7 @@ async def _call_as_user(b: "_Backend", original: str, arguments: dict, token: st
 # 사용자별 스코프 앱(DynaForge 등)이 "내 것이 하나도 없다" 로 답했다(실측 2026-09-12).
 # 대상 백엔드는 호출당 단발 세션을 연다(핸드셰이크 비용 — 심의는 호출 빈도가 낮아 감당된다).
 # 부품 포지 여섯과 DropForge · SiliconForge · VirtualDeviceForge 는 고친 사람을 이메일로 적고 공유 범위를 사람으로 가른다 — 신원이 없으면 MCP 로는 읽기만 된다(HWAXPortal docs/forge-rollout/rest-credential).
-_IDENTITY_FWD_DEFAULT = "hwax-deliberation,packageforge,interconnectforge,thermalforge,magneticsforge,batteryforge,pcbforge,dropforge,siliconforge,virtualdeviceforge"
+_IDENTITY_FWD_DEFAULT = "hwax-deliberation,packageforge,interconnectforge,thermalforge,magneticsforge,batteryforge,pcbforge,dropforge,siliconforge,virtualdeviceforge,heax-doc_forge"
 IDENTITY_FWD = {k.strip() for k in os.environ.get(
     "IDENTITY_FWD_BACKENDS", _IDENTITY_FWD_DEFAULT).split(",") if k.strip()}
 

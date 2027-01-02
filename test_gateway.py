@@ -23601,6 +23601,13 @@ def test_FT_내용이_같은_과제와_분류_전을_있는_그대로_말한다(
     assert "run_job" not in out["next"] and "project_tree" in out["next"] and out["design"] == {"lines": 1}, out
     say["json"] = {**say["json"], "job_id": "J7"}
     assert "J7" in run("sf", **send)[0]["next"]
+    # 번호와 내용이 모두 있던 파일 — 바꾼 것이 없다고 말하고, 저장된 것과 다른 칸을 함께 보인다. reused 를 적지 않던 판의 답도 새 과제로 말하지 않는다
+    for more in ({}, {"reused": True}):
+        say["json"] = {"project_id": "P1", "name": "셀", "job_id": None, "design": {"lines": 0, "why": "저장하지 않았다"},
+                       "placed": {"do": "already", "differs": [{"field": "revision", "stored": "A", "sent": "B"}]}, **more}
+        out, err = run("sf", **send)
+        assert not err and out["reused"] is True and "바꾼 것이 없다" in out["why"] and "배포 정보만" not in out["why"] and "owner" not in out, out
+        assert out["differs"][0]["field"] == "revision" and out["design"]["lines"] == 0 and "run_job" not in out["next"], out
     say.update(code=202, json={"project_id": None, "name": "새 이름", "holding": {"id": "H1", "why_text": "답을 기다립니다"}, "job_id": None,
                                "placed": {"do": "ask", "say": "어느 과제의 차수입니까.", "candidates": [{"project_id": "P1"}], "choices": [{"as": "new", "to": None}, {"as": "revision", "to": "P1"}]}})
     out, err = run("sf", **send)

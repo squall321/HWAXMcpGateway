@@ -9920,7 +9920,7 @@ FORGE_TO_SF_TOOL = types.Tool(
         "부품 앱(PackageForge · InterconnectForge · ThermalForge · MagneticsForge · BatteryForge · PCBForge)이 만든 STEP 을 StepForge 과제로 서버끼리 옮긴다 — 파일 "
         "내용이 모델을 지나지 않는다.\n언제 쓰나 — 「이 배터리 · 커넥터 모델을 StepForge 에 올려 줘」. 먼저 그 앱의 도구로 내려받기 주소를 받는다.\n부르는 사람의 권한으로 받고, "
         "새 과제의 담당자로 그 사람을 적는다. StepForge 과제는 StepForge 를 쓰는 사람이 모두 본다. 묶음(zip)이면 STEP 만 골라 넣고 나머지는 left_out 으로 말한다. 같은 이름의 과제가 "
-        "있으면 새로 만들지 않고 그 과제를 알려 준다. 내용이 같은 과제가 있으면 그 과제에 배포 정보만 더한다(reused). project_id 가 null 이고 holding_id 가 오면 StepForge 가 "
+        "있으면 새로 만들지 않고 그 과제를 알려 준다. 내용이 같은 과제가 있으면 그 과제에 배포 정보만 더한다(reused — 바꾼 것이 없으면 why 가 그렇게 말하고, 저장된 것과 다른 칸은 differs 에 있다). project_id 가 null 이고 holding_id 가 오면 StepForge 가 "
         "놓을 자리를 몰라 「분류 전」에 둔 것이다 — 다시 보내지 말고 next 대로 사람에게 묻는다. 덱은 forge_deck_to_dynaforge."
     ),
     inputSchema={
@@ -10160,14 +10160,16 @@ async def _forge_to_step_forge(a: dict) -> types.CallToolResult:
                     **{k: placed[k][:FORGE_SHOW] for k in ("candidates", "choices") if isinstance(placed.get(k), list) and placed[k]}, **sent,
                     "next": "파일은 StepForge 의 「분류 전」에 있다. 과제는 아직 없고 다시 보낼 필요도 없다. 어디에 넣을지 사람에게 묻고, 고른 답(choices 의 하나)을 "
                             f"StepForge {tool('intake_holding')}(action='place', holding_id='{held['id']}', choice=…) 로 보낸다"}
-        reused = bool(name and made.get("reused"))       # 내용이 같은 과제가 있어 새로 만들지 않고 배포 정보만 더했다
+        same_all = bool(name) and placed.get("do") == "already"      # 번호와 내용이 모두 이미 있다 — 아무것도 바뀌지 않았다
+        reused = same_all or bool(name and made.get("reused"))       # 내용이 같은 과제가 있어 새로 만들지 않고 배포 정보만 더했다
+        why = "이미 있는 과제와 번호 · 내용이 같아 바꾼 것이 없다" if same_all else "내용이 같은 과제가 이미 있어 새로 만들지 않고 배포 정보만 더했다"
         if reused and not made.get("job_id"):
             nxt = f"StepForge {tool('project_tree')}(project_id='{to}')"
         elif made.get("job_id"):
             nxt = f"StepForge {tool('job_status')}(job_id='{made['job_id']}') 로 끝난 것을 보고 {tool('project_tree')}(project_id='{to}')"
         else:
             nxt = f"StepForge {tool('run_job')}(project_id='{to}', kind='parse') 로 형상을 읽는다"
-        told = {"project_name": str(made.get("name") or name)[:200], **({"reused": True, "why": "내용이 같은 과제가 이미 있어 새로 만들지 않고 배포 정보만 더했다"} if reused else {"owner": caller})}
+        told = {"project_name": str(made.get("name") or name)[:200], **({"reused": True, "why": why, **({"differs": placed["differs"][:FORGE_SHOW]} if same_all and isinstance(placed.get("differs"), list) and placed["differs"] else {})} if reused else {"owner": caller})}
         return {"project_id": to, **(told if name else {}), **({"job_id": made["job_id"]} if made.get("job_id") else {}), **sent,
                 "design": _design_told(design, dwhy, made, "StepForge"), "next": nxt}
     return await _forge_send(FORGE_TO_SF_TOOL, a, "step", SF_REST_SITE, ("project_id", "project_name"), put)

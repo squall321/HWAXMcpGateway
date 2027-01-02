@@ -32,6 +32,8 @@ _NEVER_FORWARD = {"x-hwax-delegate-email", "x-hwax-delegate-service",
                   # 소속 · plat 증명(gateway AFF_HEADER · PLAT_HEADER) — 사람별 경로에서 게이트웨이가 지은 것만 간다. 클라이언트 사본은
                   # 서명이 맞을 리 없지만, 같은 이름이 둘 실리면 앱이 어느 쪽을 읽을지 모른다(HWAXPortal docs/mxwp-wiki P4).
                   "x-heax-user-affiliation", "x-heax-aff-proof", "x-heax-user-plat", "x-heax-plat-proof",
+                  # 승인 기록의 서명(gateway.RECEIPT_PROOF_HEADER) — 게이트웨이가 StepForge 원장에서 직접 읽었다는 뜻이라 사람이 실어 보낸 것은 지운다
+                  "x-heax-receipt-proof",
                   # 서명 단언(StepForge · 리스크 앱의 X-Heax-Sso-Assertion) — 게이트웨이가 받은 것만 싣는다(rest_call 의 단언 쓰기 · per_user 의
                   # token_header 는 거르기 뒤에 제 값을 넣는다). 클라이언트 사본을 넘기면 가로챈 단언이 수명(최대 한 시간) 동안 이 길로 되쓰인다.
                   "x-heax-sso-assertion"}
@@ -62,12 +64,14 @@ class PatExpired(Exception):
 # StepForge 의 POST 가운데 이 다리가 여는 것(HWAXPortal docs/forge-cad FC-35) — 부품 앱이 포털 중계로 부른다. 나머지 POST 는 그대로 닫혀 있다.
 #   read    목록 · 이름을 본문으로 받아 POST 일 뿐 남기는 것이 없다. 읽기 전용 토큰도 된다
 #   export  그 파트의 STEP 을 산출물로 남긴다. 읽기 전용 토큰은 안 된다
-#   person  상세를 세트에 등록한다. 부르는 사람의 서명 단언을 실어 보내고, 못 받으면 보내지 않는다(서비스 자격으로 쓰지 않는다)
+#   person  상세를 세트에 등록한다 · 승인한 개정을 과제의 새 개정으로 올린다 · 반출을 승인한 모델을 맡긴다(approved-model.md). 부르는 사람의 서명 단언을 실어 보내고, 못 받으면 보내지 않는다(서비스 자격으로 쓰지 않는다)
 _STEP_FORGE_POSTS = (
     (re.compile(r"api/part-history"), "read"),
     (re.compile(r"api/projects/[^/]+/part-location"), "read"),
     (re.compile(r"api/projects/[^/]+/export-part-step"), "export"),
     (re.compile(r"api/projects/[^/]+/details"), "person"),
+    (re.compile(r"api/projects/[^/]+/cad-revisions"), "person"),
+    (re.compile(r"api/cad-reviews/[^/]+/models"), "person"),
 )
 _READ_BODY_MAX = 256 * 1024      # read · export 의 본문(JSON) 상한 — 경로 목록과 이름뿐이다
 

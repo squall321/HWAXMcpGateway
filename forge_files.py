@@ -1,5 +1,5 @@
 # 부품 앱(Forge)이 내준 파일에서 STEP · 해석 덱을 골라 임시 파일로 푸는 일(HWAXPortal docs/forge-transfer)
-"""게이트웨이 도구 forge_step_to_step_forge · forge_deck_to_dynaforge · step_forge_set_to_dynaforge 가 쓴다. 앱을 부르는 일은 gateway.py 가 하고 여기는
+"""게이트웨이 도구 forge_step_to_step_forge · forge_deck_to_dynaforge · step_forge_set_to_dynaforge · step_forge_approved_model_to_dynaforge 가 쓴다. 앱을 부르는 일은 gateway.py 가 하고 여기는
 주소와 파일만 본다.
 
   · 주소는 앱의 도구가 알려 준 글자를 받는다(`/<앱>/api/…`). 다른 앱 · /api/ 밖 · `..` 는 거절한다.
@@ -39,6 +39,9 @@ SET_DOC_MAX = 8 * 1024 * 1024
 DESIGN_EXT = ".design.json"
 DESIGN_MAX = 1024 * 1024
 DESIGN_LINES = 200
+# 승인한 모델(HWAXPortal docs/forge-cad/approved-model.md) — 덱은 FILE_MAX. 셋 다 받는 DynaForge 의 상한과 같은 값
+RECEIPT_MAX = 1024 * 1024
+MODEL_MAX = 32 * 1024 * 1024
 
 
 class Bad(Exception):
@@ -270,3 +273,23 @@ def check_bundle(f, sha: str) -> None:
     if (got := hashlib.sha256(raw).hexdigest()) != sha:
         raise Bad("상세 묶음의 지문이 구성에 적힌 것과 다르다 — 하나도 보내지 않았다", f"받은 {got[:16]}… · 구성 {sha[:16]}…")
     f.seek(0)
+
+
+def receipt(raw: bytes, review_id: str, sha: str) -> dict:
+    """원장이 준 cadreceipt/1 이 물은 모델의 것인가. targets 의 내용은 DynaForge 가 덱과 대조한다."""
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        doc = None
+    if not isinstance(doc, dict) or doc.get("schema") != "cadreceipt/1" or not isinstance(doc.get("targets"), dict) or not doc["targets"]:
+        raise Bad("StepForge 가 준 승인 기록이 cadreceipt/1 꼴이 아니다", "받는 규격이 바뀌었으면 게이트웨이를 맞춘다")
+    if doc.get("review_id") != review_id or doc.get("approved_sha256") != sha:
+        raise Bad("받은 승인 기록이 다른 모델의 것이다 — 하나도 보내지 않았다")
+    if not re.fullmatch(r"[0-9a-f]{64}", str(doc.get("deck_sha256"))):
+        raise Bad("승인 기록에 덱의 지문이 없다")
+    return doc
+
+
+def same_digest(what: str, got: str, want: str) -> None:
+    if got != want:
+        raise Bad(f"받은 {what}의 지문이 승인 기록과 다르다 — 하나도 보내지 않았다", f"받은 {got[:16]}… · 승인 {want[:16]}…")

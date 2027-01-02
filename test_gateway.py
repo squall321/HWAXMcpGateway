@@ -215,7 +215,7 @@ def test_visible_tools(monkeypatch):
                               gw.BROWSE_EXPERTS_TOOL, gw.USE_EXPERTS_TOOL, gw.VERIFY_TOOL,
                               gw.REST_CATALOG_TOOL, gw.REST_CALL_TOOL, *gw.ROUTINE_TOOLS, *gw.INSIGHT_TOOLS,
                               *gw.FIGURE_TOOLS, gw.KIT_GET_TOOL, gw.ONTO_LOOKUP_TOOL, gw.ARTIFACT_TO_STE_TOOL, gw.ARTIFACT_TO_DF_TOOL,
-                              gw.DF_DECK_TO_SF_TOOL, gw.DF_HOTSPOTS_TO_SF_TOOL, gw.TO_CLUSTER_TOOL, *gw.CHAIN_TOOLS, gw.FORGE_TO_SF_TOOL, gw.FORGE_TO_DF_TOOL, gw.SET_TO_DF_TOOL,
+                              gw.DF_DECK_TO_SF_TOOL, gw.DF_HOTSPOTS_TO_SF_TOOL, gw.TO_CLUSTER_TOOL, *gw.CHAIN_TOOLS, gw.FORGE_TO_SF_TOOL, gw.FORGE_TO_DF_TOOL, gw.SET_TO_DF_TOOL, gw.APPROVED_TO_DF_TOOL,
                               gw.GAS_TRANSPORT_TOOL, gw.RELIAB_TOOL, gw.RA_REPORT_FORMAT_TOOL, *gw.PROCEDURE_TOOLS)}
 
     def seen(groups):
@@ -1220,6 +1220,31 @@ def test_안_준_칸은_안_남긴다(tmp_path, monkeypatch):
 def test_감사_쓰기_실패가_호출을_막지_않는다(monkeypatch):
     monkeypatch.setattr(gw, "AUDIT_PATH", "/없는디렉터리/a.jsonl")
     gw._audit("t", "b", True, None, 1)   # 예외가 올라오면 실패
+
+
+@pytest.mark.parametrize("name, backend", [("느린_도구", "앱"), ("게이트웨이_도구", "_gateway")])
+def test_끊긴_호출도_감사에_한_줄_남는다(tmp_path, monkeypatch, name, backend):
+    """200 MB 덱을 나르다 10초에 끊었더니 세션은 생겼는데 누가 시작했는지가 감사에 없었다(2027-01-02)."""
+    f = tmp_path / "a.jsonl"
+    monkeypatch.setattr(gw, "AUDIT_PATH", str(f))
+    monkeypatch.setattr(gw, "INTERACTION_CAPTURE_ON", False)
+    monkeypatch.setitem(gw.route, "느린_도구", ("앱", "느린_도구"))
+
+    async def 느림(_name, _args):
+        await asyncio.sleep(60)
+
+    async def 끊기():
+        monkeypatch.setattr(gw, "_call_tool", 느림)
+        일 = asyncio.create_task(gw._call_tool_entry(name, {}))
+        await asyncio.sleep(0.01)
+        일.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await 일
+
+    asyncio.run(끊기())
+    줄 = [json.loads(x) for x in f.read_text(encoding="utf-8").splitlines()]
+    assert [(r["tool"], r["backend"], r["ok"], r["mode"]) for r in 줄] == [(name, backend, False, "cancelled")]
+    assert "끊었다" in 줄[0]["error"]
 
 
 def test_모든_호출자리가_error_칸을_메모로_쓰지_않는다():
@@ -22872,6 +22897,102 @@ def test_RL_D39_덱_지문은_StepForge_원문과_같은_셈이다():
     assert ns["fingerprint"]("덱.k", _HS_SHA, _HS_INC)[0] == gw._deck_fingerprint("덱.k", _HS_SHA, _HS_INC)
 
 
+# ── DynaForge 파트 이용률 → StepForge 경량 창 후보 dynaforge_utilization_to_step_forge(HWAXPortal docs/cad-revision-loop 계약 §9.1 · RL-D51) ──────
+def _ut_row(pid, ratio=0.3, **kw):
+    return {"pid": pid, "ratio": ratio, "quantity": "von_mises", "peak": 100.0, "limit": 300.0, "unit": "MPa", "limit_source": "part_yield",
+            "cases": {"asked": 26, "counted": 26}, "complete": True, "where": {"elem": None, "run": "r1"}, "reason": None, **kw}
+
+
+def _ut_kit(monkeypatch, *, rows=None, decks=None, got=None, fail=()):
+    calls = []
+    decks = [_hs_deck()] if decks is None else decks
+    rows = [_ut_row(4)] if rows is None else rows
+    monkeypatch.setattr(gw, "route", {"df_util": ("heax-kooremapper_mcp", "report_part_utilization"),
+                                      **{n: ("heax-step_forge", n) for n in ("list_decks", "utilization_proposals")}})
+
+    async def body(name, args):
+        calls.append((name, json.loads(json.dumps(args))))
+        if name in fail:
+            return types.CallToolResult(content=[types.TextContent(type="text", text="권한이 없다")], isError=True)
+        if name == "df_util":
+            out = {"report_id": "R1", "kind": "sphere", "available": True, "deck": {"session_id": "S1", "file_id": 3, "sha256": _HS_SHA}, "total": len(rows),
+                   "offset": args["offset"], "rows": rows[args["offset"]:args["offset"] + args["limit"]], "rigid": [9], "notes": [], **(got or {})}
+        elif name == "list_decks":
+            out = {"decks": decks, "more_after": 0}
+        else:
+            out = {"state": "done", "view": args["view"]}
+        return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps(out))], isError=False)
+    monkeypatch.setattr(gw, "_call_tool_body", body)
+
+    def run(**kw):
+        res = asyncio.run(gw._dynaforge_utilization_to_step_forge({"report_id": "R1", "project_id": "P1", **kw}))
+        return json.loads(res.content[0].text), res.is_error
+    return run, calls
+
+
+def test_RL_D51_줄을_고치지_않고_덱만_채워_넘긴다(monkeypatch):
+    rows = [_ut_row(4), _ut_row(5, complete=False), _ut_row(6, None, reason="한계를 모른다")]
+    run, calls = _ut_kit(monkeypatch, rows=rows)
+    out, err = run()
+    assert err is False and (out["sent"], out["total"]) == (3, 3) and "next_offset" not in out and "note" not in out, out
+    name, args = calls[-1]
+    want = {"step_forge_project": "P1", "deck_id": _hs_deck()["deck_id"]}
+    assert name == "utilization_proposals" and args == {"project_id": "P1", "utilization": {"deck": want, "total": 3, "rows": rows}, "view": "summary"}
+    assert out["deck"] == {**want, "main_name": "main.k", "verified": True, "includes_checked": False}
+
+
+def test_RL_D51_이백_줄을_넘으면_한_쪽만_나르고_다음_자리를_말한다(monkeypatch):
+    rows = [_ut_row(i) for i in range(1, 451)]
+    run, calls = _ut_kit(monkeypatch, rows=rows)
+    out, _ = run()
+    assert (out["sent"], out["total"], out["next_offset"]) == (200, 450, 200)
+    out, _ = run(offset=400)
+    assert (out["sent"], out["total"]) == (50, 450) and "next_offset" not in out
+    assert [r["pid"] for r in calls[-1][1]["utilization"]["rows"]][:2] == [401, 402] and calls[-1][1]["utilization"]["total"] == 450
+
+
+def test_RL_D51_파트를_고르면_그_줄_하나와_원래_수를_넘긴다(monkeypatch):
+    run, calls = _ut_kit(monkeypatch, rows=[_ut_row(i) for i in range(1, 451)])
+    out, err = run(pid=430, face="P/x#f1", view="rows", cursor=0)
+    args = calls[-1][1]
+    assert err is False and [r["pid"] for r in args["utilization"]["rows"]] == [430] and args["utilization"]["total"] == 450 and "next_offset" not in out
+    assert (args["pid"], args["face"], args["view"], args["cursor"]) == (430, "P/x#f1", "rows", 0)
+    assert [a["offset"] for n, a in calls if n == "df_util"] == [0, 200, 400], "그 줄이 나올 때까지 쪽을 넘긴다"
+
+
+@pytest.mark.parametrize("kit, args, code", [
+    ({"rows": []}, {}, "no_rows"), ({}, {"pid": 77}, "no_rows"), ({}, {"pid": 9}, "no_rows"), ({"got": {"available": False, "kind": "deep"}}, {}, "no_utilization"),
+    ({"got": {"deck": None}}, {}, "deck_unknown"), ({"decks": []}, {}, "deck_not_registered"), ({"decks": [_hs_deck(), _hs_deck(includes=[])]}, {}, "deck_ambiguous"),
+    ({}, {"deck_id": "0" * 12}, "deck_unknown"), ({}, {"face": "P/x#f1"}, "bad_args"), ({}, {"pid": "x"}, "bad_args"), ({}, {"report_id": "../x"}, "bad_args"),
+    ({"fail": ("df_util",)}, {}, "upstream"), ({"fail": ("list_decks",)}, {}, "upstream"), ({"fail": ("utilization_proposals",)}, {}, "upstream")])
+def test_RL_D51_모르면_까닭을_말하고_후보를_받은_척하지_않는다(monkeypatch, kit, args, code):
+    run, calls = _ut_kit(monkeypatch, **kit)
+    out, err = run(**args)
+    assert err is True and out["code"] == code and "step_forge" not in out, out
+    assert kit.get("fail") == ("utilization_proposals",) or not [n for n, _a in calls if n == "utilization_proposals"]
+    if args.get("pid") == 9:
+        assert out["rigid"] is True and "강체" in out["error"]
+
+
+def test_RL_D51_덱이_같은_바이트가_아니면_말하고_리포트의_말도_옮긴다(monkeypatch):
+    far = _hs_deck(sha="ee" * 32)
+    run, _c = _ut_kit(monkeypatch, decks=[_hs_deck(), far], got={"notes": ["강체를 가르지 못했다"]})
+    out, err = run(deck_id=far["deck_id"])
+    assert err is False and out["deck"]["verified"] is False and out["note"][0] == "강체를 가르지 못했다" and "확인하지 못했다" in out["note"][1]
+
+
+def test_RL_D51_두_앱이_모두_아는_판에서만_읽기_도구로_뜬다(monkeypatch):
+    monkeypatch.setattr(gw, "REST", {"dyna-forge": {"base": "http://df.test"}, "step-forge": {"base": "http://hub.test"}})
+    both = {"u": ("heax-kooremapper_mcp", "report_part_utilization"), "p": ("heax-step_forge", "utilization_proposals")}
+    name = "dynaforge_utilization_to_step_forge"
+    for rt, rest, seen in ((both, None, True), ({"u": both["u"]}, None, False), ({"p": both["p"]}, None, False), (both, {"dyna-forge": {"base": "x"}}, False)):
+        monkeypatch.setattr(gw, "route", rt)
+        if rest is not None:
+            monkeypatch.setattr(gw, "REST", rest)
+        assert (name in {t.name for t in gw._local_tools()}) is seen, rt
+    assert gw.DF_UTIL_TO_SF_TOOL.annotations.read_only_hint is True and name in gw._LOCAL_READ and gw._readonly_denial(name, {}) == ""
+
+
 @pytest.mark.parametrize("which", ["deck", "derive", "artifact"])
 def test_RL_D39_REST_로_바로_넣은_뒤에는_그_앱의_응답_캐시를_비운다(monkeypatch, which):
     """비우지 않으면 list_decks · get_session 이 TTL(300초) 동안 넣기 전 목록을 준다 — 등록하고 곧바로 다시 부르면 「등록 안 됨」 이 된다."""
@@ -23474,6 +23595,162 @@ def test_DZ_덱을_등록할_때_지문이_맞는_것만_싣는다(monkeypatch):
         run, rec, _f = _d2s_kit(monkeypatch, files=files)
         out, err = run()
         assert not err and out["deck_id"] and "design" not in {n for n, _f, _c in rec["posted"][0]} and out["design"]["lines"] == 0 and why in out["design"]["why"], out
+# ── 승인한 CAD 개정의 모델 → DynaForge 세션(HWAXPortal docs/forge-cad/approved-model.md) ─────────────────────────────────────────────
+# 가짜 DynaForge 는 sessions/routes.py 의 POST /approved-models 꼴이다 — multipart(receipt · model · deck · name), 거절은 봉투의 data 에 {error, detail, …}.
+_AM_MODEL, _AM_DECK = b'{"schema": "sf-cad8-model/1", "deck": {}}', b"*KEYWORD\n*END\n"
+_AM_SHA, _AM_DECK_SHA = (hashlib.sha256(x).hexdigest() for x in (_AM_MODEL, _AM_DECK))
+
+
+def _am_receipt(**kw) -> bytes:
+    doc = {"schema": "cadreceipt/1", "review_id": "rv-1", "project_id": "P1", "revision_id": "R2", "approved_sha256": _AM_SHA, "deck_sha256": _AM_DECK_SHA,
+           "targets": {"1": {"path": "/세트/틀"}, "2": {"path": "/세트/이웃"}}, **kw}
+    return json.dumps({k: v for k, v in doc.items() if v is not None}, ensure_ascii=False).encode()
+
+
+def _am_kit(monkeypatch, *, user="A@x.com", service=None, allowed=lambda k: True, receipt=None, model=_AM_MODEL, deck=_AM_DECK, answer=None, hook=None):
+    rec = {"sf": [], "posts": [], "mints": [], "flushed": []}
+    receipt = _am_receipt() if receipt is None else receipt
+    monkeypatch.setitem(gw.REST, "dyna-forge", {"base": "http://df.test", "per_user": "kooremapper_mcp"})
+    monkeypatch.setitem(gw.REST, "step-forge", {"base": "http://hub.test/apps/step_forge", "inject": {"header": "Authorization", "value": "Bearer hub-svc"}})
+    monkeypatch.setitem(gw.PER_USER_SSO, "kooremapper_mcp", {"secret": "receipt-proof-test-secret"})
+    monkeypatch.setattr(gw, "route", {"df_get_session": ("heax-kooremapper_mcp", "get_session")})
+    for n, v in (("_request_user", user), ("_request_groups", []), ("_request_service", service)):
+        monkeypatch.setattr(gw, n, lambda v=v: v)
+    monkeypatch.setattr(gw, "_backend_allowed", lambda k, g: allowed(k))
+    monkeypatch.setattr(gw, "_cache_flush_backend", rec["flushed"].append)
+    monkeypatch.setattr(gw, "_portal_affiliation", _noop_async(""))
+
+    async def mint(app_id, email):
+        rec["mints"].append(email)
+        return f"tok-{len(rec['mints'])}", None
+    monkeypatch.setattr(gw, "_rest_mint", mint)
+
+    async def handler(q: httpx.Request):
+        path, h = q.url.path, q.headers
+        got = hook(q, rec) if hook else None
+        if got is not None:
+            return got
+        if q.url.host == "hub.test":
+            assert h.get("authorization") == "Bearer hub-svc" and h.get("x-forwarded-user") == "A@x.com" and "x-heax-receipt-proof" not in h
+            root = f"/apps/step_forge/api/cad-reviews/rv-1/models/{_AM_SHA}/"
+            assert path.startswith(root), path
+            rec["sf"].append(path.removeprefix(root))
+            return httpx.Response(200, content={"receipt": receipt, "model.json": model, "model.k": deck}[rec["sf"][-1]])
+        assert (q.method, path) == ("POST", "/api/v1/approved-models")
+        body = await q.aread()
+        rec["posts"].append((dict(h), body, {n: b for n, b in _a2d_parse_multipart(q, body) if n}))
+        code, data, msg = answer or (201, {"session_id": "S9", "created": True, "ledger": True, "review_id": "rv-1", "project_id": "P1", "revision_id": "R2",
+                                           "approved_sha256": _AM_SHA, "deck_sha256": _AM_DECK_SHA, "files": [{"file_id": 1, "filename": "model.json"}]}, "받았습니다")
+        return httpx.Response(code, json={"success": code < 400, "data": data, "message": msg} if data is not None else {"detail": "Not Found"})
+
+    class _H(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request):
+            return await handler(request)
+    monkeypatch.setattr(gw.httpx, "AsyncClient", lambda **kw: _REAL_ASYNC_CLIENT(transport=_H(), **kw))
+
+    def run(**a):
+        res = asyncio.run(gw._approved_to_dynaforge({"review_id": "rv-1", "model_sha256": _AM_SHA, **a}))
+        return json.loads(res.content[0].text), res.is_error
+    return run, rec
+
+
+def test_AM_서명은_DynaForge_와_맞춘_한_벌과_같다(monkeypatch):
+    """DynaForge tests/test_approved_model.py 의 VECTOR — 서명은 openssl 로 따로 낸 값이다."""
+    raw = '{"schema":"cadreceipt/1","review_id":"rv-1","note":"승인"}'.encode()
+    got = gw._receipt_proof("receipt-proof-test-secret", " Reviewer@Example.test ", raw, now=4102444800 - gw.RECEIPT_PROOF_TTL_S)
+    assert got == "v1.4102444800.977deb5a91689c6e9be410632d4b90cd84111433e52f27840529211955a60f48"
+    assert gw.RECEIPT_PROOF_HEADER.lower() in rest_proxy._NEVER_FORWARD, "사람이 실어 보낸 서명은 REST 프록시가 지운다"
+
+
+def test_AM_원장에서_읽은_바이트를_그대로_서명해_나른다(monkeypatch):
+    run, rec = _am_kit(monkeypatch)
+    out, err = run(session_name="승인한 틀", model_sha256=_AM_SHA.upper())
+    assert not err and out["session_id"] == "S9" and out["ledger"] is True and out["still_current"] is True and out["parts"] == 2, out
+    assert rec["sf"] == ["receipt", "model.json", "model.k", "receipt"], "넣은 뒤 승인 기록을 한 번 더 읽는다"
+    (head, body, files), = rec["posts"]
+    assert files == {"receipt.json": _am_receipt(), "model.json": _AM_MODEL, "model.k": _AM_DECK} and "승인한 틀".encode() in body
+    ver, exp, sig = head["x-heax-receipt-proof"].split(".")
+    msg = f"v1|receipt|a@x.com|{hashlib.sha256(files['receipt.json']).hexdigest()}|{exp}"
+    assert ver == "v1" and sig == gw.hmac.new(b"receipt-proof-test-secret", msg.encode(), hashlib.sha256).hexdigest() and int(exp) > gw.time.time() + 600
+    assert rec["flushed"] == ["heax-kooremapper_mcp"] and "df_get_session" in out["next"] and "세트 전체의 낙하 덱이 아니다" in out["next"]
+    assert not any(x in json.dumps(out) for x in ("tok-", "hub-svc", sig))
+
+
+@pytest.mark.parametrize("kw, seen", [
+    ({"model": b"{}"}, "명세의 지문"), ({"deck": b"*KEYWORD\n"}, "덱의 지문"),
+    ({"receipt": _am_receipt(schema="cadreceipt/2")}, "cadreceipt/1 꼴"), ({"receipt": b"<html>"}, "cadreceipt/1 꼴"), ({"receipt": _am_receipt(targets={})}, "cadreceipt/1 꼴"),
+    ({"receipt": _am_receipt(review_id="rv-2")}, "다른 모델"), ({"receipt": _am_receipt(approved_sha256="0" * 64)}, "다른 모델"), ({"receipt": _am_receipt(deck_sha256=None)}, "덱의 지문이 없다"),
+])
+def test_AM_하나라도_어긋나면_DynaForge_에_보내지_않는다(monkeypatch, kw, seen):
+    run, rec = _am_kit(monkeypatch, **kw)
+    out, err = run()
+    assert err and out["code"] == "refused" and seen in out["error"] and not rec["posts"], out
+
+
+def test_AM_StepForge_의_거절은_까닭의_이름으로_알린다(monkeypatch):
+    for status, body, code in ((409, {"detail": "stale_revision"}, "stale_revision"), (403, {"detail": {"error": "approval_required", "message": "승인 전"}}, "approval_required"),
+                               (404, {"detail": "Not Found"}, "refused")):
+        run, rec = _am_kit(monkeypatch, hook=lambda q, r: httpx.Response(status, json=body) if q.url.host == "hub.test" else None)
+        out, err = run()
+        assert err and out["code"] == code and not rec["posts"] and not out.get("retry"), out
+    assert "옛 StepForge" in out["detail"]
+    run, rec = _am_kit(monkeypatch, hook=lambda q, r: httpx.Response(502) if q.url.host == "hub.test" else None)
+    out, err = run()
+    assert err and out["code"] == "upstream" and out["retry"] is True, out
+
+
+def test_AM_나르는_사이에_바뀐_개정은_세션과_함께_알린다(monkeypatch):
+    for late, still in ((httpx.Response(409, json={"detail": "stale_revision"}), False), (httpx.Response(200, content=_am_receipt(revision_id="R3")), False), (httpx.Response(503), None)):
+        run, rec = _am_kit(monkeypatch, hook=lambda q, r: late if r["posts"] and q.url.host == "hub.test" else None)
+        out, err = run()
+        assert not err and out["session_id"] == "S9" and out["still_current"] is still and ("새로운 개정이 선택됐다" in out["next"]) is (still is False), out
+
+
+def test_AM_DynaForge_의_거절과_옛_판을_가른다(monkeypatch):
+    run, rec = _am_kit(monkeypatch, answer=(409, {"error": "storage_mismatch", "detail": "저장본이 다릅니다", "session_id": "S3"}, "저장본이 다릅니다"))
+    out, err = run()
+    assert err and out["code"] == "storage_mismatch" and out["session_id"] == "S3" and not rec["flushed"] and len(rec["sf"]) == 3, out
+    run, rec = _am_kit(monkeypatch, answer=(404, None, ""))
+    out, err = run()
+    assert err and out["code"] == "old_dynaforge", out
+    run, rec = _am_kit(monkeypatch, answer=(503, {}, "바쁘다"))
+    out, err = run()
+    assert err and out["code"] == "upstream" and out["retry"] is True, out
+
+    def dead(q, r):
+        if q.method == "POST" and q.headers["authorization"] == "Bearer tok-1":
+            return httpx.Response(401, json={"detail": "만료"})
+    run, rec = _am_kit(monkeypatch, hook=dead)
+    out, err = run()
+    assert not err and rec["posts"][0][2]["model.k"] == _AM_DECK, "다시 보낼 때 파일을 처음부터 읽는다"
+
+
+def test_AM_사람만_부르고_두_앱의_권한이_다_있어야_한다(monkeypatch):
+    for kw, code in (({"service": {"job": "auto-pipeline"}}, "forbidden"), ({"user": ""}, "no_identity"), ({"allowed": lambda k: k != "step-forge"}, "forbidden"),
+                     ({"allowed": lambda k: k != "dyna-forge"}, "forbidden")):
+        run, rec = _am_kit(monkeypatch, **kw)
+        out, err = run()
+        assert err and out["code"] == code and not rec["sf"] and not rec["mints"], (kw, out)
+    run, rec = _am_kit(monkeypatch)
+    for bad in ({"review_id": "../x"}, {"review_id": ""}, {"model_sha256": "abc"}):
+        out, err = run(**bad)
+        assert err and out["code"] == "bad_args" and not rec["sf"], (bad, out)
+
+
+def test_AM_도구는_StepForge_가_승인한_모델을_내는_판일_때만_보이고_쓰기로_막힌다(monkeypatch):
+    t = gw.APPROVED_TO_DF_TOOL
+    seen = lambda: t.name in {x.name for x in gw._local_tools()}  # noqa: E731
+    monkeypatch.setitem(gw.REST, "dyna-forge", {})
+    monkeypatch.setitem(gw.REST, "step-forge", {})
+    monkeypatch.setattr(gw, "route", {})
+    assert not seen()
+    monkeypatch.setattr(gw, "route", {gw.SF_APPROVED_LIST: (gw.STE_UPLOAD_SOURCE, gw.SF_APPROVED_LIST)})
+    monkeypatch.setattr(gw, "exposed_tools", [_tool(gw.SF_APPROVED_LIST)])
+    assert seen() and t.name in _gate_call(monkeypatch, "/tools-map")[1]["map"]
+    monkeypatch.delitem(gw.REST, "dyna-forge")
+    assert not seen()
+    assert gw._readonly_denial(t.name, {}).startswith("read_only: ") and not gw._routine_read(t, "_gateway", t.name)
+    assert all(p.get("description") for p in t.input_schema["properties"].values())
 
 
 # ── 부품 앱이 포털 중계로 부르는 REST 다리(HWAXPortal docs/forge-cad FC-35) ─────────────────────────────────────────
@@ -23545,7 +23822,8 @@ def test_StepForge_의_읽는_POST_셋만_열고_읽기_토큰은_남기는_것�
 
 
 @pytest.mark.parametrize("path, method", [("api/projects/p1/export-step", "POST"), ("api/projects/p1/part-location/x", "POST"), ("api/part-history", "PUT"),
-                                          ("api/projects/a/b/details", "POST"), ("api/projects/p1", "DELETE"), ("api/onto-link", "POST")])
+                                          ("api/projects/a/b/details", "POST"), ("api/projects/p1/cad-revisions/x", "POST"), ("api/cad-reviews/rv1/models/abc/receipt", "POST"),
+                                          ("api/cad-reviews/rv1", "POST"), ("api/projects/p1", "DELETE"), ("api/onto-link", "POST")])
 def test_표에_없는_쓰기는_그대로_405_다(monkeypatch, path, method):
     resp, req, *_ = _link(monkeypatch, path, method=method)
     assert resp.status_code == 405 and req is None
@@ -23564,19 +23842,24 @@ def test_읽는_POST_는_본문을_보고_구역_저장을_막는다(monkeypatch
     assert resp.status_code == code and (req is not None) == (code == 200)
 
 
-def test_상세_등록은_부르는_사람의_단언을_실어_본문을_그대로_흘린다(monkeypatch):
-    resp, req, sent, gone, row = _link(monkeypatch, "api/projects/p1/details", body=b"zip-bytes", status=201)
+_PERSON_POSTS = pytest.mark.parametrize("path", ["api/projects/p1/details", "api/projects/p1/cad-revisions", "api/cad-reviews/rv1/models"])
+
+
+@_PERSON_POSTS
+def test_상세_등록은_부르는_사람의_단언을_실어_본문을_그대로_흘린다(monkeypatch, path):
+    resp, req, sent, gone, row = _link(monkeypatch, path, body=b"zip-bytes", status=201)
     assert resp.status_code == 201 and sent == b"zip-bytes" and not gone and row["ok"]
     assert req.headers.get_list("x-heax-sso-assertion") == ["sfsso_step_forge_u@corp.com"], "부르는 쪽이 실어 온 단언은 버리고 게이트웨이가 받은 것만 간다"
     assert req.headers["authorization"] == "Bearer hub"
 
 
-def test_상세_등록은_단언이_없으면_보내지_않고_읽기_토큰도_안_된다(monkeypatch):
-    resp, req, _s, _g, row = _link(monkeypatch, "api/projects/p1/details", person="창구가 답하지 않는다")
+@_PERSON_POSTS
+def test_상세_등록은_단언이_없으면_보내지_않고_읽기_토큰도_안_된다(monkeypatch, path):
+    resp, req, _s, _g, row = _link(monkeypatch, path, person="창구가 답하지 않는다")
     assert resp.status_code == 503 and req is None and row["error"].startswith("assertion: ")
-    resp, req, *_ = _link(monkeypatch, "api/projects/p1/details", conf={k: v for k, v in _LINK_SITE.items() if k != "delegate"})
+    resp, req, *_ = _link(monkeypatch, path, conf={k: v for k, v in _LINK_SITE.items() if k != "delegate"})
     assert resp.status_code == 503 and req is None, "서비스 자격으로 내려가 쓰지 않는다"
-    resp, req, *_ = _link(monkeypatch, "api/projects/p1/details", scopes=("read",))
+    resp, req, *_ = _link(monkeypatch, path, scopes=("read",))
     assert resp.status_code == 403 and req is None
 
 

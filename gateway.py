@@ -459,6 +459,19 @@ def _plat_proof(secret: str, email: str, plats: list[str], now: float | None = N
     msg = f"v1|{email}|{','.join(sorted(plats))}|{exp}"
     sig = hmac.new(secret.encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).hexdigest()
     return f"v1.{exp}.{sig}"
+RECEIPT_PROOF_HEADER = "X-Heax-Receipt-Proof"
+RECEIPT_PROOF_TTL_S = 900      # DynaForge 는 덱(512 MB 까지)을 다 받은 뒤에 본다 — 소속 증명의 120초면 느린 길에서 보내는 동안 지난다
+
+
+def _receipt_proof(secret: str, email: str, receipt: bytes, now: float | None = None) -> str:
+    """`v1.<exp>.<hmac>` — 서명 대상은 `v1|receipt|<소문자 이메일>|<receipt 바이트의 sha256>|exp`(HWAXPortal docs/forge-cad/approved-model.md).
+
+    게이트웨이가 StepForge 원장에서 **직접 읽은** receipt 에만 낸다. 사람이 손으로 쓴 receipt 도 같은 위임 토큰으로 들어갈 수 있어 DynaForge 가 이것으로 가른다."""
+    exp = int((now if now is not None else time.time()) + RECEIPT_PROOF_TTL_S)
+    msg = f"v1|receipt|{email.strip().lower()}|{hashlib.sha256(receipt).hexdigest()}|{exp}"
+    return f"v1.{exp}.{hmac.new(secret.encode('utf-8'), msg.encode('utf-8'), hashlib.sha256).hexdigest()}"
+
+
 # 백엔드별 사용자 위임 설정 — {app_id: {sso_url, secret, client, base?, token_header?, strip_headers?, portal_pat_url?,
 # portal_pat_spec?}}.
 # strip_headers — 서비스 계정 설정에만 맞는 헤더를 사람별 호출에서 뺀다(RA 의 X-Workspace-Slug: 서비스 부서가 남으면
@@ -5949,7 +5962,7 @@ async def _list_tool_apps(arguments: dict) -> types.CallToolResult:
         by_app["_gateway"].extend([DF_DECK_TO_SF_TOOL, DF_HOTSPOTS_TO_SF_TOOL, *CHAIN_TOOLS])
     if _cluster_in_on():                       # _local_tools 와 같은 조건(RL-D46)
         by_app["_gateway"].append(TO_CLUSTER_TOOL)
-    by_app["_gateway"].extend([*_forge_tools(), *_set_tools()])      # _local_tools 와 같은 조건(docs/forge-transfer · docs/forge-cad)
+    by_app["_gateway"].extend([*_forge_tools(), *_set_tools(), *_approved_tools(), *_util_tools()])      # _local_tools 와 같은 조건(docs/forge-transfer · docs/forge-cad)
     # 연결이 끊긴 백엔드는 도구가 집계되지 않아 목록에서 통째로 사라진다 — 접근성 점검이
     # 목적이므로 '앱은 있는데 지금 불통'을 보이게 빈 항목으로 채운다.
     for _k in backends:
@@ -9206,6 +9219,34 @@ def _deck_fingerprint(main_name: str, main_sha: str, includes: list) -> str:
     return hashlib.sha256(json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
+async def _sf_deck_of(project_id: str, sha: str, session: str, want: str, file_id=None) -> tuple:
+    """DynaForge 리포트의 원본 덱과 바이트가 같은 StepForge 등록 → (등록 줄, 같은 바이트인지, 거절 칸). 거절이면 앞 둘은 None · False 다."""
+    decks, off = [], 0
+    for _ in range(20):
+        page = await _app_json(STE_UPLOAD_SOURCE, "list_decks", {"project_id": project_id, "limit": 100, "offset": off}, "StepForge")
+        got_rows = [r for r in page.get("decks") or [] if isinstance(r, dict)]
+        decks += got_rows
+        off += len(got_rows)
+        if not got_rows or not page.get("more_after"):
+            break
+    same = [d for d in decks if sha and _deck_fingerprint(str(d.get("main_name") or ""), sha, d.get("includes") or []) == str(d.get("sha256") or "").lower()]
+    if want:
+        pick = next((d for d in decks if d.get("deck_id") == want), None)
+        if pick is None:
+            return None, False, {"code": "deck_unknown", "error": f"그 과제에 덱 등록 {want} 가 없다", "registered": len(decks)}
+    else:
+        same = [d for d in same if (d.get("source") or {}).get("session_id") == session] or same
+        if not same:
+            return None, False, {"code": "deck_not_registered", "error": "리포트를 낸 덱이 그 CAD 과제에 등록돼 있지 않다", "registered": len(decks),
+                                 "session_id": session or None, "file_id": file_id,
+                                 "detail": f"{DF_DECK_TO_SF_TOOL.name}(session_id · deck · project_id)로 등록한 뒤 다시 부른다. 메시가 같은 다른 등록으로 볼 때만 deck_id 를 준다"}
+        if len(same) > 1:
+            return None, False, {"code": "deck_ambiguous", "error": "주 덱이 같은 등록이 여럿이다(인클루드가 다르다) — deck_id 를 골라 준다",
+                                 "decks": [{"deck_id": d.get("deck_id"), "main_name": d.get("main_name"), "registered_at": d.get("registered_at")} for d in same[:10]]}
+        pick = same[0]
+    return pick, any(d is pick or d.get("deck_id") == pick.get("deck_id") for d in same), None
+
+
 async def _dynaforge_hotspots_to_step_forge(a: dict) -> types.CallToolResult:
     t0 = time.monotonic()
     report_id, project_id = str(a.get("report_id") or "").strip(), str(a.get("project_id") or "").strip()
@@ -9249,30 +9290,9 @@ async def _dynaforge_hotspots_to_step_forge(a: dict) -> types.CallToolResult:
         if not sha and not want:
             return done(False, code="deck_unknown", error="리포트에 묶인 원본 덱이 없어 어느 등록인지 가릴 수 없다", **told,
                         detail="StepForge list_decks 에서 그 해석의 덱을 골라 deck_id 로 준다")
-        decks, off = [], 0
-        for _ in range(20):
-            page = await _app_json(STE_UPLOAD_SOURCE, "list_decks", {"project_id": project_id, "limit": 100, "offset": off}, "StepForge")
-            got_rows = [r for r in page.get("decks") or [] if isinstance(r, dict)]
-            decks += got_rows
-            off += len(got_rows)
-            if not got_rows or not page.get("more_after"):
-                break
-        same = [d for d in decks if sha and _deck_fingerprint(str(d.get("main_name") or ""), sha, d.get("includes") or []) == str(d.get("sha256") or "").lower()]
-        if want:
-            pick = next((d for d in decks if d.get("deck_id") == want), None)
-            if pick is None:
-                return done(False, code="deck_unknown", error=f"그 과제에 덱 등록 {want} 가 없다", registered=len(decks))
-        else:
-            same = [d for d in same if (d.get("source") or {}).get("session_id") == session] or same
-            if not same:
-                return done(False, code="deck_not_registered", error="리포트를 낸 덱이 그 CAD 과제에 등록돼 있지 않다", registered=len(decks),
-                            session_id=session or None, file_id=deck.get("file_id"),
-                            detail=f"{DF_DECK_TO_SF_TOOL.name}(session_id · deck · project_id)로 등록한 뒤 다시 부른다. 메시가 같은 다른 등록으로 볼 때만 deck_id 를 준다")
-            if len(same) > 1:
-                return done(False, code="deck_ambiguous", error="주 덱이 같은 등록이 여럿이다(인클루드가 다르다) — deck_id 를 골라 준다",
-                            decks=[{"deck_id": d.get("deck_id"), "main_name": d.get("main_name"), "registered_at": d.get("registered_at")} for d in same[:10]])
-            pick = same[0]
-        verified = any(d is pick or d.get("deck_id") == pick.get("deck_id") for d in same)
+        pick, verified, no = await _sf_deck_of(project_id, sha, session, want, deck.get("file_id"))
+        if no:
+            return done(False, **no)
         ref = {"step_forge_project": project_id, "deck_id": pick["deck_id"]}
         # ③ 수정안
         args = {"project_id": project_id, "deck_id": pick["deck_id"], "hotspots": [{**r, "deck": ref} for r in send], "view": view}
@@ -9285,6 +9305,111 @@ async def _dynaforge_hotspots_to_step_forge(a: dict) -> types.CallToolResult:
     if len(rows) > len(send):
         note.append(f"요소 번호가 없는 {len(rows) - len(send)}줄은 넘기지 않았다(자리 확인 안 됨)")
     return done(True, sent=len(send), skipped=len(rows) - len(send), **told,
+                deck={**ref, "main_name": pick.get("main_name"), "verified": verified, **({"includes_checked": False} if pick.get("includes") else {})},
+                **({"note": note} if note else {}), step_forge=ans)
+
+
+# ── DynaForge 리포트 파트 이용률 → StepForge 경량 창 후보(HWAXPortal docs/cad-revision-loop 계약 §9.1 v1.9 · 결정 RL-D51) ─────────────────
+# 핫스폿은 가장 큰 자리만 말해 「이 파트는 통째로 남는다」 를 말하지 못한다. 그 말은 파트마다 한 줄인 이용률(피크 ÷ 한계)로 한다. 덱 이름을 바이트로 맞대어 채우는 것은
+# 위와 같다. 값은 고치지 않는다 — complete 가 거짓이거나 ratio 가 null 인 줄도 그대로 넘기고, 거르는 것은 StepForge 의 규칙이다.
+#  · 줄은 DynaForge 가 낮은 것부터 낸다. 한 번에 한 쪽(200 줄)만 나르고 남은 것은 next_offset 으로 말한다 — 부름을 넘어 차례를 합치지 않는다.
+#  · pid 를 주면 그 파트의 줄 하나만 넘긴다(StepForge 는 받은 줄을 저장하지 않는다). total 은 리포트의 수 그대로다.
+DF_UTIL_MAX = 200           # StepForge utilization_proposals 가 한 번에 받는 줄(계약 §9.1)
+DF_UTIL, SF_UTIL = "report_part_utilization", "utilization_proposals"
+DF_UTIL_TO_SF_TOOL = types.Tool(
+    name="dynaforge_utilization_to_step_forge",
+    description=(
+        "DynaForge 해석 리포트에서 여유가 많은 파트(이용률 = 피크 ÷ 한계가 낮은 파트)를 찾아 StepForge CAD 에서 경량 창을 낼 면의 후보와 수정안을 받는다 — 두 앱의 덱 이름을 서버가 "
+        "바이트로 맞대어 채운다.\n언제 쓰나 — 「어느 파트를 덜어 낼 수 있나」. 리포트를 낸 덱이 그 CAD 과제에 등록돼 있어야 한다.\n차례 — ① pid 없이 부르면 낮은 파트부터 "
+        "보인다 ② pid 를 주면 그 파트에서 창을 낼 면의 후보와 뺀 까닭 ③ pid 와 사람이 고른 face 를 주면 그 면의 수정안. 면은 사람에게 물어 고른다. 해석이 빠진 줄(complete=false)은 값만 "
+        "보이고 제안하지 않는다. 응력만 본 값이라 처짐 · 좌굴은 다시 풀어야 한다. CAD · 덱은 바꾸지 않는다."
+    ),
+    inputSchema={
+        "type": "object",
+        "properties": {
+            "report_id": {"type": "string", "description": "DynaForge 전각도 리포트 id(list_reports)"},
+            "project_id": {"type": "string", "description": "StepForge 과제(CAD 개정) id — 그 덱이 등록된 과제"},
+            "deck_id": {"type": "string", "description": "StepForge 덱 등록 id(16진 12자 — list_decks). 비우면 리포트의 원본 덱과 바이트가 같은 등록을 찾는다"},
+            "pid": {"type": "integer", "minimum": 1, "description": "이 파트에서 창을 낼 면의 후보를 본다(①의 답에 나온 번호)"},
+            "face": {"type": "string", "description": "사람이 고른 면의 주소(②의 답에서 그대로) — pid 와 함께 준다"},
+            "offset": {"type": "integer", "minimum": 0, "default": 0, "description": f"파트가 {DF_UTIL_MAX}개를 넘을 때 다음 묶음 — 앞 답의 next_offset"},
+            "view": {"type": "string", "enum": ["summary", "rows"], "default": "summary", "description": "summary — 짧은 요약 · rows — 줄마다(쪽으로)"},
+            "cursor": {"type": "integer", "minimum": 0, "description": "rows 의 다음 쪽 — 앞 답의 step_forge.next_cursor"},
+        },
+        "required": ["report_id", "project_id"],
+    },
+    annotations=types.ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True),
+)
+
+
+def _util_tools() -> list[types.Tool]:
+    """두 다리가 있고 두 앱이 모두 이용률을 아는 판일 때만 낸다."""
+    return [DF_UTIL_TO_SF_TOOL] if (DF_XFER_SITE in REST and SF_REST_SITE in REST and _rt_exposed(DF_XFER_BACKEND, DF_UTIL)
+                                    and _rt_exposed(STE_UPLOAD_SOURCE, SF_UTIL)) else []
+
+
+async def _dynaforge_utilization_to_step_forge(a: dict) -> types.CallToolResult:
+    t0 = time.monotonic()
+    report_id, project_id = str(a.get("report_id") or "").strip(), str(a.get("project_id") or "").strip()
+    want, face = str(a.get("deck_id") or "").strip().lower(), str(a.get("face") or "").strip()
+    src = {"report_id": report_id, "project_id": project_id}
+
+    def done(ok: bool, **kw) -> types.CallToolResult:
+        out = {"ok": ok, **kw, "source": src}
+        _audit(DF_UTIL_TO_SF_TOOL.name, "_gateway", ok, None if ok else str(kw.get("error") or "")[:200], round((time.monotonic() - t0) * 1000),
+               caller=_request_user() or None, note=f"{report_id}→{project_id}:{kw.get('sent', 0)}")
+        return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps(out, ensure_ascii=False))], isError=not ok)
+
+    if not all(re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", x) for x in (report_id, project_id)) or (want and not re.fullmatch(r"[0-9a-f]{12}", want)):
+        return done(False, code="bad_args", error="report_id · project_id 가 필요하다(deck_id 를 주면 16진 12자)")
+    try:
+        pid = None if a.get("pid") is None else int(a["pid"])
+        off = max(int(a.get("offset") or 0), 0)
+        cursor = None if a.get("cursor") is None else int(a["cursor"])
+    except (TypeError, ValueError):
+        return done(False, code="bad_args", error="pid · offset · cursor 는 정수다")
+    if face and pid is None:
+        return done(False, code="bad_args", error="face 는 pid 와 함께 준다")
+    try:
+        # ① 줄 — 낮은 것부터. pid 를 주면 그 줄이 나올 때까지 쪽을 넘긴다
+        at = 0 if pid is not None else off
+        for _ in range(50):
+            got = await _app_json(DF_XFER_BACKEND, DF_UTIL, {"report_id": report_id, "limit": DF_UTIL_MAX, "offset": at}, "DynaForge")
+            rows = [r for r in got.get("rows") or [] if isinstance(r, dict)]
+            notes, total = [str(x)[:300] for x in got.get("notes") or []][:5], got.get("total")
+            if got.get("available") is False:
+                return done(False, code="no_utilization", error="이 리포트는 파트 이용률을 내지 않는다 — 전각도 리포트로 부른다", kind=got.get("kind"), notes=notes)
+            if pid is None:
+                break
+            hit = [r for r in rows if r.get("pid") == pid]
+            at += len(rows)
+            if hit or not rows or at >= (total or 0):
+                rows = hit
+                break
+        if not rows:
+            return done(False, code="no_rows", total=total, notes=notes, **({"rigid": True} if pid in (got.get("rigid") or []) else {}),
+                        error="이용률 줄이 없다" if pid is None else f"파트 {pid} 의 줄이 없다" + ("(강체라 뺐다)" if pid in (got.get("rigid") or []) else ""))
+        # ② 덱 — 리포트의 원본 K 파일과 바이트가 같은 StepForge 등록
+        deck = got.get("deck") if isinstance(got.get("deck"), dict) else {}
+        sha, session = str(deck.get("sha256") or "").lower(), str(deck.get("session_id") or "")
+        if not sha and not want:
+            return done(False, code="deck_unknown", error="리포트에 묶인 원본 덱이 없어 어느 등록인지 가릴 수 없다", notes=notes,
+                        detail="StepForge list_decks 에서 그 해석의 덱을 골라 deck_id 로 준다")
+        pick, verified, no = await _sf_deck_of(project_id, sha, session, want, deck.get("file_id"))
+        if no:
+            return done(False, **no)
+        ref = {"step_forge_project": project_id, "deck_id": pick["deck_id"]}
+        # ③ 후보 · 수정안
+        args = {"project_id": project_id, "utilization": {"deck": ref, "total": total, "rows": rows}, "view": "rows" if a.get("view") == "rows" else "summary",
+                **({"pid": pid} if pid is not None else {}), **({"face": face} if face else {}), **({"cursor": cursor} if cursor is not None else {})}
+        ans = await _app_json(STE_UPLOAD_SOURCE, SF_UTIL, args, "StepForge")
+    except _SteUploadAbort as e:
+        return done(False, code="upstream", error=str(e.args[0]), **({"detail": e.args[1]} if len(e.args) > 1 else {}))
+    note = list(notes)
+    if not verified:
+        note.append("고른 덱이 리포트의 원본 덱과 같은 바이트인지 확인하지 못했다 — 파트 번호가 같은 덱일 때만 맞다")
+    left = off + len(rows) if pid is None and off + len(rows) < (total or 0) else None
+    return done(True, sent=len(rows), total=total, **({"next_offset": left} if left is not None else {}),
                 deck={**ref, "main_name": pick.get("main_name"), "verified": verified, **({"includes_checked": False} if pick.get("includes") else {})},
                 **({"note": note} if note else {}), step_forge=ans)
 
@@ -10169,29 +10294,51 @@ def _set_tools() -> list[types.Tool]:
     return [SET_TO_DF_TOOL] if SF_REST_SITE in REST and DF_XFER_SITE in REST and _rt_exposed(DF_XFER_BACKEND, "build_set_deck") else []
 
 
-async def _set_fetch(project_id: str, config_id: str, caller: str, tmps: list) -> tuple[bytes, dict, list[tuple[str, object, int]]]:
-    """StepForge 에서 구성과 켠 자리의 묶음을 받는다 → (구성 바이트, 구성, [(지문, 파일, 바이트)]). 하나라도 못 받으면 Bad · Later · Refused."""
+def _sf_hub(caller: str) -> tuple[str, dict]:
+    """허브 자격으로 읽는 StepForge → (주소, 머리). 다리가 없으면 Refused."""
     conf = REST.get(SF_REST_SITE)
     if not conf or credential_mode(conf) != "inject":
         raise _dc.Refused("not_configured", f"StepForge 다리가 설정되지 않았다(게이트웨이 rest.{SF_REST_SITE} 의 inject)")
-    base, hdrs = str(conf["base"]).rstrip("/"), {"accept": "*/*", conf["inject"]["header"]: conf["inject"]["value"], "x-forwarded-user": caller}
+    return str(conf["base"]).rstrip("/"), {"accept": "*/*", conf["inject"]["header"]: conf["inject"]["value"], "x-forwarded-user": caller}
+
+
+async def _sf_pull(cli: httpx.AsyncClient, url: str, hdrs: dict, what: str, most: int, out, *, over: str, gone: str) -> tuple[int, str]:
+    """StepForge 의 파일 하나를 `out` 에 받는다 → (바이트, sha256). `over` 는 상한을 넘었을 때, `gone` 은 404 일 때 덧붙이는 말이다."""
+    n, h = 0, hashlib.sha256()
+    async with cli.stream("GET", url, headers=hdrs) as r:
+        if r.status_code != 200:
+            await r.aread()
+            say = f"StepForge 가 {what} 주지 않았다(HTTP {r.status_code}) — {_df_detail(r)}"
+            raise _dc.Later(say) if _http_again(r.status_code) else _dc.Refused(_sf_word(r) or "refused", say, {"detail": gone} if r.status_code == 404 else {})
+        async for chunk in r.aiter_bytes():
+            n += len(chunk)
+            if n > most:
+                raise _ff.Bad(f"{what} 받다가 크기 상한을 넘었다 — 하나도 보내지 않았다", over)
+            h.update(chunk)
+            await anyio.to_thread.run_sync(out.write, chunk)
+    out.seek(0)
+    return n, h.hexdigest()
+
+
+def _sf_word(r: httpx.Response) -> str | None:
+    """StepForge 거절의 까닭 이름(stale_revision 따위) — 글 그대로거나 {error|code: 이름} 이다. 이름 꼴이 아니면 None."""
+    try:
+        d = r.json()
+    except ValueError:
+        return None
+    d = d.get("detail", d) if isinstance(d, dict) else d
+    w = (d.get("error") or d.get("code")) if isinstance(d, dict) else d
+    return w if isinstance(w, str) and re.fullmatch(r"[a-z]+(_[a-z]+)+", w) else None
+
+
+async def _set_fetch(project_id: str, config_id: str, caller: str, tmps: list) -> tuple[bytes, dict, list[tuple[str, object, int]]]:
+    """StepForge 에서 구성과 켠 자리의 묶음을 받는다 → (구성 바이트, 구성, [(지문, 파일, 바이트)]). 하나라도 못 받으면 Bad · Later · Refused."""
+    base, hdrs = _sf_hub(caller)
     async with httpx.AsyncClient(timeout=httpx.Timeout(DF_XFER_TIMEOUT_S, connect=10.0), follow_redirects=False) as cli:
 
         async def pull(path: str, what: str, most: int, out) -> int:
-            n = 0
-            async with cli.stream("GET", base + path, headers=hdrs) as r:
-                if r.status_code != 200:
-                    await r.aread()
-                    say = f"StepForge 가 {what} 주지 않았다(HTTP {r.status_code}) — {_df_detail(r)}"
-                    raise _dc.Later(say) if _http_again(r.status_code) else _dc.Refused(
-                        "refused", say, {"detail": "과제 · 구성의 id 를 본다. 상세를 켜고 끄는 기능이 없는 옛 StepForge 에도 이 길이 없다"} if r.status_code == 404 else {})
-                async for chunk in r.aiter_bytes():
-                    n += len(chunk)
-                    if n > most:
-                        raise _ff.Bad(f"{what} 받다가 크기 상한을 넘었다 — 하나도 보내지 않았다", "구성은 4 MB, 상세 묶음은 모두 더해 1,000 MB 까지다")
-                    await anyio.to_thread.run_sync(out.write, chunk)
-            out.seek(0)
-            return n
+            return (await _sf_pull(cli, base + path, hdrs, what, most, out, over="구성은 4 MB, 상세 묶음은 모두 더해 1,000 MB 까지다",
+                                   gone="과제 · 구성의 id 를 본다. 상세를 켜고 끄는 기능이 없는 옛 StepForge 에도 이 길이 없다"))[0]
 
         async def small(path: str, what: str) -> bytes:
             f = tempfile.TemporaryFile()
@@ -10314,6 +10461,140 @@ async def _set_to_dynaforge(a: dict) -> types.CallToolResult:
                 config=config, cad={"state": built.get("state"), "project_id": built.get("project")}, **rows("on", FORGE_SHOW), **rows("cad_only", FORGE_SHOW),
                 **rows("refit", FORGE_SHOW), bundles=len(got), bytes=size,
                 **({} if data.get("state") == "off" else {"design": _design_told(ddoc, dwhy, data, "DynaForge")}), next=nxt)
+
+
+# ── 승인한 CAD 개정의 해석 모델 → DynaForge 세션(HWAXPortal docs/forge-cad/approved-model.md) ─────────────────────────────────────
+# 부품 앱에서 고쳐 승인한 CAD 의 모델(model.json · model.k)과, 견줄 기준인 원장의 receipt 를 StepForge 에서 읽어 그 사람의 비공개 세션으로 나른다. 대조는 DynaForge 가 한다.
+#  · receipt 는 사람이나 모델이 적는 칸이 아니다 — 원장에서 읽은 바이트를 그대로 보내고 서명한다(_receipt_proof).
+#  · 두 파일의 지문을 받는 도중에 재고 하나라도 receipt 와 다르면 아무것도 보내지 않는다.
+#  · 같은 승인이면 DynaForge 가 앞의 세션을 준다 — 끊긴 뒤 다시 불러도 둘이 되지 않는다.
+#  · 넣은 뒤 receipt 를 한 번 더 읽는다. 나르는 사이에 더 새로운 개정이 선택됐으면 그렇다고 말한다(세션은 지우지 않는다).
+SF_APPROVED = "/api/cad-reviews/{review_id}/models/{sha256}/{file}"
+SF_APPROVED_LIST = "list_approved_models"       # 승인한 모델의 목록 — 이 도구에 줄 두 값이 여기서 나온다
+APPROVED_TO_DF_TOOL = types.Tool(
+    name="step_forge_approved_model_to_dynaforge",
+    description=(
+        "부품 앱에서 고쳐 승인한 CAD 개정의 해석 모델(명세와 덱)을 StepForge 원장에서 DynaForge 의 새 비공개 세션으로 나른다. DynaForge 가 덱의 부품마다 승인한 개정 · "
+        "재료와 같은지 대조한 뒤에 받는다. 파일 내용이 모델을 지나지 않는다.\n언제 쓰나 — 「승인한 모델을 다이나포지로 보내 줘」. 반출을 승인한 모델만 된다. 고른 부품과 이웃만 담은 "
+        "모델이라 세트 전체의 낙하 덱이 아니다. 세트 덱은 과제의 개정 이월이 만든다.\n같은 승인을 다시 부르면 앞의 세션을 준다. still_current 가 false 면 나르는 사이에 더 "
+        "새로운 개정이 선택된 것이니 사람에게 말한다."
+    ),
+    inputSchema={
+        "type": "object",
+        "properties": {
+            "review_id": {"type": "string", "description": f"StepForge 의 검토 id — {SF_APPROVED_LIST} 의 줄에서 그대로 옮긴다"},
+            "model_sha256": {"type": "string", "description": "반출을 승인한 명세의 지문(64자) — 같은 줄의 approved_sha256. 한 검토에 모델이 여럿일 수 있어 함께 준다"},
+            "session_name": {"type": "string", "maxLength": 200, "description": "새 세션 이름. 비우면 과제와 개정으로 짓는다"},
+        },
+        "required": ["review_id", "model_sha256"],
+    },
+    annotations=types.ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True),
+)
+
+
+def _approved_tools() -> list[types.Tool]:
+    """두 다리가 있고 StepForge 가 승인한 모델의 목록을 내는 판일 때만 낸다 — 옛 판이면 줄 값이 없다."""
+    return [APPROVED_TO_DF_TOOL] if SF_REST_SITE in REST and DF_XFER_SITE in REST and _rt_exposed(STE_UPLOAD_SOURCE, SF_APPROVED_LIST) else []
+
+
+async def _approved_to_dynaforge(a: dict) -> types.CallToolResult:
+    t0 = time.monotonic()
+    caller, groups = _request_user(), _request_groups()
+    rid, sha, name = (str(a.get(k) or "").strip() for k in ("review_id", "model_sha256", "session_name"))
+    sha = sha.lower()
+
+    def done(ok: bool, **kw) -> types.CallToolResult:
+        _audit(APPROVED_TO_DF_TOOL.name, "_gateway", ok, None if ok else str(kw.get("error") or "")[:200], round((time.monotonic() - t0) * 1000), caller=caller or None,
+               note=f"{rid}:{sha[:12]}→{kw.get('session_id') or '?'}:{kw.get('bytes', '?')}B"[:120])
+        return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps({"ok": ok, **kw}, ensure_ascii=False))], isError=not ok)
+
+    if _request_service() is not None:
+        return done(False, code="forbidden", error="서비스 PAT 로는 부르지 않는다 — 세션의 주인은 사람이다")
+    if not caller:
+        return done(False, code="no_identity", error="신원이 없다", detail="포털 PAT(이메일이 든 것)로 게이트웨이에 붙어야 한다")
+    if not _DF_ID.fullmatch(rid) or not re.fullmatch(r"[0-9a-f]{64}", sha):
+        return done(False, code="bad_args", error=f"review_id 와 model_sha256(64자 지문)이 필요하다 — StepForge {SF_APPROVED_LIST} 의 줄에서 그대로 옮긴다")
+    for s in (SF_REST_SITE, DF_XFER_SITE):
+        if not _backend_allowed(s, groups):
+            return done(False, code="forbidden", error=f"forbidden: {s}", detail=_deny_text(s, groups))
+    conf = REST.get(DF_XFER_SITE)
+    sso = PER_USER_SSO.get(str((conf or {}).get("per_user"))) if conf and credential_mode(conf) == "per_user" else None
+    if sso is None:
+        return done(False, code="not_configured", error=f"DynaForge 사람별 REST 가 설정되지 않았다(게이트웨이 rest.{DF_XFER_SITE} 의 per_user · heax_registry.per_user_sso)")
+    tmps: list = []
+    try:
+        with anyio.fail_after(DF_XFER_TIMEOUT_S):
+            io = _ChainIO(caller, groups)
+            await io._headers()                                      # DynaForge 자격이 없으면 덱을 받기 전에 안다
+            base, hdrs = _sf_hub(caller)
+            async with httpx.AsyncClient(timeout=httpx.Timeout(DF_XFER_TIMEOUT_S, connect=10.0), follow_redirects=False) as cli:
+
+                async def pull(file: str, what: str, most: int) -> tuple[object, int, str]:
+                    f = tempfile.TemporaryFile()
+                    tmps.append(f)
+                    return f, *await _sf_pull(cli, base + SF_APPROVED.format(review_id=quote(rid, safe=""), sha256=sha, file=file), hdrs, what, most, f,
+                                              over="receipt 1 MB · 명세 32 MB · 덱 512 MB 까지다", gone="검토 id 와 지문을 본다. 승인한 모델을 내주지 않는 옛 StepForge 에도 이 길이 없다")
+                raw = (await pull("receipt", "승인 기록을", _ff.RECEIPT_MAX))[0].read()
+                rec = _ff.receipt(raw, rid, sha)
+                model, n_model, got = await pull("model.json", "명세를", _ff.MODEL_MAX)
+                _ff.same_digest("명세", got, sha)
+                deck, n_deck, got = await pull("model.k", "덱을", _ff.FILE_MAX)
+                _ff.same_digest("덱", got, rec["deck_sha256"])
+
+                async def post(stale: bool) -> httpx.Response:
+                    for f in (model, deck):
+                        f.seek(0)
+                    return await cli.post(f"{io.base.rsplit('/', 1)[0]}/approved-models", data={"name": name} if name else {},
+                                          headers={**await io._headers(stale=stale), RECEIPT_PROOF_HEADER: _receipt_proof(sso["secret"], caller, raw)},
+                                          files=[("receipt", ("receipt.json", raw, "application/json")), ("model", ("model.json", model, "application/json")),
+                                                 ("deck", ("model.k", deck, "application/octet-stream"))])
+                r = await post(False)
+                if r.status_code == 401:                             # 받는 동안 자격이 끝났을 수 있다 — 같은 승인은 두 번 받지 않아 다시 보내도 된다
+                    r = await post(True)
+                if _http_again(r.status_code):
+                    raise _dc.Later(f"DynaForge 가 HTTP {r.status_code} 로 답했다 — {_df_detail(r)}")
+                try:
+                    data = r.json().get("data")
+                except (ValueError, AttributeError):
+                    data = None
+                data = data if isinstance(data, dict) else {}
+                still, why = None, None
+                if r.status_code in (200, 201) and data.get("session_id"):
+                    _cache_flush_backend(DF_XFER_BACKEND)            # REST 로 바로 넣었다 — list_sessions 가 받기 전 목록을 주지 않게
+                    try:
+                        still = (await pull("receipt", "승인 기록을", _ff.RECEIPT_MAX))[0].read() == raw
+                    except _dc.Refused as e:
+                        still, why = False, e.why
+                    except (_dc.Later, httpx.HTTPError) as e:        # 이미 넣었다 — 다시 읽지 못한 것은 실패가 아니다
+                        why = _clip(e, 200) or type(e).__name__
+    except _ff.Bad as e:
+        return done(False, code="refused", error=str(e.args[0]), **({"detail": e.args[1]} if len(e.args) > 1 else {}))
+    except _dc.Refused as e:
+        return done(False, code=e.code, error=e.why, **e.data)
+    except _dc.Later as e:
+        return done(False, code="upstream", retry=True, error=str(e))
+    except (TimeoutError, httpx.HTTPError) as e:
+        return done(False, code="upstream", retry=True, error=f"끝까지 넘기지 못했다 — {_clip(e, 200) or type(e).__name__}",
+                    detail="같은 인자로 다시 부른다. 이미 받았으면 그 세션을 준다")
+    finally:
+        for f in tmps:
+            try:
+                f.close()
+            except Exception:  # noqa: BLE001 — 임시 파일 닫기 실패가 답을 바꾸지 않는다
+                pass
+    if r.status_code not in (200, 201) or not data.get("session_id"):
+        if r.status_code == 404 and not data:
+            return done(False, code="old_dynaforge", error="이 DynaForge 는 승인한 모델을 받는 주소가 없는 판이다", detail="DynaForge 를 새 판으로 올린 뒤 같은 인자로 다시 부른다")
+        word = str(data.get("error") or "")
+        return done(False, code=word if re.fullmatch(r"[a-z_]{3,40}", word) else "refused", error=f"DynaForge 가 받지 않았다(HTTP {r.status_code}) — {_df_detail(r)}",
+                    **{k: v for k, v in data.items() if k not in ("ok", "code", "error", "detail")})
+    tool = lambda t: _rt_exposed(DF_XFER_BACKEND, t) or t  # noqa: E731
+    nxt = f"DynaForge {tool('get_session')}(session_id='{data['session_id']}') 로 본다. 이 모델은 고른 부품과 이웃만 담았다 — 세트 전체의 낙하 덱이 아니다"
+    if still is False:
+        nxt = f"나르는 사이에 더 새로운 개정이 선택됐다 — 이 세션은 앞 개정의 모델이라고 사람에게 말하고, {SF_APPROVED_LIST} 로 지금 것을 찾는다. " + nxt
+    return done(True, **{k: data.get(k) for k in ("session_id", "created", "ledger", "review_id", "project_id", "revision_id", "approved_sha256") if data.get(k) is not None},
+                files=(data.get("files") if isinstance(data.get("files"), list) else [])[:FORGE_SHOW], parts=len(rec["targets"]), bytes=n_model + n_deck,
+                still_current=still, **({"still_current_why": why} if why else {}), next=nxt)
 
 
 # ── 설계 후보 → 설계안 → 이월 → DynaForge 덱 → 해석 → 연구 원장(HWAXPortal docs/cad-revision-loop/hb-rl4-design.md · 결정 RL-D41) ──────────
@@ -14448,7 +14729,7 @@ def _local_tools() -> list[types.Tool]:
         local += [DF_DECK_TO_SF_TOOL, DF_HOTSPOTS_TO_SF_TOOL, *CHAIN_TOOLS]
     if _cluster_in_on():                       # SmartTwin 사람별 위임이 켜진 박스에서만(RL-D46)
         local.append(TO_CLUSTER_TOOL)
-    return local + _forge_tools() + _set_tools()
+    return local + _forge_tools() + _set_tools() + _approved_tools() + _util_tools()
 
 
 def _visible_tools(groups: list[str]) -> list[types.Tool]:
@@ -17484,13 +17765,14 @@ _LOCAL_READ = frozenset({SEARCH_CONV_TOOL.name, LIST_APPS_TOOL.name, SEARCH_TOOL
                          GAS_TRANSPORT_TOOL.name,                          # 가스 투과 물성 — 안쪽 MaterialTwin 읽기도 그 이름으로 다시 판정된다
                          RELIAB_TOOL.name,                                 # 신뢰성 시험 조건 — 안쪽 TestScope 읽기는 그 사람 토큰으로 다시 판정된다
                          DF_HOTSPOTS_TO_SF_TOOL.name,                      # 핫스폿 → 수정안 — 안쪽 셋이 그 이름으로 다시 판정된다
+                         DF_UTIL_TO_SF_TOOL.name,                          # 파트 이용률 → 경량 창 후보 — 위와 같다
                          RA_REPORT_FORMAT_TOOL.name,                       # 심의 보고서 RA 형식 · 게시판 — 박스 파일을 읽기만 한다
                          READONLY_ALLOWLIST_TOOL.name,                     # 읽기 전용 허용 목록 보기(관리자) — 고치기는 REST PATCH 뿐이다
                          # 이벤트 받기(MCP 현대화 M4) — 안쪽 원천 호출은 그 이름으로 다시 판정된다. 끈 박스에서는 이 이름이 게이트웨이 도구가 아니라 넣지 않는다
                          *([EVENTS_POLL_TOOL.name] if EVENTS_ON and EVENTS_TOOL_ON else [])})
 _ROUTINE_NAMES = frozenset(t.name for t in ROUTINE_TOOLS)
 _LOCAL_XFER = frozenset(t.name for t in (ARTIFACT_TO_STE_TOOL, ARTIFACT_TO_DF_TOOL, DF_DECK_TO_SF_TOOL, CARRY_TO_DF_TOOL, TO_CLUSTER_TOOL,
-                                              FORGE_TO_SF_TOOL, FORGE_TO_DF_TOOL, SET_TO_DF_TOOL, *CHAIN_TOOLS))
+                                              FORGE_TO_SF_TOOL, FORGE_TO_DF_TOOL, SET_TO_DF_TOOL, APPROVED_TO_DF_TOOL, *CHAIN_TOOLS))
 
 
 # 진행 중인 CallTool 수 — 재기동 때 이것이 0 이 될 때까지 짧게 기다린다(_GracefulServer, HG-11).
@@ -17553,7 +17835,14 @@ async def _call_tool_entry(name: str, arguments: dict):
     """MCP tools/call 의 처리기 — 바깥 호출 하나. 결과 손잡이(_res_keep)는 여기서만 건다 — 안쪽 호출이 줄인 결과를 받으면 그것을 읽는 게이트웨이
     도구(browse_experts · use_experts …)가 빈손이 된다. 박스 스위치와 연결 머리가 둘 다 있을 때만이고, 아니면 _call_tool 의 결과 그대로다.
     상호작용 수집(_ix_call)도 여기서만 — 줄이기 전의 원문을 적는다. 수집 스위치가 꺼지면 _call_tool 을 그대로 부른다."""
-    res = await (_ix_call(name, arguments) if INTERACTION_CAPTURE_ON else _call_tool(name, arguments))
+    t0 = time.monotonic()
+    try:
+        res = await (_ix_call(name, arguments) if INTERACTION_CAPTURE_ON else _call_tool(name, arguments))
+    except asyncio.CancelledError:
+        # 부른 쪽이 먼저 끊으면 안쪽의 감사 줄까지 가지 못한다. 백엔드는 시킨 일을 마저 할 수 있어, 누가 시작했는지는 남긴다.
+        _audit(name, (route.get(name) or alias_route.get(name) or ("_gateway",))[0], False, "부른 쪽이 답을 받기 전에 끊었다 — 시킨 일은 끝까지 갔을 수 있다",
+               round((time.monotonic() - t0) * 1000), mode="cancelled")
+        raise
     if RESULT_DEDUP != "0":
         res = _res_dedup(name, arguments, res)          # 구조 결과 두 벌 정리(C7) — 결과 손잡이보다 먼저(줄일 글이 촘촘한 한 벌이다)
     if RESULT_REFS_ON and _request_result_ref():
@@ -17712,6 +18001,8 @@ async def _call_tool_body(name: str, arguments: dict):
         return await _artifact_to_dynaforge(arguments or {})
     if name == DF_DECK_TO_SF_TOOL.name:
         return await _dynaforge_deck_to_step_forge(arguments or {})
+    if name == DF_UTIL_TO_SF_TOOL.name:
+        return await _dynaforge_utilization_to_step_forge(arguments or {})
     if name == DF_HOTSPOTS_TO_SF_TOOL.name:
         return await _dynaforge_hotspots_to_step_forge(arguments or {})
     if name == CARRY_TO_DF_TOOL.name:
@@ -17724,6 +18015,8 @@ async def _call_tool_body(name: str, arguments: dict):
         return await _forge_to_dynaforge(arguments or {})
     if name == SET_TO_DF_TOOL.name:
         return await _set_to_dynaforge(arguments or {})
+    if name == APPROVED_TO_DF_TOOL.name:
+        return await _approved_to_dynaforge(arguments or {})
     if name == CHAIN_DECKS_TOOL.name:
         return await _design_candidates_to_decks(arguments or {})
     if name == CHAIN_EVAL_TOOL.name:
@@ -18196,7 +18489,7 @@ def _bearer_gate(app, pat_verifier=None):
                         *([ARTIFACT_TO_STE_TOOL] if STE_UPLOAD_SITE in REST else []),
                         *([ARTIFACT_TO_DF_TOOL] if DF_XFER_SITE in REST else []),
                         *([DF_DECK_TO_SF_TOOL, DF_HOTSPOTS_TO_SF_TOOL, *CHAIN_TOOLS] if DF_XFER_SITE in REST and SF_REST_SITE in REST else []),
-                        *([TO_CLUSTER_TOOL] if _cluster_in_on() else []), *_forge_tools(), *_set_tools()):
+                        *([TO_CLUSTER_TOOL] if _cluster_in_on() else []), *_forge_tools(), *_set_tools(), *_approved_tools(), *_util_tools()):
                 _map.setdefault(_lt.name, "_gateway")
             if ARG_SCORE_NESTED:
                 # 도구 수 맞추기(M0) — tools/list 가 내는 로컬 도구 전부(_local_tools — REST 다리 rest_catalog · rest_call 포함)를 싣는다. 손 목록에서

@@ -652,6 +652,25 @@ StepForge 과제의 구성(`setconfig/1` — 자리마다 부품 상세를 켜�
 - 사람이 고를 것이 있으면 실패가 아니라 `state: choice_needed` 와 `needs` 로 답한다. 고른 값을 `choices` 에 실어 다시 부른다.
 - 설정은 없다. 두 REST 다리가 있고 DynaForge 가 `build_set_deck` 을 내는 판일 때만 목록에 뜬다. 상한은 구성 4 MB · 묶음의 합 1,000 MB · 200개다.
 
+### 승인한 CAD 개정의 모델을 DynaForge 로 — `step_forge_approved_model_to_dynaforge`(HWAXPortal docs/forge-cad/approved-model.md)
+
+부품 앱에서 고쳐 승인한 CAD 의 해석 모델(`model.json` · `model.k`)과 원장의 승인 기록(`cadreceipt/1`)을 StepForge 에서 읽어, DynaForge 의
+`POST /api/v1/approved-models` 에 한 요청으로 넘긴다. 부품마다의 대조와 세션 만들기는 DynaForge 가 한다.
+
+- 승인 기록은 부르는 쪽이 적는 칸이 아니다. 원장에서 읽은 바이트를 그대로 보내고 `X-Heax-Receipt-Proof` 로 서명한다(키는 DynaForge 공유 비밀, 수명 15분).
+  사람이 REST 로 실어 보낸 같은 이름의 머리는 지운다.
+- 두 파일의 지문을 받는 도중에 재고, 하나라도 승인 기록과 다르면 아무것도 보내지 않는다.
+- 같은 승인은 앞의 세션을 준다. 넣은 뒤 승인 기록을 한 번 더 읽어 그 사이 더 새로운 개정이 선택됐으면 `still_current: false` 로 말한다.
+- **사람만** 부르고 읽기 전용 토큰은 못 부른다. 설정은 없다. StepForge 가 `list_approved_models` 를 내는 판일 때만 목록에 뜬다.
+
+### 여유가 많은 파트에 경량 창 후보 — `dynaforge_utilization_to_step_forge`(HWAXPortal docs/cad-revision-loop 계약 §9.1)
+
+DynaForge 리포트의 파트 이용률(피크 ÷ 한계) 줄을 받아, 리포트의 원본 덱과 바이트가 같은 StepForge 등록을 찾아 `deck` 을 채우고 `utilization_proposals` 에 넘긴다.
+줄의 값은 고치지 않는다. 해석이 빠진 줄(`complete: false`)과 모르는 줄(`ratio: null`)도 그대로 넘기고, 거르는 것은 StepForge 의 규칙이다.
+
+- 한 번에 한 쪽(200 줄)만 나른다. 남은 것이 있으면 `next_offset` 을 준다. `pid` 를 주면 그 파트의 줄 하나만 넘기고 `total` 은 리포트의 수 그대로다.
+- 읽기다. 읽기 전용 토큰도 부른다. 설정은 없다. 두 앱이 모두 이용률 도구를 내는 판일 때만 목록에 뜬다.
+
 ## 결과 손잡이 — 큰 도구 결과를 머리 + 손잡이로(선택, 기본 꺼짐 — HWAXPortal docs/token-saving offload-v2 §3-2 B · TS-3 · TS-6)
 
 개인 Claude 의 토큰은 도구 결과가 문맥에 그대로 쌓이는 양에서 나온다. 켜면 큰 결과의 원문을 주인만 보는 저장소에 두고 Claude 에는 앞머리와 손잡이만

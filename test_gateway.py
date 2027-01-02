@@ -1222,6 +1222,31 @@ def test_감사_쓰기_실패가_호출을_막지_않는다(monkeypatch):
     gw._audit("t", "b", True, None, 1)   # 예외가 올라오면 실패
 
 
+@pytest.mark.parametrize("name, backend", [("느린_도구", "앱"), ("게이트웨이_도구", "_gateway")])
+def test_끊긴_호출도_감사에_한_줄_남는다(tmp_path, monkeypatch, name, backend):
+    """200 MB 덱을 나르다 10초에 끊었더니 세션은 생겼는데 누가 시작했는지가 감사에 없었다(2027-01-02)."""
+    f = tmp_path / "a.jsonl"
+    monkeypatch.setattr(gw, "AUDIT_PATH", str(f))
+    monkeypatch.setattr(gw, "INTERACTION_CAPTURE_ON", False)
+    monkeypatch.setitem(gw.route, "느린_도구", ("앱", "느린_도구"))
+
+    async def 느림(_name, _args):
+        await asyncio.sleep(60)
+
+    async def 끊기():
+        monkeypatch.setattr(gw, "_call_tool", 느림)
+        일 = asyncio.create_task(gw._call_tool_entry(name, {}))
+        await asyncio.sleep(0.01)
+        일.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await 일
+
+    asyncio.run(끊기())
+    줄 = [json.loads(x) for x in f.read_text(encoding="utf-8").splitlines()]
+    assert [(r["tool"], r["backend"], r["ok"], r["mode"]) for r in 줄] == [(name, backend, False, "cancelled")]
+    assert "끊었다" in 줄[0]["error"]
+
+
 def test_모든_호출자리가_error_칸을_메모로_쓰지_않는다():
     """소스 정적 검사 — 새 자리가 다시 오남용하면 여기서 걸린다."""
     import re

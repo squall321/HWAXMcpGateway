@@ -17606,7 +17606,14 @@ async def _call_tool_entry(name: str, arguments: dict):
     """MCP tools/call 의 처리기 — 바깥 호출 하나. 결과 손잡이(_res_keep)는 여기서만 건다 — 안쪽 호출이 줄인 결과를 받으면 그것을 읽는 게이트웨이
     도구(browse_experts · use_experts …)가 빈손이 된다. 박스 스위치와 연결 머리가 둘 다 있을 때만이고, 아니면 _call_tool 의 결과 그대로다.
     상호작용 수집(_ix_call)도 여기서만 — 줄이기 전의 원문을 적는다. 수집 스위치가 꺼지면 _call_tool 을 그대로 부른다."""
-    res = await (_ix_call(name, arguments) if INTERACTION_CAPTURE_ON else _call_tool(name, arguments))
+    t0 = time.monotonic()
+    try:
+        res = await (_ix_call(name, arguments) if INTERACTION_CAPTURE_ON else _call_tool(name, arguments))
+    except asyncio.CancelledError:
+        # 부른 쪽이 먼저 끊으면 안쪽의 감사 줄까지 가지 못한다. 백엔드는 시킨 일을 마저 할 수 있어, 누가 시작했는지는 남긴다.
+        _audit(name, (route.get(name) or alias_route.get(name) or ("_gateway",))[0], False, "부른 쪽이 답을 받기 전에 끊었다 — 시킨 일은 끝까지 갔을 수 있다",
+               round((time.monotonic() - t0) * 1000), mode="cancelled")
+        raise
     if RESULT_DEDUP != "0":
         res = _res_dedup(name, arguments, res)          # 구조 결과 두 벌 정리(C7) — 결과 손잡이보다 먼저(줄일 글이 촘촘한 한 벌이다)
     if RESULT_REFS_ON and _request_result_ref():

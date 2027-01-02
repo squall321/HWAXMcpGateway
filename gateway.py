@@ -10226,7 +10226,8 @@ async def _set_to_dynaforge(a: dict) -> types.CallToolResult:
     built = doc.get("built") if isinstance(doc.get("built"), dict) else {}
     tool = lambda t: _rt_exposed(DF_XFER_BACKEND, t) or t  # noqa: E731
     if data.get("state") == "off":
-        nxt = "켠 자리가 없어 원본 덱 그대로다. 새로 지은 세션은 없다"
+        nxt = ("켠 자리의 상세를 덱에 넣지 못해 원본 덱 그대로다. 새로 지은 세션은 없다. cad_only · refit 의 까닭을 사람에게 보인다"
+               if data.get("cad_only") or data.get("refit") else "켠 자리가 없어 원본 덱 그대로다. 새로 지은 세션은 없다")
     else:
         nxt = (f"DynaForge {tool('get_job')}(job_id='{data.get('job_id')}') 로 끝난 것을 보고 {tool('get_set_deck')}(session_id='{data['session_id']}') 로 자리마다 무엇이 들어갔는지 본다. "
                f"원본과 견주는 것은 {tool('compare_decks')}")

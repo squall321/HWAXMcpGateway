@@ -23264,7 +23264,14 @@ def test_SD_모두_끈_구성은_묶음_없이_보내고_새_세션이_없다고
     run, rec = _sd_kit(monkeypatch, config=_sd_config([_sd_slot("/세트/a", _SD_SHA_A, use="original")]),
                        answer=(200, {"session_id": "S1", "file_id": 3, "job_id": None, "state": "off", "created": False, "on": [], "cad_only": [], "refit": []}, "원본"))
     out, err = run()
-    assert not err and out["state"] == "off" and out["file_id"] == 3 and out["bundles"] == 0 and "원본 덱 그대로" in out["next"] and len(rec["posts"][0][1]) == 1, out
+    assert not err and out["state"] == "off" and out["file_id"] == 3 and out["bundles"] == 0 and "켠 자리가 없어 원본 덱 그대로" in out["next"] and len(rec["posts"][0][1]) == 1, out
+
+
+@pytest.mark.parametrize("why", [{"cad_only": [{"slot": "/세트/b", "why": "부품 앱이 덱 조각을 내지 않았습니다"}], "refit": []}, {"cad_only": [], "refit": [{"slot": "/세트/b"}]}])
+def test_SD_켠_자리를_덱에_넣지_못했으면_켠_자리가_없다고_말하지_않는다(monkeypatch, why):
+    run, _rec = _sd_kit(monkeypatch, answer=(200, {"session_id": "S1", "file_id": 3, "job_id": None, "state": "off", "created": False, "on": [], **why}, "원본"))
+    out, err = run()
+    assert not err and out["state"] == "off" and "원본 덱 그대로" in out["next"] and "켠 자리가 없어" not in out["next"] and "까닭을 사람에게" in out["next"], out
 
 
 @pytest.mark.parametrize("kw, code, seen", [
